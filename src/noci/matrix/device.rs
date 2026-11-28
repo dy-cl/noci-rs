@@ -7,7 +7,7 @@
 //! the host and GPU rows add up to the whole contraction. Real scalars only.
 
 // External crate imports.
-use cudarc::driver::{CudaFunction, DriverError, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, DriverError, LaunchConfig, PushKernelArg};
 use ndarray::Array1;
 use num_complex::Complex64;
 
@@ -23,6 +23,29 @@ const KERNELS: &str = include_str!(concat!(env!("OUT_DIR"), "/noci/matrix/device
 
 /// Threads per block, matching `THREADS` in `device.cu`.
 const THREADS: u32 = 128;
+
+/// Resident blocks per streaming multiprocessor the row grid aims for.
+const BLOCKS: usize = 4;
+
+/// One call's determinants, coefficients, workspace and launch configuration on the GPU.
+struct DeviceRowBatch {
+    /// Bra determinants.
+    bras: CudaSlice<DeviceDeterminant>,
+    /// Ket determinants.
+    kets: CudaSlice<DeviceDeterminant>,
+    /// Coefficients of the ket determinants.
+    coefficients: CudaSlice<f64>,
+    /// Workspace of every thread of the grid.
+    scratch: CudaSlice<f64>,
+    /// Largest contraction order of either spin.
+    lmax: u64,
+    /// Number of bra determinants.
+    nleft: u64,
+    /// Number of ket determinants.
+    nright: u64,
+    /// Grid of a few blocks per multiprocessor.
+    config: LaunchConfig,
+}
 
 /// Row contractions of the GPU-evaluated determinant pairs.
 pub(crate) struct DeviceNOCIRows {
@@ -124,21 +147,9 @@ impl DeviceNOCIRows {
         }
 
         let stream = &self.device.stream;
-        let bras = left
-            .iter()
-            .map(|&i| DeviceDeterminant::new(data.space, i))
-            .collect::<Vec<_>>();
-        let kets = right
-            .iter()
-            .map(|&i| DeviceDeterminant::new(data.space, i))
-            .collect::<Vec<_>>();
-        let coefficients = c.iter().map(|v| v.re()).collect::<Vec<f64>>();
-
-        let bras = stream.clone_htod(&bras)?;
-        let kets = stream.clone_htod(&kets)?;
-        let coefficients = stream.clone_htod(&coefficients)?;
+        let mut batch = DeviceRowBatch::new(&self.device, data, (left, right), c)?;
         let mut y = stream.alloc_zeros::<f64>(left.len())?;
-        let (nref, nright) = (self.wicks.nref as u64, right.len() as u64);
+        let nref = self.wicks.nref as u64;
 
         let mut launch = stream.launch_builder(&self.contract_fock);
         launch.arg(&self.wicks.pairs).arg(&self.wicks.combinations);
@@ -146,15 +157,14 @@ impl DeviceNOCIRows {
         launch
             .arg(&self.orthogonal.parents)
             .arg(&self.orthogonal.integrals);
-        launch.arg(&bras).arg(&kets).arg(&coefficients).arg(&nright);
+        launch.arg(&mut batch.scratch).arg(&batch.lmax);
+        launch.arg(&batch.bras).arg(&batch.nleft);
+        launch
+            .arg(&batch.kets)
+            .arg(&batch.coefficients)
+            .arg(&batch.nright);
         launch.arg(&shift).arg(&mut y);
-        // One block of `THREADS` per bra row.
-        let rows = LaunchConfig {
-            grid_dim: (left.len() as u32, 1, 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { launch.launch(rows) }?;
+        unsafe { launch.launch(batch.config) }?;
 
         stream.clone_dtoh(&y)
     }
@@ -183,6 +193,64 @@ impl DeviceNOCIRows {
         }
 
         let stream = &self.device.stream;
+        let mut batch = DeviceRowBatch::new(&self.device, data, (left, right), c)?;
+        let mut v = stream.alloc_zeros::<f64>(left.len())?;
+        let mut s = stream.alloc_zeros::<f64>(left.len())?;
+        let nref = self.wicks.nref as u64;
+        let enuc = data.ao.enuc;
+
+        let mut launch = stream.launch_builder(&self.contract_hamiltonian);
+        launch.arg(&self.wicks.pairs).arg(&self.wicks.combinations);
+        launch.arg(&nref).arg(&self.wicks.slab);
+        launch
+            .arg(&self.orthogonal.parents)
+            .arg(&self.orthogonal.integrals);
+        launch.arg(&mut batch.scratch).arg(&batch.lmax);
+        launch.arg(&batch.bras).arg(&batch.nleft);
+        launch
+            .arg(&batch.kets)
+            .arg(&batch.coefficients)
+            .arg(&batch.nright);
+        launch.arg(&enuc).arg(&mut v).arg(&mut s);
+        unsafe { launch.launch(batch.config) }?;
+
+        Ok((stream.clone_dtoh(&v)?, stream.clone_dtoh(&s)?))
+    }
+}
+
+impl DeviceRowBatch {
+    /// Copy one call's determinants and coefficients to the GPU and size its grid and workspace.
+    /// The grid holds a few blocks per multiprocessor, each taking rows in a fixed stride, so the
+    /// workspace scales with the resident threads rather than with the rows.
+    /// # Arguments:
+    /// - `device`: GPU of the call.
+    /// - `data`: Shared NOCI data holding the determinant space.
+    /// - `determinants`: Row and column determinants.
+    /// - `c`: Coefficients of the column determinants.
+    /// # Returns:
+    /// - `Result<DeviceRowBatch, DriverError>`: The call's data on the GPU.
+    fn new<T: NOCIScalar>(
+        device: &Device,
+        data: &NOCIData<'_, T>,
+        determinants: (&[NOCIIndex], &[NOCIIndex]),
+        c: &Array1<T>,
+    ) -> Result<Self, DriverError> {
+        let (left, right) = determinants;
+        let stream = &device.stream;
+
+        // The largest excitation rank of either spin bounds each side's contraction labels.
+        let rank = |indices: &[NOCIIndex]| {
+            indices
+                .iter()
+                .map(|&i| {
+                    let (alpha, beta) = (&data.space.alpha(i).data, &data.space.beta(i).data);
+                    usize::from(alpha.cache.rank.max(beta.cache.rank))
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let lmax = (rank(left) + rank(right)).max(1);
+
         let bras = left
             .iter()
             .map(|&i| DeviceDeterminant::new(data.space, i))
@@ -193,30 +261,24 @@ impl DeviceNOCIRows {
             .collect::<Vec<_>>();
         let coefficients = c.iter().map(|v| v.re()).collect::<Vec<f64>>();
 
-        let bras = stream.clone_htod(&bras)?;
-        let kets = stream.clone_htod(&kets)?;
-        let coefficients = stream.clone_htod(&coefficients)?;
-        let mut v = stream.alloc_zeros::<f64>(left.len())?;
-        let mut s = stream.alloc_zeros::<f64>(left.len())?;
-        let (nref, nright) = (self.wicks.nref as u64, right.len() as u64);
-        let enuc = data.ao.enuc;
+        // `11 L^2 + 2 L` entries for every thread of the grid, as `wick_workspace_size` in
+        // `elements/nonorthogonalwicks/eval/device.cuh` lays them out.
+        let blocks = left.len().min(BLOCKS * device.sms).max(1);
+        let size = (11 * lmax * lmax + 2 * lmax) * blocks * THREADS as usize;
 
-        let mut launch = stream.launch_builder(&self.contract_hamiltonian);
-        launch.arg(&self.wicks.pairs).arg(&self.wicks.combinations);
-        launch.arg(&nref).arg(&self.wicks.slab);
-        launch
-            .arg(&self.orthogonal.parents)
-            .arg(&self.orthogonal.integrals);
-        launch.arg(&bras).arg(&kets).arg(&coefficients).arg(&nright);
-        launch.arg(&enuc).arg(&mut v).arg(&mut s);
-        // One block of `THREADS` per bra row.
-        let rows = LaunchConfig {
-            grid_dim: (left.len() as u32, 1, 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { launch.launch(rows) }?;
-
-        Ok((stream.clone_dtoh(&v)?, stream.clone_dtoh(&s)?))
+        Ok(Self {
+            bras: stream.clone_htod(&bras)?,
+            kets: stream.clone_htod(&kets)?,
+            coefficients: stream.clone_htod(&coefficients)?,
+            scratch: stream.alloc_zeros(size)?,
+            lmax: lmax as u64,
+            nleft: left.len() as u64,
+            nright: right.len() as u64,
+            config: LaunchConfig {
+                grid_dim: (blocks as u32, 1, 1),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            },
+        })
     }
 }

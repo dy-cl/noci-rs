@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 // External crate imports.
+use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{CudaContext, CudaModule, CudaStream, DriverError};
 use cudarc::nvrtc::Ptx;
 
@@ -17,6 +18,8 @@ pub(crate) struct Device {
     context: Arc<CudaContext>,
     /// Stream on which every transfer and kernel of this device is issued, in order.
     pub(crate) stream: Arc<CudaStream>,
+    /// Number of streaming multiprocessors.
+    pub(crate) sms: usize,
 }
 
 impl Device {
@@ -28,8 +31,14 @@ impl Device {
     pub(crate) fn new(ordinal: usize) -> Result<Self, DriverError> {
         let context = CudaContext::new(ordinal)?;
         let stream = context.default_stream();
+        let sms =
+            context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
 
-        Ok(Self { context, stream })
+        Ok(Self {
+            context,
+            stream,
+            sms: sms as usize,
+        })
     }
 
     /// Load the kernels of one PTX module, which the driver compiles for this GPU.

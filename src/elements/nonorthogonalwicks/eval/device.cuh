@@ -7,7 +7,9 @@
 // determinants and cofactors of `maths/wick/device.cuh`.
 //
 // For bra and ket excitations of one spin with ranks `R_x` and `R_w`, `L = R_x + R_w` contraction
-// labels are `(r_k, c_k) = (a_k - N_occ, i_k)` for the bra and `(N_virt + j_k, b_k)` for the ket.
+// labels are `(r_k, c_k) = (a_k - N_occ, i_k)` for the bra and `(N_virt + j_k, b_k)` for the ket,
+// read from the occupations so that every rank is served, the counterpart of both the fixed-rank
+// and the generic evaluators. Every matrix lives in a per-thread `WickWorkspace`.
 // The contraction matrix of a distribution `\{m_z\}` has `D_{\eta z} = X^{(m_z)}_{r_\eta c_z}` for
 // `\eta \ge z` and `Y^{(m_z)}_{r_\eta c_z}` otherwise; its distributions put the `m` zero-overlap
 // orbital pairs on the operator contractions and columns, `m_i \in \{0, 1\}`.
@@ -75,8 +77,6 @@ struct DeviceWicksCombination {
 
 /// @brief Location of one ordered reference pair's combinations, laid out as `DeviceWicksPair`.
 struct DeviceWicksPair {
-    /// One when the GPU evaluates this pair, zero otherwise.
-    unsigned long long evaluated;
     /// Position of combination `(0, 0)`; `(i_\alpha, i_\beta)` is at `start + i_\alpha n_\beta + i_\beta`.
     unsigned long long start;
     /// Number of alpha branches.
@@ -84,6 +84,62 @@ struct DeviceWicksPair {
     /// Number of beta branches.
     unsigned long long nb;
 };
+
+
+/// @brief Per-thread matrices of the Wick evaluators, the counterpart of `WickScratch`, carved by
+/// `wick_workspace` from one thread's slice of device memory. Index `0` is alpha and `1` beta.
+struct WickWorkspace {
+    /// Row labels `r_\eta` of each spin.
+    int *rows[2];
+    /// Column labels `c_z` of each spin.
+    int *cols[2];
+    /// All-`m_i = 0` contraction matrix of each spin.
+    double *d0[2];
+    /// All-`m_i = 1` contraction matrix of each spin.
+    double *d1[2];
+    /// Contraction matrix of the current distribution of each spin.
+    double *mixed[2];
+    /// Cofactor matrix of each spin.
+    double *cof[2];
+    /// Second minor.
+    double *minor;
+    /// Work area of the Faddeev-LeVerrier recurrence.
+    double *work;
+};
+
+/// @brief Entries of one thread's slice for contraction orders up to `lmax`, matching
+/// `WICK_WORKSPACE` in `noci/matrix/device.rs`: eight matrices for the two spins, the second minor
+/// and the two recurrence matrices, then the labels.
+/// @param lmax Largest contraction order of either spin.
+/// @return Number of `double` entries.
+__host__ __device__ unsigned long long wick_workspace_size(unsigned long long lmax) {
+    return 11 * lmax * lmax + 2 * lmax;
+}
+
+/// @brief Carve one thread's workspace from its slice of device memory.
+/// @param slice Slice of `wick_workspace_size(lmax)` entries.
+/// @param lmax Largest contraction order of either spin.
+/// @return The workspace.
+__device__ WickWorkspace wick_workspace(double *slice, int lmax) {
+    int area = lmax * lmax;
+    WickWorkspace w;
+    for (int s = 0; s < 2; ++s) {
+        w.d0[s] = slice + (4 * s + 0) * area;
+        w.d1[s] = slice + (4 * s + 1) * area;
+        w.mixed[s] = slice + (4 * s + 2) * area;
+        w.cof[s] = slice + (4 * s + 3) * area;
+    }
+    w.minor = slice + 8 * area;
+    w.work = slice + 9 * area;
+
+    // Four label arrays of `lmax` integers fill the last `2 lmax` entries.
+    int *labels = (int *)(slice + 11 * area);
+    w.rows[0] = labels;
+    w.cols[0] = labels + lmax;
+    w.rows[1] = labels + 2 * lmax;
+    w.cols[1] = labels + 3 * lmax;
+    return w;
+}
 
 /// @brief Advance a distribution mask to the next with the same number of set bits, Gosper's
 /// successor, the counterpart of `MCombinations::next`. Start from `(1 << m) - 1`.
@@ -124,7 +180,10 @@ __device__ int jslot(int m1, int m2, int other, int fixed, bool *swap) {
     return slots[k];
 }
 
-/// @brief Contraction labels of one spin, the counterpart of `construct_determinant_indices`.
+/// @brief Contraction labels of one spin, the counterpart of `construct_determinant_indices`. The
+/// reference's occupied orbitals are the first `N_occ` of its frame, so a determinant's holes are
+/// the orbitals below `N_occ` it leaves empty and its particles the orbitals from `N_occ` it fills,
+/// both ascending.
 /// @param spin Same-spin intermediates of the combination.
 /// @param bra Bra determinant, excited from reference `x`.
 /// @param ket Ket determinant, excited from reference `w`.
@@ -140,18 +199,34 @@ __device__ int labels(
     int *rows,
     int *cols
 ) {
+    int nmo = (int)spin.nmo;
     int nocc = (int)spin.nocc;
-    int nvirt = (int)spin.nmo - nocc;
-    int rx = bra.rank[s];
-    int rw = ket.rank[s];
-    for (int k = 0; k < rx; ++k) {
-        rows[k] = bra.particles[s][k] - nocc;
-        cols[k] = bra.holes[s][k];
+    int nvirt = nmo - nocc;
+
+    // Bra pairs `(r_k, c_k) = (a_k - N_occ, i_k)`.
+    int rx = 0;
+    int ax = 0;
+    for (int p = 0; p < nmo; ++p) {
+        bool filled = (bra.occupation[s][p >> 6] >> (p & 63)) & 1;
+        if (p < nocc && !filled) {
+            cols[rx++] = p;
+        } else if (p >= nocc && filled) {
+            rows[ax++] = p - nocc;
+        }
     }
-    for (int k = 0; k < rw; ++k) {
-        rows[rx + k] = nvirt + ket.holes[s][k];
-        cols[rx + k] = ket.particles[s][k];
+
+    // Ket pairs `(r_{R_x + k}, c_{R_x + k}) = (N_virt + j_k, b_k)`.
+    int rw = 0;
+    int bw = 0;
+    for (int p = 0; p < nmo; ++p) {
+        bool filled = (ket.occupation[s][p >> 6] >> (p & 63)) & 1;
+        if (p < nocc && !filled) {
+            rows[rx + rw++] = nvirt + p;
+        } else if (p >= nocc && filled) {
+            cols[rx + bw++] = p;
+        }
     }
+
     return rx + rw;
 }
 
@@ -212,6 +287,7 @@ __device__ void mix(
 /// @param bra Bra determinant, excited from reference `x`.
 /// @param ket Ket determinant, excited from reference `w`.
 /// @param s `0` for alpha, `1` for beta.
+/// @param w Workspace of this thread.
 /// @param overlap Overlap factor to write.
 /// @param fock Generalised-Fock factor to write.
 __device__ void calculate_fs_spin_wicks(
@@ -220,10 +296,12 @@ __device__ void calculate_fs_spin_wicks(
     const DeviceDeterminant &bra,
     const DeviceDeterminant &ket,
     int s,
+    const WickWorkspace &w,
     double *overlap,
     double *fock
 ) {
-    int rows[MAXL], cols[MAXL];
+    int *rows = w.rows[s];
+    int *cols = w.cols[s];
     int l = labels(spin, bra, ket, s, rows, cols);
     int m = (int)spin.m;
     *overlap = 0.0;
@@ -234,18 +312,18 @@ __device__ void calculate_fs_spin_wicks(
         return;
     }
 
-    double d0[MAXL * MAXL], d1[MAXL * MAXL], mixed[MAXL * MAXL], cof[MAXL * MAXL];
-    endpoint(spin, slab, 0, rows, cols, l, d0);
-    endpoint(spin, slab, 1, rows, cols, l, d1);
+    endpoint(spin, slab, 0, rows, cols, l, w.d0[s]);
+    endpoint(spin, slab, 1, rows, cols, l, w.d1[s]);
     unsigned long long n = spin.nmo;
 
     // Bit 0 is the operator assignment `m_1`; bits `1..=L` select the determinant columns.
     unsigned long long bits = m == 0 ? 0 : (1ULL << m) - 1;
-    double sum_s = 0.0, sum_f = 0.0;
+    double sum_s = 0.0;
+    double sum_f = 0.0;
     do {
-        mix(mixed, d0, d1, bits >> 1, l);
+        mix(w.mixed[s], w.d0[s], w.d1[s], bits >> 1, l);
         int m1 = bits & 1;
-        double det = adjugate_transpose(cof, mixed, l);
+        double det = adjugate_transpose(w.cof[s], w.mixed[s], l, w.work);
         if (m1 == 0) {
             sum_s += det;
         }
@@ -256,7 +334,7 @@ __device__ void calculate_fs_spin_wicks(
         for (int z = 0; z < l; ++z) {
             const double *ff = slab + spin.ff[m1][(bits >> (z + 1)) & 1];
             for (int eta = 0; eta < l; ++eta) {
-                replacement = fma(cof[eta * l + z], ff[cols[z] * n + rows[eta]], replacement);
+                replacement = fma(w.cof[s][eta * l + z], ff[cols[z] * n + rows[eta]], replacement);
             }
         }
         sum_f += det * spin.f0f[m1] - replacement;
@@ -275,6 +353,7 @@ __device__ void calculate_fs_spin_wicks(
 /// @param slab Device slab of `DeviceWicks`.
 /// @param bra Bra determinant, excited from reference `x`.
 /// @param ket Ket determinant, excited from reference `w`.
+/// @param w Workspace of this thread.
 /// @param f Generalised-Fock element to write.
 /// @param s Overlap element to write.
 __device__ void calculate_fs_pair_wicks(
@@ -283,21 +362,26 @@ __device__ void calculate_fs_pair_wicks(
     const double *slab,
     const DeviceDeterminant &bra,
     const DeviceDeterminant &ket,
+    const WickWorkspace &w,
     double *f,
     double *s
 ) {
-    double sa = 0.0, fa = 0.0, sb = 0.0, fb = 0.0;
+    double sa = 0.0;
+    double fa = 0.0;
     for (unsigned long long k = 0; k < pair.na; ++k) {
         double so, fo;
         const DeviceWicksCombination &c = combinations[pair.start + k * pair.nb];
-        calculate_fs_spin_wicks(c.spin[0], slab, bra, ket, 0, &so, &fo);
+        calculate_fs_spin_wicks(c.spin[0], slab, bra, ket, 0, w, &so, &fo);
         sa += so;
         fa += fo;
     }
+
+    double sb = 0.0;
+    double fb = 0.0;
     for (unsigned long long k = 0; k < pair.nb; ++k) {
         double so, fo;
         const DeviceWicksCombination &c = combinations[pair.start + k];
-        calculate_fs_spin_wicks(c.spin[1], slab, bra, ket, 1, &so, &fo);
+        calculate_fs_spin_wicks(c.spin[1], slab, bra, ket, 1, w, &so, &fo);
         sb += so;
         fb += fo;
     }
@@ -314,28 +398,30 @@ __device__ void calculate_fs_pair_wicks(
 ///      (\mathcal J_{\eta z,\xi y} - \mathcal J_{\eta y,\xi z})`.
 /// @param spin Same-spin intermediates of the combination.
 /// @param slab Device slab of `DeviceWicks`.
-/// @param rows Row labels.
-/// @param cols Column labels.
+/// @param s `0` for alpha, `1` for beta.
 /// @param l Order.
-/// @param cof Cofactor matrix to write.
+/// @param w Workspace of this thread, with the labels of spin `s` written.
 /// @param det Determinant to write.
 /// @param r One-column term to write.
 /// @param q Two-column term to write.
 __device__ void calculate_h_spin_wicks_m0(
     const DeviceWicksSpin &spin,
     const double *slab,
-    const int *rows,
-    const int *cols,
+    int s,
     int l,
-    double *cof,
+    const WickWorkspace &w,
     double *det,
     double *r,
     double *q
 ) {
-    double d[MAXL * MAXL], minor[MAXL * MAXL];
+    const int *rows = w.rows[s];
+    const int *cols = w.cols[s];
+    double *d = w.d0[s];
+    double *cof = w.cof[s];
     endpoint(spin, slab, 0, rows, cols, l, d);
-    *det = adjugate_transpose(cof, d, l);
+    *det = adjugate_transpose(cof, d, l, w.work);
 
+    // Second minors against the antisymmetrised two-column intermediates.
     unsigned long long n = spin.nmo;
     const double *j = slab + spin.j[0];
     double two = 0.0;
@@ -343,8 +429,8 @@ __device__ void calculate_h_spin_wicks_m0(
         for (int xi = eta + 1; xi < l; ++xi) {
             for (int z = 0; z < l; ++z) {
                 for (int y = z + 1; y < l; ++y) {
-                    second_minor(minor, d, l, eta, xi, z, y);
-                    double second = determinant(minor, l - 2);
+                    second_minor(w.minor, d, l, eta, xi, z, y);
+                    double second = determinant(w.minor, l - 2, w.work);
                     double direct = j[tensor(n, rows[eta], cols[z], rows[xi], cols[y])];
                     double exchange = j[tensor(n, rows[eta], cols[y], rows[xi], cols[z])];
                     double sign = ((eta + xi + z + y) & 1) == 0 ? 1.0 : -1.0;
@@ -355,6 +441,7 @@ __device__ void calculate_h_spin_wicks_m0(
     }
     *q = two;
 
+    // `R = \sum_{\eta z} C_{\eta z} \mathcal H_{\eta z}`, with `\mathcal H` stored transposed.
     const double *hcol0 = slab + spin.hcol0;
     double one = 0.0;
     for (int z = 0; z < l; ++z) {
@@ -375,6 +462,7 @@ __device__ void calculate_h_spin_wicks_m0(
 /// @param bra Bra determinant, excited from reference `x`.
 /// @param ket Ket determinant, excited from reference `w`.
 /// @param enuc Nuclear repulsion energy.
+/// @param w Workspace of this thread.
 /// @param h Hamiltonian element to write.
 /// @param s Overlap element to write.
 __device__ void calculate_hs_combination_wicks_m0(
@@ -383,18 +471,21 @@ __device__ void calculate_hs_combination_wicks_m0(
     const DeviceDeterminant &bra,
     const DeviceDeterminant &ket,
     double enuc,
+    const WickWorkspace &w,
     double *h,
     double *s
 ) {
-    int rows_a[MAXL], cols_a[MAXL], rows_b[MAXL], cols_b[MAXL];
-    double cof_a[MAXL * MAXL], cof_b[MAXL * MAXL];
+    int la = labels(c.spin[0], bra, ket, 0, w.rows[0], w.cols[0]);
+    int lb = labels(c.spin[1], bra, ket, 1, w.rows[1], w.cols[1]);
     double det_a, det_b, r_a, r_b, q_a, q_b;
-    int la = labels(c.spin[0], bra, ket, 0, rows_a, cols_a);
-    int lb = labels(c.spin[1], bra, ket, 1, rows_b, cols_b);
-    calculate_h_spin_wicks_m0(c.spin[0], slab, rows_a, cols_a, la, cof_a, &det_a, &r_a, &q_a);
-    calculate_h_spin_wicks_m0(c.spin[1], slab, rows_b, cols_b, lb, cof_b, &det_b, &r_b, &q_b);
+    calculate_h_spin_wicks_m0(c.spin[0], slab, 0, la, w, &det_a, &r_a, &q_a);
+    calculate_h_spin_wicks_m0(c.spin[1], slab, 1, lb, w, &det_b, &r_b, &q_b);
 
     // `Q_{\alpha\beta} = \sum_{\eta z, \xi y} C^\alpha_{\eta z} \mathcal{II}_{\eta z,\xi y} C^\beta_{\xi y}`.
+    const int *rows_a = w.rows[0];
+    const int *cols_a = w.cols[0];
+    const int *rows_b = w.rows[1];
+    const int *cols_b = w.cols[1];
     unsigned long long n = c.mixed.nab;
     const double *ii = slab + c.mixed.ii[0][0][0][0];
     double mixed = 0.0;
@@ -404,10 +495,10 @@ __device__ void calculate_hs_combination_wicks_m0(
             for (int y = 0; y < lb; ++y) {
                 for (int xi = 0; xi < lb; ++xi) {
                     double value = ii[tensor(n, rows_a[eta], cols_a[z], rows_b[xi], cols_b[y])];
-                    inner = fma(cof_b[xi * lb + y], value, inner);
+                    inner = fma(w.cof[1][xi * lb + y], value, inner);
                 }
             }
-            mixed = fma(cof_a[eta * la + z], inner, mixed);
+            mixed = fma(w.cof[0][eta * la + z], inner, mixed);
         }
     }
 
@@ -435,22 +526,18 @@ __device__ void calculate_hs_combination_wicks_m0(
 /// class; the caller applies the Hamiltonian's one half.
 /// @param spin Same-spin intermediates of the combination.
 /// @param slab Device slab of `DeviceWicks`.
-/// @param rows Row labels.
-/// @param cols Column labels.
+/// @param s `0` for alpha, `1` for beta.
 /// @param l Order.
-/// @param d0 All-`m_i = 0` endpoint.
-/// @param d1 All-`m_i = 1` endpoint.
+/// @param w Workspace of this thread, with the labels and endpoints of spin `s` written.
 /// @param overlap Overlap sum to write.
 /// @param one One-body sum to write.
 /// @param two Two-body sum to write.
 __device__ void calculate_h_spin_wicks(
     const DeviceWicksSpin &spin,
     const double *slab,
-    const int *rows,
-    const int *cols,
+    int s,
     int l,
-    const double *d0,
-    const double *d1,
+    const WickWorkspace &w,
     double *overlap,
     double *one,
     double *two
@@ -463,16 +550,19 @@ __device__ void calculate_h_spin_wicks(
         return;
     }
 
+    const int *rows = w.rows[s];
+    const int *cols = w.cols[s];
+    double *mixed = w.mixed[s];
+    double *cof = w.cof[s];
     unsigned long long n = spin.nmo;
-    double mixed[MAXL * MAXL], cof[MAXL * MAXL], minor[MAXL * MAXL];
 
     // Bits 0 and 1 are the operator assignments `m_1` and `m_2`; bits `2..L+2` select the columns.
     unsigned long long bits = m == 0 ? 0 : (1ULL << m) - 1;
     do {
-        mix(mixed, d0, d1, bits >> 2, l);
+        mix(mixed, w.d0[s], w.d1[s], bits >> 2, l);
         int m1 = bits & 1;
         int m2 = (bits >> 1) & 1;
-        double det = adjugate_transpose(cof, mixed, l);
+        double det = adjugate_transpose(cof, mixed, l, w.work);
 
         // Overlap class: both operator assignments are zero.
         if (m1 == 0 && m2 == 0) {
@@ -509,8 +599,8 @@ __device__ void calculate_h_spin_wicks(
             for (int xi = eta + 1; xi < l; ++xi) {
                 for (int z = 0; z < l; ++z) {
                     for (int y = z + 1; y < l; ++y) {
-                        second_minor(minor, mixed, l, eta, xi, z, y);
-                        double second = determinant(minor, l - 2);
+                        second_minor(w.minor, mixed, l, eta, xi, z, y);
+                        double second = determinant(w.minor, l - 2, w.work);
 
                         // Fixed and other label pairs `(row, column)` of the four ordered terms.
                         const int ordered[4][4] = {
@@ -549,30 +639,16 @@ __device__ void calculate_h_spin_wicks(
 ///  - d_\alpha \sum C^\beta \mathcal V^\beta + \sum C^\alpha \mathcal{II} C^\beta`.
 /// @param c Intermediates of the combination.
 /// @param slab Device slab of `DeviceWicks`.
-/// @param rows_a Alpha row labels.
-/// @param cols_a Alpha column labels.
 /// @param la Alpha order.
-/// @param d0_a Alpha all-`m_i = 0` endpoint.
-/// @param d1_a Alpha all-`m_i = 1` endpoint.
-/// @param rows_b Beta row labels.
-/// @param cols_b Beta column labels.
 /// @param lb Beta order.
-/// @param d0_b Beta all-`m_i = 0` endpoint.
-/// @param d1_b Beta all-`m_i = 1` endpoint.
+/// @param w Workspace of this thread, with the labels and endpoints of both spins written.
 /// @return The mixed-spin sum.
 __device__ double calculate_h_mixed_wicks(
     const DeviceWicksCombination &c,
     const double *slab,
-    const int *rows_a,
-    const int *cols_a,
     int la,
-    const double *d0_a,
-    const double *d1_a,
-    const int *rows_b,
-    const int *cols_b,
     int lb,
-    const double *d0_b,
-    const double *d1_b
+    const WickWorkspace &w
 ) {
     int ma = (int)c.spin[0].m;
     int mb = (int)c.spin[1].m;
@@ -580,26 +656,31 @@ __device__ double calculate_h_mixed_wicks(
         return 0.0;
     }
 
+    const int *rows_a = w.rows[0];
+    const int *cols_a = w.cols[0];
+    const int *rows_b = w.rows[1];
+    const int *cols_b = w.cols[1];
+    double *cof_a = w.cof[0];
+    double *cof_b = w.cof[1];
     unsigned long long n = c.mixed.nab;
-    double mixed_a[MAXL * MAXL], mixed_b[MAXL * MAXL];
-    double cof_a[MAXL * MAXL], cof_b[MAXL * MAXL];
     double sum = 0.0;
 
     // Bit 0 of each spin's assignment is the operator contraction; the rest select the columns.
     unsigned long long bits_a = ma == 0 ? 0 : (1ULL << ma) - 1;
     do {
-        mix(mixed_a, d0_a, d1_a, bits_a >> 1, la);
+        mix(w.mixed[0], w.d0[0], w.d1[0], bits_a >> 1, la);
         int ma0 = bits_a & 1;
-        double det_a = adjugate_transpose(cof_a, mixed_a, la);
+        double det_a = adjugate_transpose(cof_a, w.mixed[0], la, w.work);
 
         unsigned long long bits_b = mb == 0 ? 0 : (1ULL << mb) - 1;
         do {
-            mix(mixed_b, d0_b, d1_b, bits_b >> 1, lb);
+            mix(w.mixed[1], w.d0[1], w.d1[1], bits_b >> 1, lb);
             int mb0 = bits_b & 1;
-            double det_b = adjugate_transpose(cof_b, mixed_b, lb);
+            double det_b = adjugate_transpose(cof_b, w.mixed[1], lb, w.work);
 
             double term = c.mixed.vab0[ma0][mb0] * (det_a * det_b);
 
+            // `-d_\beta \sum_{\eta z} C^\alpha_{\eta z} \mathcal V^\alpha_{\eta z}`.
             double replacement_a = 0.0;
             for (int z = 0; z < la; ++z) {
                 const double *v = slab + c.mixed.vab[ma0][mb0][(bits_a >> (z + 1)) & 1];
@@ -610,6 +691,7 @@ __device__ double calculate_h_mixed_wicks(
             }
             term = fma(-det_b, replacement_a, term);
 
+            // `-d_\alpha \sum_{\xi y} C^\beta_{\xi y} \mathcal V^\beta_{\xi y}`.
             double replacement_b = 0.0;
             for (int y = 0; y < lb; ++y) {
                 const double *v = slab + c.mixed.vba[mb0][ma0][(bits_b >> (y + 1)) & 1];
@@ -620,6 +702,7 @@ __device__ double calculate_h_mixed_wicks(
             }
             term = fma(-det_a, replacement_b, term);
 
+            // `\sum_{\eta z, \xi y} C^\alpha_{\eta z} \mathcal{II}_{\eta z,\xi y} C^\beta_{\xi y}`.
             for (int z = 0; z < la; ++z) {
                 int maz = (bits_a >> (z + 1)) & 1;
                 for (int eta = 0; eta < la; ++eta) {
@@ -653,6 +736,7 @@ __device__ double calculate_h_mixed_wicks(
 /// @param bra Bra determinant, excited from reference `x`.
 /// @param ket Ket determinant, excited from reference `w`.
 /// @param enuc Nuclear repulsion energy.
+/// @param w Workspace of this thread.
 /// @param h Hamiltonian element to write.
 /// @param s Overlap element to write.
 __device__ void calculate_hs_combination_wicks(
@@ -661,23 +745,21 @@ __device__ void calculate_hs_combination_wicks(
     const DeviceDeterminant &bra,
     const DeviceDeterminant &ket,
     double enuc,
+    const WickWorkspace &w,
     double *h,
     double *s
 ) {
-    int rows_a[MAXL], cols_a[MAXL], rows_b[MAXL], cols_b[MAXL];
-    double d0_a[MAXL * MAXL], d1_a[MAXL * MAXL], d0_b[MAXL * MAXL], d1_b[MAXL * MAXL];
-    int la = labels(c.spin[0], bra, ket, 0, rows_a, cols_a);
-    int lb = labels(c.spin[1], bra, ket, 1, rows_b, cols_b);
-    endpoint(c.spin[0], slab, 0, rows_a, cols_a, la, d0_a);
-    endpoint(c.spin[0], slab, 1, rows_a, cols_a, la, d1_a);
-    endpoint(c.spin[1], slab, 0, rows_b, cols_b, lb, d0_b);
-    endpoint(c.spin[1], slab, 1, rows_b, cols_b, lb, d1_b);
+    int l[2];
+    for (int k = 0; k < 2; ++k) {
+        l[k] = labels(c.spin[k], bra, ket, k, w.rows[k], w.cols[k]);
+        endpoint(c.spin[k], slab, 0, w.rows[k], w.cols[k], l[k], w.d0[k]);
+        endpoint(c.spin[k], slab, 1, w.rows[k], w.cols[k], l[k], w.d1[k]);
+    }
 
     double s_a, h1_a, h2_a, s_b, h1_b, h2_b;
-    calculate_h_spin_wicks(c.spin[0], slab, rows_a, cols_a, la, d0_a, d1_a, &s_a, &h1_a, &h2_a);
-    calculate_h_spin_wicks(c.spin[1], slab, rows_b, cols_b, lb, d0_b, d1_b, &s_b, &h1_b, &h2_b);
-    double h2_ab = calculate_h_mixed_wicks(
-        c, slab, rows_a, cols_a, la, d0_a, d1_a, rows_b, cols_b, lb, d0_b, d1_b);
+    calculate_h_spin_wicks(c.spin[0], slab, 0, l[0], w, &s_a, &h1_a, &h2_a);
+    calculate_h_spin_wicks(c.spin[1], slab, 1, l[1], w, &s_b, &h1_b, &h2_b);
+    double h2_ab = calculate_h_mixed_wicks(c, slab, l[0], l[1], w);
 
     double core = h2_ab;
     core = fma(h1_a, s_b, core);
@@ -700,6 +782,7 @@ __device__ void calculate_hs_combination_wicks(
 /// @param bra Bra determinant, excited from reference `x`.
 /// @param ket Ket determinant, excited from reference `w`.
 /// @param enuc Nuclear repulsion energy.
+/// @param w Workspace of this thread.
 /// @param h Hamiltonian element to write.
 /// @param s Overlap element to write.
 __device__ void calculate_hs_pair_wicks(
@@ -709,6 +792,7 @@ __device__ void calculate_hs_pair_wicks(
     const DeviceDeterminant &bra,
     const DeviceDeterminant &ket,
     double enuc,
+    const WickWorkspace &w,
     double *h,
     double *s
 ) {
@@ -718,9 +802,9 @@ __device__ void calculate_hs_pair_wicks(
         const DeviceWicksCombination &c = combinations[pair.start + k];
         double hk, sk;
         if (c.spin[0].m == 0 && c.spin[1].m == 0) {
-            calculate_hs_combination_wicks_m0(c, slab, bra, ket, enuc, &hk, &sk);
+            calculate_hs_combination_wicks_m0(c, slab, bra, ket, enuc, w, &hk, &sk);
         } else {
-            calculate_hs_combination_wicks(c, slab, bra, ket, enuc, &hk, &sk);
+            calculate_hs_combination_wicks(c, slab, bra, ket, enuc, w, &hk, &sk);
         }
         *h += hk;
         *s += sk;

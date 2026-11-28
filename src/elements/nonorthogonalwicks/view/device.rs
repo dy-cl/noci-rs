@@ -93,8 +93,6 @@ pub(crate) struct DeviceWicksCombination {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DeviceWicksPair {
-    /// One when the GPU evaluates this pair, zero otherwise.
-    evaluated: u64,
     /// Position of combination `(0, 0)`; combination `(i_\alpha, i_\beta)` is at
     /// `start + i_\alpha n_\beta + i_\beta`.
     start: u64,
@@ -161,7 +159,6 @@ impl DeviceWicks {
                 let idx = x * nref + w;
                 let branches = &view.branches[idx];
                 pairs.push(DeviceWicksPair {
-                    evaluated: 1,
                     start: combinations.len() as u64,
                     na: branches.na as u64,
                     nb: branches.nb as u64,

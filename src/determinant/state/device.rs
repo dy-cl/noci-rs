@@ -1,15 +1,15 @@
 // determinant/state/device.rs
 //! `DeviceDeterminant`, the GPU counterpart of `DeterminantState` and `DeterminantData` in
-//! `state.rs`: a determinant's occupations and parent, with its alpha and beta excitations and
-//! their combined phase measured from that parent. Its layout is fixed so the CUDA struct of the
-//! same name in `device.cuh` beside it reads it field by field.
+//! `state.rs`: a determinant's occupations in its parent frame, the parent, and the phase of its
+//! excitation from that parent. The GPU kernels read the excitation itself from the occupations,
+//! at any rank. Its layout is fixed so the CUDA struct of the same name in `device.cuh` beside it
+//! reads it field by field.
 
 // External crate imports.
 use cudarc::driver::DeviceRepr;
 
 // Crate-root imports.
 use crate::StateScalar;
-use crate::config::MAXEXCIT;
 
 // Parent/sibling imports.
 use super::super::{Bits, NOCIIndex, NOCISpace};
@@ -17,7 +17,7 @@ use super::super::{Bits, NOCIIndex, NOCISpace};
 /// Number of 64-bit words in a bitstring, `WORDS` in `device.cuh`.
 const WORDS: usize = Bits::CAPACITY / 64;
 
-/// One determinant relative to its parent, as the GPU Wick kernels read it.
+/// One determinant, as the GPU kernels read it.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct DeviceDeterminant {
@@ -25,14 +25,8 @@ pub(crate) struct DeviceDeterminant {
     /// word `p / 64`.
     occupation: [[u64; WORDS]; 2],
     /// Parent orbital frame.
-    parent: u32,
-    /// Excitation rank of the alpha and beta spin strings.
-    rank: [u8; 2],
-    /// Hole orbitals of the alpha and beta spin strings, ascending.
-    holes: [[u8; MAXEXCIT]; 2],
-    /// Particle orbitals of the alpha and beta spin strings, ascending.
-    particles: [[u8; MAXEXCIT]; 2],
-    /// Product of the alpha and beta excitation phases.
+    parent: u64,
+    /// Product of the alpha and beta excitation phases from the parent.
     phase: f64,
 }
 
@@ -40,7 +34,7 @@ pub(crate) struct DeviceDeterminant {
 unsafe impl DeviceRepr for DeviceDeterminant {}
 
 impl DeviceDeterminant {
-    /// Collect a determinant's parent-relative excitations.
+    /// Collect a determinant's occupations, parent and excitation phase.
     /// # Arguments:
     /// - `space`: Determinant space holding the determinant.
     /// - `index`: Determinant in `space`.
@@ -51,19 +45,15 @@ impl DeviceDeterminant {
         index: NOCIIndex,
     ) -> Self {
         let state = space.determinant(index);
-        let alpha = &space.alpha(index).data;
-        let beta = &space.beta(index).data;
+        let phase = space.alpha(index).data.phase * space.beta(index).data.phase;
         let mut occupation = [[0; WORDS]; 2];
         occupation[0].copy_from_slice(state.alpha.words());
         occupation[1].copy_from_slice(state.beta.words());
 
         Self {
             occupation,
-            parent: space.parent(index) as u32,
-            rank: [alpha.cache.rank, beta.cache.rank],
-            holes: [alpha.cache.holes, beta.cache.holes],
-            particles: [alpha.cache.particles, beta.cache.particles],
-            phase: alpha.phase * beta.phase,
+            parent: state.parent as u64,
+            phase,
         }
     }
 }

@@ -5,20 +5,14 @@
 
 #pragma once
 
-/// @brief One determinant: its occupations and parent, with its excitations relative to that
-/// parent.
+/// @brief One determinant: its occupations in its parent frame, the parent, and the phase of its
+/// excitation from that parent.
 struct DeviceDeterminant {
     /// Alpha and beta occupation bitstrings, orbital `p` at bit `p % 64` of word `p / 64`.
     unsigned long long occupation[2][WORDS];
     /// Parent orbital frame.
-    unsigned int parent;
-    /// Excitation rank of the alpha and beta spin strings.
-    unsigned char rank[2];
-    /// Hole orbitals of the alpha and beta spin strings, ascending.
-    unsigned char holes[2][MAXEXCIT];
-    /// Particle orbitals of the alpha and beta spin strings, ascending.
-    unsigned char particles[2][MAXEXCIT];
-    /// Product of the alpha and beta excitation phases.
+    unsigned long long parent;
+    /// Product of the alpha and beta excitation phases from the parent.
     double phase;
 };
 

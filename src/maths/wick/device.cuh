@@ -1,26 +1,25 @@
 // maths/wick/device.cuh
-// Device counterparts of the fixed-rank determinant routines of `maths/wick.rs`: determinants and
-// cofactor matrices by the pivot-free Faddeev-LeVerrier recurrence of `det_const` and
-// `adjugate_transpose_const`, second minors as `second_minor_const` forms them, and the row-major
-// rank-four tensor index. Matrices are row-major with runtime order up to `MAXL`.
+// Device counterparts of the determinant routines of `maths/wick.rs`: determinants and cofactor
+// matrices by the pivot-free Faddeev-LeVerrier recurrence of `det_const` and
+// `adjugate_transpose_const`, which every order and singular matrices share, second minors as
+// `second_minor_const` forms them, and the row-major rank-four tensor index. Matrices are row-major
+// of any order; the caller supplies the recurrence's work area.
 
 #pragma once
-
-/// Largest contraction-determinant order of one spin: a bra and a ket excitation of full rank.
-#define MAXL (2 * MAXEXCIT)
 
 /// @brief Determinant of a row-major `n x n` matrix by the Faddeev-LeVerrier recurrence, the
 /// counterpart of `det_const`.
 /// @param matrix Row-major matrix.
-/// @param n Order, at most `MAXL`.
+/// @param n Order.
+/// @param work Work area of `2 n^2` entries.
 /// @return The determinant, one for `n = 0`.
-__device__ double determinant(const double *matrix, int n) {
+__device__ double determinant(const double *matrix, int n, double *work) {
     if (n == 0) {
         return 1.0;
     }
 
-    double b[MAXL * MAXL];
-    double product[MAXL * MAXL];
+    double *b = work;
+    double *product = work + n * n;
 
     // Start the recurrence with `B_0 = I`.
     for (int i = 0; i < n * n; ++i) {
@@ -66,15 +65,16 @@ __device__ double determinant(const double *matrix, int n) {
 /// `adjugate_transpose_const`.
 /// @param cof Row-major cofactor matrix to write; untouched for `n = 0`.
 /// @param matrix Row-major matrix.
-/// @param n Order, at most `MAXL`.
+/// @param n Order.
+/// @param work Work area of `2 n^2` entries.
 /// @return The determinant, one for `n = 0`.
-__device__ double adjugate_transpose(double *cof, const double *matrix, int n) {
+__device__ double adjugate_transpose(double *cof, const double *matrix, int n, double *work) {
     if (n == 0) {
         return 1.0;
     }
 
-    double b[MAXL * MAXL];
-    double product[MAXL * MAXL];
+    double *b = work;
+    double *product = work + n * n;
 
     for (int i = 0; i < n * n; ++i) {
         b[i] = 0.0;
