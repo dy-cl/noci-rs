@@ -441,9 +441,13 @@ impl DeviceContractionPoint {
         let mut ss = output()?;
         let one = (1, [0, 0, 0]);
 
+        // Every intermediate below is written in full before it is read, by a product with
+        // `\beta = 0` or a kernel covering every element, so it is left uninitialised.
+        let scratch = |n: usize| unsafe { stream.alloc::<f64>(n) };
+
         for point in &spin.points {
             // Ket singles, `t_{knb} = \sum_j G_{jk} c_{jnb}`.
-            let mut t1 = stream.alloc_zeros::<f64>(o * nb * v)?;
+            let mut t1 = scratch(o * nb * v)?;
             gemm(
                 blas,
                 (true, false),
@@ -462,7 +466,7 @@ impl DeviceContractionPoint {
             let mut m2 = None;
             let mut zy = None;
             if let Some(c2) = doubles_in {
-                let mut t = stream.alloc_zeros::<f64>(npair * v * v)?;
+                let mut t = scratch(npair * v * v)?;
                 gemm(
                     blas,
                     (true, false),
@@ -474,7 +478,7 @@ impl DeviceContractionPoint {
                     &mut t,
                 );
                 if fock {
-                    let mut m = stream.alloc_zeros::<f64>(npair * v * v)?;
+                    let mut m = scratch(npair * v * v)?;
                     gemm(
                         blas,
                         (true, false),
@@ -487,7 +491,7 @@ impl DeviceContractionPoint {
                     );
                     m2 = Some(m);
                 }
-                let mut z = stream.alloc_zeros::<f64>(v * 2 * o)?;
+                let mut z = scratch(v * 2 * o)?;
                 let (np, vv, width) = (npair as u64, v as u64, 2 * o as u64);
                 let mut launch = stream.launch_builder(&kernels.lowered);
                 launch
@@ -505,7 +509,7 @@ impl DeviceContractionPoint {
             // Lower the rank through `\alpha`, `r_0 = c_0 + \sum_{kb} t_{knb} \alpha_{kb}`, fold in the
             // doubles of vector zero, and carry the virtual index through `Q`.
             let (ou, nbu, vu) = (o as u64, nb as u64, v as u64);
-            let mut r0 = stream.alloc_zeros::<f64>(nb)?;
+            let mut r0 = scratch(nb)?;
             let mut launch = stream.launch_builder(&kernels.traced);
             launch.arg(&t1).arg(&point.alpha).arg(&c.c0).arg(&1.0f64);
             launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut r0);
@@ -517,7 +521,7 @@ impl DeviceContractionPoint {
                 launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut r0).arg(&mut t1);
                 unsafe { launch.launch(threads(1)) }?;
             }
-            let mut r1 = stream.alloc_zeros::<f64>(o * nb * v)?;
+            let mut r1 = scratch(o * nb * v)?;
             gemm(
                 blas,
                 (false, true),
@@ -533,13 +537,13 @@ impl DeviceContractionPoint {
             // `s_{ina} = f_{ai} r_0 + e_0 r_{ina} + (r f_{vv}^T)_{ina} - (f_{oo}^T r)_{ina}`, with the
             // doubles of vector zero through `\tilde f`.
             let sigma = if fock {
-                let mut s0 = stream.alloc_zeros::<f64>(nb)?;
+                let mut s0 = scratch(nb)?;
                 let mut launch = stream.launch_builder(&kernels.traced);
                 launch.arg(&r1).arg(&point.f_ov).arg(&r0).arg(&point.e0);
                 launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut s0);
                 unsafe { launch.launch(threads(nb)) }?;
 
-                let mut vv = stream.alloc_zeros::<f64>(o * nb * v)?;
+                let mut vv = scratch(o * nb * v)?;
                 gemm(
                     blas,
                     (false, true),
@@ -550,7 +554,7 @@ impl DeviceContractionPoint {
                     one,
                     &mut vv,
                 );
-                let mut oo = stream.alloc_zeros::<f64>(o * nb * v)?;
+                let mut oo = scratch(o * nb * v)?;
                 gemm(
                     blas,
                     (true, false),
@@ -563,7 +567,7 @@ impl DeviceContractionPoint {
                 );
                 let y = match &zy {
                     Some(z) => {
-                        let mut y = stream.alloc_zeros::<f64>(o * v)?;
+                        let mut y = scratch(o * v)?;
                         let fy = z.slice(o..);
                         gemm(
                             blas,
@@ -580,7 +584,7 @@ impl DeviceContractionPoint {
                     None => None,
                 };
 
-                let mut s1 = stream.alloc_zeros::<f64>(o * nb * v)?;
+                let mut s1 = scratch(o * nb * v)?;
                 let mut launch = stream.launch_builder(&kernels.sigma);
                 launch
                     .arg(&r0)
@@ -628,7 +632,7 @@ impl DeviceContractionPoint {
             let fixed = (npair, [0, v * v, v * v]);
             let after = (npair, [v * v, 0, v * v]);
             let sandwich = |x: &CudaSlice<f64>| -> Result<CudaSlice<f64>, DriverError> {
-                let mut half = stream.alloc_zeros::<f64>(npair * v * v)?;
+                let mut half = scratch(npair * v * v)?;
                 gemm(
                     blas,
                     (false, false),
@@ -639,7 +643,7 @@ impl DeviceContractionPoint {
                     fixed,
                     &mut half,
                 );
-                let mut out = stream.alloc_zeros::<f64>(npair * v * v)?;
+                let mut out = scratch(npair * v * v)?;
                 gemm(
                     blas,
                     (false, true),
@@ -656,7 +660,7 @@ impl DeviceContractionPoint {
             let (qm, vvt) = match (&m2, &r) {
                 (Some(m2), Some(r)) => {
                     let qm = sandwich(m2)?;
-                    let mut vvt = stream.alloc_zeros::<f64>(npair * v * v)?;
+                    let mut vvt = scratch(npair * v * v)?;
                     gemm(
                         blas,
                         (false, true),
@@ -1141,7 +1145,8 @@ impl DeviceContractedPair {
                         slots: &CudaSlice<DeviceStringSlot>,
                         v: usize|
              -> Result<CudaSlice<f64>, DriverError> {
-                let mut m = stream.alloc_zeros::<f64>(ncol * nsingle)?;
+                // Written in full by the kernel below, so left uninitialised.
+                let mut m = unsafe { stream.alloc::<f64>(ncol * nsingle) }?;
                 let (ns, nc, vu) = (nsingle as u64, ncol as u64, v as u64);
                 let mut launch = stream.launch_builder(&kernels.singles);
                 launch
