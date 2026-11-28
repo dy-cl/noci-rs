@@ -35,7 +35,10 @@ __device__ double reduce(double value, double *shared) {
 }
 
 /// @brief Contract generalised-Fock rows, `y_l = \sum_r (F_{lr} - shift S_{lr}) c_r`, over the
-/// GPU-evaluated reference pairs.
+/// GPU-evaluated reference pairs. As `calculate_fs_pairs_wicks` does, each block first evaluates
+/// the bra's factor row over the distinct ket spin strings once, then combines every ket of a
+/// distinct reference from its alpha and beta factors; kets of the bra's own parent use the
+/// orthogonal rules.
 /// @param pairs Location of each ordered reference pair's combinations, `nref x nref`.
 /// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
@@ -49,6 +52,11 @@ __device__ double reduce(double value, double *shared) {
 /// @param right Ket determinants, the order of `c`.
 /// @param c Coefficients of the ket determinants.
 /// @param nright Number of ket determinants.
+/// @param strings Distinct ket spin strings, the alpha ones first.
+/// @param nalpha Number of distinct ket alpha spin strings.
+/// @param nstring Number of distinct ket spin strings.
+/// @param slots Alpha and beta spin-string positions of each ket.
+/// @param factors Overlap and Fock factors of every spin string, one row per block.
 /// @param shift Overlap shift of the Fock operator.
 /// @param y Contracted rows to write, one per bra.
 extern "C" __global__ void contract_fock_rows(
@@ -65,15 +73,35 @@ extern "C" __global__ void contract_fock_rows(
     const DeviceDeterminant *right,
     const double *c,
     unsigned long long nright,
+    const DeviceSpinString *strings,
+    unsigned long long nalpha,
+    unsigned long long nstring,
+    const unsigned long long *slots,
+    double *factors,
     double shift,
     double *y
 ) {
     __shared__ double shared[THREADS];
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
     WickWorkspace w = wick_workspace(scratch + thread * wick_workspace_size(lmax), (int)lmax);
+    double *row = factors + blockIdx.x * 2 * nstring;
 
     for (unsigned long long l = blockIdx.x; l < nleft; l += gridDim.x) {
         const DeviceDeterminant bra = left[l];
+
+        // The bra's factor row: `(S_\sigma, F_\sigma)` of every distinct ket spin string of
+        // another reference, evaluated once.
+        for (unsigned long long j = threadIdx.x; j < nstring; j += THREADS) {
+            const DeviceSpinString &string = strings[j];
+            if (string.parent == bra.parent) {
+                continue;
+            }
+            const DeviceWicksPair &pair = pairs[bra.parent * nref + string.parent];
+            int s = j < nalpha ? 0 : 1;
+            calculate_fs_factor_wicks(
+                pair, combinations, slab, bra, string, s, w, &row[2 * j], &row[2 * j + 1]);
+        }
+        __syncthreads();
 
         // This thread's share of the row, kets in a fixed stride.
         double sum = 0.0;
@@ -87,8 +115,11 @@ extern "C" __global__ void contract_fock_rows(
                 }
                 calculate_fs_pair_orthogonal(parent, integrals, bra, ket, &f, &s);
             } else {
-                const DeviceWicksPair &pair = pairs[bra.parent * nref + ket.parent];
-                calculate_fs_pair_wicks(pair, combinations, slab, bra, ket, w, &f, &s);
+                // `S = S_\alpha S_\beta` and `F = F_\alpha S_\beta + S_\alpha F_\beta`.
+                const double *alpha = &row[2 * slots[2 * r]];
+                const double *beta = &row[2 * slots[2 * r + 1]];
+                s = alpha[0] * beta[0];
+                f = alpha[1] * beta[0] + alpha[0] * beta[1];
             }
             sum = fma(f - shift * s, c[r], sum);
         }

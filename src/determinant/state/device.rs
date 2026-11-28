@@ -1,9 +1,9 @@
 // determinant/state/device.rs
-//! `DeviceDeterminant`, the GPU counterpart of `DeterminantState` and `DeterminantData` in
-//! `state.rs`: a determinant's occupations in its parent frame, the parent, and the phase of its
-//! excitation from that parent. The GPU kernels read the excitation itself from the occupations,
-//! at any rank. Its layout is fixed so the CUDA struct of the same name in `device.cuh` beside it
-//! reads it field by field.
+//! `DeviceDeterminant` and `DeviceSpinString`, the GPU counterparts of `DeterminantState` with
+//! `DeterminantData` and of `SpinStringState` with `SpinStringData` in `state.rs`: occupations in
+//! the parent frame, the parent, and the phases of the excitations from that parent. The GPU kernels
+//! read the excitations themselves from the occupations, at any rank. Their layouts are fixed so
+//! the CUDA structs of the same names in `device.cuh` beside it read them field by field.
 
 // External crate imports.
 use cudarc::driver::DeviceRepr;
@@ -13,6 +13,7 @@ use crate::StateScalar;
 
 // Parent/sibling imports.
 use super::super::{Bits, NOCIIndex, NOCISpace};
+use super::SpinStringState;
 
 /// Number of 64-bit words in a bitstring, `WORDS` in `device.cuh`.
 const WORDS: usize = Bits::CAPACITY / 64;
@@ -26,12 +27,25 @@ pub(crate) struct DeviceDeterminant {
     occupation: [[u64; WORDS]; 2],
     /// Parent orbital frame.
     parent: u64,
-    /// Product of the alpha and beta excitation phases from the parent.
+    /// Alpha and beta excitation phases from the parent.
+    phase: [f64; 2],
+}
+
+/// One spin string, as the GPU factor rows read it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct DeviceSpinString {
+    /// Occupation bitstring in the parent frame, orbital `p` at bit `p % 64` of word `p / 64`.
+    occupation: [u64; WORDS],
+    /// Parent orbital frame.
+    parent: u64,
+    /// Excitation phase from the parent's spin string.
     phase: f64,
 }
 
-// Plain data with a C layout, so the driver may copy it byte for byte.
+// Plain data with a C layout, so the driver may copy them byte for byte.
 unsafe impl DeviceRepr for DeviceDeterminant {}
+unsafe impl DeviceRepr for DeviceSpinString {}
 
 impl DeviceDeterminant {
     /// Collect a determinant's occupations, parent and excitation phase.
@@ -45,7 +59,7 @@ impl DeviceDeterminant {
         index: NOCIIndex,
     ) -> Self {
         let state = space.determinant(index);
-        let phase = space.alpha(index).data.phase * space.beta(index).data.phase;
+        let phase = [space.alpha(index).data.phase, space.beta(index).data.phase];
         let mut occupation = [[0; WORDS]; 2];
         occupation[0].copy_from_slice(state.alpha.words());
         occupation[1].copy_from_slice(state.beta.words());
@@ -54,6 +68,28 @@ impl DeviceDeterminant {
             occupation,
             parent: state.parent as u64,
             phase,
+        }
+    }
+}
+
+impl DeviceSpinString {
+    /// Collect a spin string's occupation, parent and excitation phase.
+    /// # Arguments:
+    /// - `string`: Spin string of a parent.
+    /// - `parent`: Parent orbital frame of the spin string.
+    /// # Returns:
+    /// - `DeviceSpinString`: Its record for the GPU.
+    pub(crate) fn new(
+        string: &SpinStringState,
+        parent: usize,
+    ) -> Self {
+        let mut occupation = [0; WORDS];
+        occupation.copy_from_slice(string.occupation.words());
+
+        Self {
+            occupation,
+            parent: parent as u64,
+            phase: string.data.phase,
         }
     }
 }

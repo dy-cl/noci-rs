@@ -1,18 +1,29 @@
 // determinant/state/device.cuh
-// `DeviceDeterminant`, laid out as the struct of the same name in `device.rs`, with the bitstring
-// operations the device kernels apply to its occupations, counterparts of those of `Bits` in
-// `determinant/bits.rs`.
+// `DeviceDeterminant` and `DeviceSpinString`, laid out as the structs of the same names in
+// `device.rs`, with the bitstring operations the device kernels apply to their occupations,
+// counterparts of those of `Bits` in `determinant/bits.rs`.
 
 #pragma once
 
-/// @brief One determinant: its occupations in its parent frame, the parent, and the phase of its
-/// excitation from that parent.
+/// @brief One determinant: its occupations in its parent frame, the parent, and the phases of its
+/// alpha and beta excitations from that parent.
 struct DeviceDeterminant {
     /// Alpha and beta occupation bitstrings, orbital `p` at bit `p % 64` of word `p / 64`.
     unsigned long long occupation[2][WORDS];
     /// Parent orbital frame.
     unsigned long long parent;
-    /// Product of the alpha and beta excitation phases from the parent.
+    /// Alpha and beta excitation phases from the parent.
+    double phase[2];
+};
+
+/// @brief One spin string: its occupation in its parent frame, the parent, and the phase of its
+/// excitation from the parent's spin string.
+struct DeviceSpinString {
+    /// Occupation bitstring, orbital `p` at bit `p % 64` of word `p / 64`.
+    unsigned long long occupation[WORDS];
+    /// Parent orbital frame.
+    unsigned long long parent;
+    /// Excitation phase from the parent's spin string.
     double phase;
 };
 

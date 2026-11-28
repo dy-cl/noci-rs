@@ -13,10 +13,11 @@ use num_complex::Complex64;
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::determinant::{DeviceDeterminant, NOCIIndex};
+use crate::determinant::{Bits, DeviceDeterminant, DeviceSpinString, NOCIIndex};
 use crate::elements::nonorthogonalwicks::DeviceWicks;
 use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
 use crate::gpu::Device;
+use crate::hash::FastMap;
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
 const KERNELS: &str = include_str!(concat!(env!("OUT_DIR"), "/noci/matrix/device.ptx"));
@@ -34,6 +35,8 @@ const BLOCKS: usize = 4;
 struct DeviceRowBatch {
     /// Position in the caller's rows of each sorted bra.
     rows: Vec<usize>,
+    /// Position in the caller's columns of each sorted ket.
+    columns: Vec<usize>,
     /// Bra determinants, sorted.
     bras: CudaSlice<DeviceDeterminant>,
     /// Ket determinants, sorted.
@@ -50,6 +53,22 @@ struct DeviceRowBatch {
     nright: u64,
     /// Grid of a few blocks per multiprocessor.
     config: LaunchConfig,
+}
+
+/// The distinct ket spin strings of one call with each ket's alpha and beta positions among them,
+/// the counterpart of the ket side of `SpinPairRows`, and a factor row per block for the bra in
+/// hand. The ket spin strings do not depend on the bra, so they are collected once per call.
+struct DeviceSpinRows {
+    /// Distinct ket spin strings, the alpha ones first.
+    strings: CudaSlice<DeviceSpinString>,
+    /// Number of distinct alpha spin strings.
+    nalpha: u64,
+    /// Number of distinct spin strings.
+    nstring: u64,
+    /// Alpha and beta spin-string positions of each sorted ket.
+    slots: CudaSlice<u64>,
+    /// Overlap and Fock factor of every spin string, one row per block.
+    factors: CudaSlice<f64>,
 }
 
 /// Row contractions of the GPU-evaluated determinant pairs.
@@ -153,6 +172,7 @@ impl DeviceNOCIRows {
 
         let stream = &self.device.stream;
         let mut batch = DeviceRowBatch::new(&self.device, data, (left, right), c)?;
+        let mut rows = DeviceSpinRows::new(&self.device, data, right, &batch)?;
         let mut y = stream.alloc_zeros::<f64>(left.len())?;
         let nref = self.wicks.nref as u64;
 
@@ -168,6 +188,11 @@ impl DeviceNOCIRows {
             .arg(&batch.kets)
             .arg(&batch.coefficients)
             .arg(&batch.nright);
+        launch
+            .arg(&rows.strings)
+            .arg(&rows.nalpha)
+            .arg(&rows.nstring);
+        launch.arg(&rows.slots).arg(&mut rows.factors);
         launch.arg(&shift).arg(&mut y);
         unsafe { launch.launch(batch.config) }?;
 
@@ -293,6 +318,7 @@ impl DeviceRowBatch {
 
         Ok(Self {
             rows,
+            columns,
             bras: stream.clone_htod(&bras)?,
             kets: stream.clone_htod(&kets)?,
             coefficients: stream.clone_htod(&coefficients)?,
@@ -323,5 +349,65 @@ impl DeviceRowBatch {
             values[row] = value;
         }
         values
+    }
+}
+
+impl DeviceSpinRows {
+    /// Collect the distinct ket spin strings of one call, the alpha ones first, and each sorted
+    /// ket's positions among them.
+    /// # Arguments:
+    /// - `device`: GPU of the call.
+    /// - `data`: Shared NOCI data holding the determinant space.
+    /// - `right`: Column determinants in the caller's order.
+    /// - `batch`: The call's sorted determinants and grid.
+    /// # Returns:
+    /// - `Result<DeviceSpinRows, DriverError>`: The spin strings and factor rows on the GPU.
+    fn new<T: NOCIScalar>(
+        device: &Device,
+        data: &NOCIData<'_, T>,
+        right: &[NOCIIndex],
+        batch: &DeviceRowBatch,
+    ) -> Result<Self, DriverError> {
+        let stream = &device.stream;
+
+        // Within one parent a spin string is identified by its occupation; index each distinct one
+        // the first time a sorted ket shows it.
+        let mut strings = [Vec::new(), Vec::new()];
+        let mut seen: [FastMap<(usize, Bits), u64>; 2] = Default::default();
+        let mut slots = Vec::with_capacity(2 * right.len());
+        for &k in &batch.columns {
+            let index = right[k];
+            let parent = data.space.parent(index);
+            for (s, string) in [data.space.alpha(index), data.space.beta(index)]
+                .into_iter()
+                .enumerate()
+            {
+                let slot = *seen[s]
+                    .entry((parent, string.occupation))
+                    .or_insert_with(|| {
+                        strings[s].push(DeviceSpinString::new(string, parent));
+                        strings[s].len() as u64 - 1
+                    });
+                slots.push(slot);
+            }
+        }
+
+        // Beta positions follow the alpha strings.
+        let nalpha = strings[0].len() as u64;
+        for slot in slots.iter_mut().skip(1).step_by(2) {
+            *slot += nalpha;
+        }
+        let [alpha, beta] = strings;
+        let strings = [alpha, beta].concat();
+        let nstring = strings.len() as u64;
+        let blocks = batch.config.grid_dim.0 as usize;
+
+        Ok(Self {
+            strings: stream.clone_htod(&strings)?,
+            nalpha,
+            nstring,
+            slots: stream.clone_htod(&slots)?,
+            factors: stream.alloc_zeros(2 * strings.len().max(1) * blocks)?,
+        })
     }
 }

@@ -185,17 +185,15 @@ __device__ int jslot(int m1, int m2, int other, int fixed, bool *swap) {
 /// the orbitals below `N_occ` it leaves empty and its particles the orbitals from `N_occ` it fills,
 /// both ascending.
 /// @param spin Same-spin intermediates of the combination.
-/// @param bra Bra determinant, excited from reference `x`.
-/// @param ket Ket determinant, excited from reference `w`.
-/// @param s `0` for alpha, `1` for beta.
+/// @param bra Bra spin-string occupation, excited from reference `x`.
+/// @param ket Ket spin-string occupation, excited from reference `w`.
 /// @param rows Row labels `r_\eta` to write.
 /// @param cols Column labels `c_z` to write.
 /// @return The order `L = R_x + R_w`.
 __device__ int labels(
     const DeviceWicksSpin &spin,
-    const DeviceDeterminant &bra,
-    const DeviceDeterminant &ket,
-    int s,
+    const unsigned long long *bra,
+    const unsigned long long *ket,
     int *rows,
     int *cols
 ) {
@@ -207,7 +205,7 @@ __device__ int labels(
     int rx = 0;
     int ax = 0;
     for (int p = 0; p < nmo; ++p) {
-        bool filled = (bra.occupation[s][p >> 6] >> (p & 63)) & 1;
+        bool filled = (bra[p >> 6] >> (p & 63)) & 1;
         if (p < nocc && !filled) {
             cols[rx++] = p;
         } else if (p >= nocc && filled) {
@@ -219,7 +217,7 @@ __device__ int labels(
     int rw = 0;
     int bw = 0;
     for (int p = 0; p < nmo; ++p) {
-        bool filled = (ket.occupation[s][p >> 6] >> (p & 63)) & 1;
+        bool filled = (ket[p >> 6] >> (p & 63)) & 1;
         if (p < nocc && !filled) {
             rows[rx + rw++] = nvirt + p;
         } else if (p >= nocc && filled) {
@@ -284,8 +282,8 @@ __device__ void mix(
 /// one empty distribution.
 /// @param spin Same-spin intermediates of the combination.
 /// @param slab Device slab of `DeviceWicks`.
-/// @param bra Bra determinant, excited from reference `x`.
-/// @param ket Ket determinant, excited from reference `w`.
+/// @param bra Bra spin-string occupation, excited from reference `x`.
+/// @param ket Ket spin-string occupation, excited from reference `w`.
 /// @param s `0` for alpha, `1` for beta.
 /// @param w Workspace of this thread.
 /// @param overlap Overlap factor to write.
@@ -293,8 +291,8 @@ __device__ void mix(
 __device__ void calculate_fs_spin_wicks(
     const DeviceWicksSpin &spin,
     const double *slab,
-    const DeviceDeterminant &bra,
-    const DeviceDeterminant &ket,
+    const unsigned long long *bra,
+    const unsigned long long *ket,
     int s,
     const WickWorkspace &w,
     double *overlap,
@@ -302,7 +300,7 @@ __device__ void calculate_fs_spin_wicks(
 ) {
     int *rows = w.rows[s];
     int *cols = w.cols[s];
-    int l = labels(spin, bra, ket, s, rows, cols);
+    int l = labels(spin, bra, ket, rows, cols);
     int m = (int)spin.m;
     *overlap = 0.0;
     *fock = 0.0;
@@ -344,51 +342,46 @@ __device__ void calculate_fs_spin_wicks(
     *fock = spin.pref * sum_f;
 }
 
-/// @brief Generalised-Fock and overlap elements of one determinant pair, the counterpart of the
-/// Wick path of `Fock`: each spin's factors sum over its own near-zero branches, then
-/// `S = p S_\alpha S_\beta` and `F = p (F_\alpha S_\beta + S_\alpha F_\beta)` with the excitation
-/// phases `p`.
+/// @brief Overlap and generalised-Fock factors of one pair of spin strings, summed over the
+/// near-zero branches of their spin and carrying both excitation phases, the counterpart of one
+/// source of `xw_spin_factor_row`. A determinant pair's elements follow from its two spin factors,
+/// `S = S_\alpha S_\beta` and `F = F_\alpha S_\beta + S_\alpha F_\beta`.
 /// @param pair Location of the reference pair's combinations.
 /// @param combinations Intermediates of every combination.
 /// @param slab Device slab of `DeviceWicks`.
 /// @param bra Bra determinant, excited from reference `x`.
-/// @param ket Ket determinant, excited from reference `w`.
+/// @param ket Ket spin string, excited from reference `w`.
+/// @param s `0` for alpha, `1` for beta.
 /// @param w Workspace of this thread.
-/// @param f Generalised-Fock element to write.
-/// @param s Overlap element to write.
-__device__ void calculate_fs_pair_wicks(
+/// @param overlap Overlap factor to write.
+/// @param fock Generalised-Fock factor to write.
+__device__ void calculate_fs_factor_wicks(
     const DeviceWicksPair &pair,
     const DeviceWicksCombination *combinations,
     const double *slab,
     const DeviceDeterminant &bra,
-    const DeviceDeterminant &ket,
+    const DeviceSpinString &ket,
+    int s,
     const WickWorkspace &w,
-    double *f,
-    double *s
+    double *overlap,
+    double *fock
 ) {
-    double sa = 0.0;
-    double fa = 0.0;
-    for (unsigned long long k = 0; k < pair.na; ++k) {
+    // Branch `k` of this spin is combination `(k, 0)` for alpha and `(0, k)` for beta.
+    unsigned long long branches = s == 0 ? pair.na : pair.nb;
+    unsigned long long step = s == 0 ? pair.nb : 1;
+    double sum_s = 0.0;
+    double sum_f = 0.0;
+    for (unsigned long long k = 0; k < branches; ++k) {
+        const DeviceWicksSpin &spin = combinations[pair.start + k * step].spin[s];
         double so, fo;
-        const DeviceWicksCombination &c = combinations[pair.start + k * pair.nb];
-        calculate_fs_spin_wicks(c.spin[0], slab, bra, ket, 0, w, &so, &fo);
-        sa += so;
-        fa += fo;
+        calculate_fs_spin_wicks(spin, slab, bra.occupation[s], ket.occupation, s, w, &so, &fo);
+        sum_s += so;
+        sum_f += fo;
     }
 
-    double sb = 0.0;
-    double fb = 0.0;
-    for (unsigned long long k = 0; k < pair.nb; ++k) {
-        double so, fo;
-        const DeviceWicksCombination &c = combinations[pair.start + k];
-        calculate_fs_spin_wicks(c.spin[1], slab, bra, ket, 1, w, &so, &fo);
-        sb += so;
-        fb += fo;
-    }
-
-    double phase = bra.phase * ket.phase;
-    *s = phase * (sa * sb);
-    *f = phase * (fa * sb + sa * fb);
+    double phase = bra.phase[s] * ket.phase;
+    *overlap = phase * sum_s;
+    *fock = phase * sum_f;
 }
 
 /// @brief Determinant, cofactors, one-column term `R` and two-column term `Q` of one spin with
@@ -475,8 +468,8 @@ __device__ void calculate_hs_combination_wicks_m0(
     double *h,
     double *s
 ) {
-    int la = labels(c.spin[0], bra, ket, 0, w.rows[0], w.cols[0]);
-    int lb = labels(c.spin[1], bra, ket, 1, w.rows[1], w.cols[1]);
+    int la = labels(c.spin[0], bra.occupation[0], ket.occupation[0], w.rows[0], w.cols[0]);
+    int lb = labels(c.spin[1], bra.occupation[1], ket.occupation[1], w.rows[1], w.cols[1]);
     double det_a, det_b, r_a, r_b, q_a, q_b;
     calculate_h_spin_wicks_m0(c.spin[0], slab, 0, la, w, &det_a, &r_a, &q_a);
     calculate_h_spin_wicks_m0(c.spin[1], slab, 1, lb, w, &det_b, &r_b, &q_b);
@@ -515,7 +508,8 @@ __device__ void calculate_hs_combination_wicks_m0(
     core = fma(q_b, det_a, core);
     core += mixed;
 
-    double p = bra.phase * ket.phase * c.spin[0].pref * c.spin[1].pref;
+    double phase = bra.phase[0] * bra.phase[1] * ket.phase[0] * ket.phase[1];
+    double p = phase * c.spin[0].pref * c.spin[1].pref;
     *h = p * core;
     *s = p * det_ab;
 }
@@ -751,7 +745,7 @@ __device__ void calculate_hs_combination_wicks(
 ) {
     int l[2];
     for (int k = 0; k < 2; ++k) {
-        l[k] = labels(c.spin[k], bra, ket, k, w.rows[k], w.cols[k]);
+        l[k] = labels(c.spin[k], bra.occupation[k], ket.occupation[k], w.rows[k], w.cols[k]);
         endpoint(c.spin[k], slab, 0, w.rows[k], w.cols[k], l[k], w.d0[k]);
         endpoint(c.spin[k], slab, 1, w.rows[k], w.cols[k], l[k], w.d1[k]);
     }
@@ -767,7 +761,8 @@ __device__ void calculate_hs_combination_wicks(
     core = fma(0.5 * h2_a, s_b, core);
     core = fma(0.5 * h2_b, s_a, core);
 
-    double p = bra.phase * ket.phase * c.spin[0].pref * c.spin[1].pref;
+    double phase = bra.phase[0] * bra.phase[1] * ket.phase[0] * ket.phase[1];
+    double p = phase * c.spin[0].pref * c.spin[1].pref;
     double overlap = p * (s_a * s_b);
     *s = overlap;
     *h = fma(enuc, overlap, p * core);

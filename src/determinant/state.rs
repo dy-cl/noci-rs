@@ -8,7 +8,7 @@ mod device;
 
 // Crate-visible type re-exports.
 #[cfg(feature = "gpu")]
-pub(crate) use device::DeviceDeterminant;
+pub(crate) use device::{DeviceDeterminant, DeviceSpinString};
 
 // Crate-root imports.
 use crate::basis::{excitation_between, excitation_phase_bits};
