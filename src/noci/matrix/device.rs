@@ -20,7 +20,7 @@ use crate::gpu::Device;
 use crate::hash::FastMap;
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
-const KERNELS: &str = include_str!(concat!(env!("OUT_DIR"), "/noci/matrix/device.ptx"));
+const KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/noci/matrix/device.fatbin"));
 
 /// Threads per block, matching `THREADS` in `device.cu`.
 const THREADS: u32 = 128;
@@ -28,7 +28,7 @@ const THREADS: u32 = 128;
 /// Resident blocks per streaming multiprocessor the row grid aims for.
 const BLOCKS: usize = 4;
 
-/// One call's determinants, coefficients, workspace and launch configuration on the GPU. Bras and
+/// One call's determinants, coefficients, scratch and launch configuration on the GPU. Bras and
 /// kets are sorted by parent and then by their alpha and beta excitation ranks, so neighbouring
 /// threads evaluate pairs of the same kind and size, and the blocks taking rows in a stride share
 /// the expensive rows evenly.
@@ -43,7 +43,7 @@ struct DeviceRowBatch {
     kets: CudaSlice<DeviceDeterminant>,
     /// Coefficients of the sorted ket determinants.
     coefficients: CudaSlice<f64>,
-    /// Workspace of every thread of the grid.
+    /// Scratch of every thread of the grid.
     scratch: CudaSlice<f64>,
     /// Largest contraction order of either spin.
     lmax: u64,
@@ -252,9 +252,9 @@ impl DeviceNOCIRows {
 }
 
 impl DeviceRowBatch {
-    /// Copy one call's determinants and coefficients to the GPU and size its grid and workspace.
+    /// Copy one call's determinants and coefficients to the GPU and size its grid and scratch.
     /// The grid holds a few blocks per multiprocessor, each taking rows in a fixed stride, so the
-    /// workspace scales with the resident threads rather than with the rows.
+    /// scratch scales with the resident threads rather than with the rows.
     /// # Arguments:
     /// - `device`: GPU of the call.
     /// - `data`: Shared NOCI data holding the determinant space.
@@ -311,7 +311,7 @@ impl DeviceRowBatch {
             .collect::<Vec<_>>();
         let coefficients = columns.iter().map(|&k| c[k].re()).collect::<Vec<f64>>();
 
-        // `11 L^2 + 2 L` entries for every thread of the grid, as `wick_workspace_size` in
+        // `11 L^2 + 2 L` entries for every thread of the grid, as `wick_scratch_size` in
         // `elements/nonorthogonalwicks/eval/device.cuh` lays them out.
         let blocks = left.len().min(BLOCKS * device.sms).max(1);
         let size = (11 * lmax * lmax + 2 * lmax) * blocks * THREADS as usize;

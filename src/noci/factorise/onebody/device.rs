@@ -24,9 +24,9 @@ use crate::gpu::Device;
 use super::{OneBodyBlock, OneBodyContraction, OneBodyFactorisation};
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
-const KERNELS: &str = include_str!(concat!(
+const KERNELS: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
-    "/noci/factorise/onebody/device.ptx"
+    "/noci/factorise/onebody/device.fatbin"
 ));
 
 /// Threads per warp, matching `WARP` in `device.cu`.

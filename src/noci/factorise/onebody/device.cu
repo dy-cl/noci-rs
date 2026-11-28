@@ -1,6 +1,6 @@
 // noci/factorise/onebody/device.cu
 // CUDA kernels of `DeviceOneBody` in `device.rs`, the GPU counterpart of `OneBodyFactorisation` in
-// `onebody.rs`. `build/build.rs` compiles this file to PTX, and every kernel has C linkage so the
+// `onebody.rs`. `build/build.rs` compiles this file to a fatbin, and every kernel has C linkage so the
 // host looks it up by name. Parameters carry the names of the `device.rs` fields passed to them.
 //
 // The spin-factorised one-body operator acts on a determinant vector parent pair by parent pair.

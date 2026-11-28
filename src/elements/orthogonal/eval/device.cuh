@@ -44,7 +44,7 @@ struct DeviceOrthogonalParent {
 /// @param ranks Excitation rank of each spin to write.
 /// @param phase Fermionic phase of the excitation to write.
 /// @return The total rank, or `-1` when the operator cannot couple the pair.
-__device__ int connection(
+__device__ int connection_data(
     const DeviceDeterminant &bra,
     const DeviceDeterminant &ket,
     int rank,
@@ -71,7 +71,7 @@ __device__ int connection(
         }
 
         ranks[spin] = nhole;
-        *phase *= excitation_phase(
+        *phase *= excitation_phase_bits(
             ket.occupation[spin], holes[spin], nhole, particles[spin], nparticle);
     }
     return total;
@@ -86,7 +86,7 @@ __device__ int connection(
 /// @param ket Ket determinant of the same parent.
 /// @param f Generalised-Fock element to write.
 /// @param s Overlap element to write.
-__device__ void calculate_fs_pair_orthogonal(
+__device__ void xw_fock_orthogonal(
     const DeviceOrthogonalParent &parent,
     const double *integrals,
     const DeviceDeterminant &bra,
@@ -96,7 +96,7 @@ __device__ void calculate_fs_pair_orthogonal(
 ) {
     int holes[2][2], particles[2][2], ranks[2];
     double phase;
-    int total = connection(bra, ket, 1, holes, particles, ranks, &phase);
+    int total = connection_data(bra, ket, 1, holes, particles, ranks, &phase);
     *f = 0.0;
     *s = 0.0;
     if (total < 0) {
@@ -138,7 +138,7 @@ __device__ void calculate_fs_pair_orthogonal(
 /// @param enuc Nuclear repulsion energy.
 /// @param h Hamiltonian element to write.
 /// @param s Overlap element to write.
-__device__ void calculate_hs_pair_orthogonal(
+__device__ void xw_hamiltonian_orthogonal(
     const DeviceOrthogonalParent &parent,
     const double *integrals,
     const DeviceDeterminant &bra,
@@ -149,7 +149,7 @@ __device__ void calculate_hs_pair_orthogonal(
 ) {
     int holes[2][2], particles[2][2], ranks[2];
     double phase;
-    int total = connection(bra, ket, 2, holes, particles, ranks, &phase);
+    int total = connection_data(bra, ket, 2, holes, particles, ranks, &phase);
     *h = 0.0;
     *s = 0.0;
     if (total < 0) {
@@ -181,7 +181,7 @@ __device__ void calculate_hs_pair_orthogonal(
                 for (int l = 0; l < nocc[spin]; ++l) {
                     int i = occupied[spin][k];
                     int j = occupied[spin][l];
-                    value += 0.5 * same[spin][tensor(n, i, i, j, j)];
+                    value += 0.5 * same[spin][idx4(n, i, i, j, j)];
                 }
             }
         }
@@ -189,7 +189,7 @@ __device__ void calculate_hs_pair_orthogonal(
             for (int l = 0; l < nocc[1]; ++l) {
                 int i = occupied[0][k];
                 int j = occupied[1][l];
-                value += ab[tensor(n, i, i, j, j)];
+                value += ab[idx4(n, i, i, j, j)];
             }
         }
         *h = value;
@@ -209,12 +209,12 @@ __device__ void calculate_hs_pair_orthogonal(
         for (int k = 0; k < nocc[spin]; ++k) {
             int j = occupied[spin][k];
             if (j != i) {
-                value += same[spin][tensor(n, a, i, j, j)];
+                value += same[spin][idx4(n, a, i, j, j)];
             }
         }
         for (int k = 0; k < nocc[other]; ++k) {
             int j = occupied[other][k];
-            value += spin == 0 ? ab[tensor(n, a, i, j, j)] : ab[tensor(n, j, j, i, a)];
+            value += spin == 0 ? ab[idx4(n, a, i, j, j)] : ab[idx4(n, j, j, i, a)];
         }
         *h = phase * value;
         return;
@@ -227,8 +227,8 @@ __device__ void calculate_hs_pair_orthogonal(
         int j = holes[spin][1];
         int a = particles[spin][0];
         int b = particles[spin][1];
-        *h = phase * same[spin][tensor(n, a, i, j, b)];
+        *h = phase * same[spin][idx4(n, a, i, j, b)];
     } else {
-        *h = phase * ab[tensor(n, particles[0][0], holes[0][0], holes[1][0], particles[1][0])];
+        *h = phase * ab[idx4(n, particles[0][0], holes[0][0], holes[1][0], particles[1][0])];
     }
 }

@@ -496,20 +496,21 @@ fn generate_eval() {
         .unwrap_or_else(|e| panic!("failed to write generated dispatch.rs: {e}"));
 }
 
-/// Compile every CUDA source under `src/` to PTX for the `gpu` feature, written under `OUT_DIR` at
-/// the source's path with the `.ptx` extension, so `src/x/device.cu` becomes `OUT_DIR/x/device.ptx`
-/// and the host module beside it includes the kernels by the same path. The PTX targets compute
-/// capability 8.6 (RTX 30 series), and the driver compiles it for that GPU or any newer one such as
-/// the H100/H200, caching the result. Sources include `.cuh` headers by their path below `src/`,
-/// and see the build-time excitation ceiling as `MAXEXCIT` and the bitstring width as `WORDS`.
-/// `NVCC` overrides the compiler.
+/// Compile every CUDA source under `src/` to a fatbin for the `gpu` feature, written under `OUT_DIR`
+/// at the source's path with the `.fatbin` extension, so `src/x/device.cu` becomes
+/// `OUT_DIR/x/device.fatbin` and the host module beside it includes the kernels by the same path.
+/// Each fatbin holds native code for the compute capabilities `CUDA_ARCHS` lists, by default 8.6
+/// (RTX 30 series) and 9.0 (H100/H200), so no kernel is compiled at run time on those GPUs, and PTX
+/// of the newest that the driver compiles for any newer GPU. Sources include `.cuh` headers by their path below `src/`, and see the build-time excitation
+/// ceiling as `MAXEXCIT` and the bitstring width as `WORDS`. `NVCC` overrides the compiler.
 /// # Arguments:
 /// - None.
 /// # Returns:
-/// - `()`: Writes one PTX file per CUDA source under `OUT_DIR`.
+/// - `()`: Writes one fatbin per CUDA source under `OUT_DIR`.
 #[cfg(feature = "gpu")]
 fn compile_gpu_kernels() {
     println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=CUDA_ARCHS");
 
     let maxexcit = maxexcit();
     // Words per occupation bitstring, `WORDS` in `determinant/bits.rs`.
@@ -521,6 +522,25 @@ fn compile_gpu_kernels() {
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
     let nvcc = env::var("NVCC").unwrap_or_else(|_| "nvcc".to_string());
+
+    // Native code for each compute capability `CUDA_ARCHS` lists, `86 90` by default, and PTX of
+    // the newest for any newer GPU. An empty list leaves only compute 8.6 PTX, which the driver
+    // compiles on the first run, for machines without the memory to compile natively.
+    let archs = env::var("CUDA_ARCHS").unwrap_or_else(|_| "86 90".to_string());
+    let mut archs = archs
+        .split_whitespace()
+        .map(|arch| {
+            arch.parse::<u32>()
+                .unwrap_or_else(|e| panic!("invalid CUDA_ARCHS entry {arch}: {e}"))
+        })
+        .collect::<Vec<u32>>();
+    archs.sort_unstable();
+    let mut gencode = archs
+        .iter()
+        .map(|arch| format!("arch=compute_{arch},code=sm_{arch}"))
+        .collect::<Vec<String>>();
+    let newest = archs.last().copied().unwrap_or(86);
+    gencode.push(format!("arch=compute_{newest},code=compute_{newest}"));
 
     // Every `.cu` file below `src/`, searched depth first; `.cuh` headers are only watched.
     let mut sources = Vec::new();
@@ -541,18 +561,19 @@ fn compile_gpu_kernels() {
     for source in sources {
         println!("cargo:rerun-if-changed={}", source.display());
 
-        let ptx = out
+        let fatbin = out
             .join(source.strip_prefix("src").expect("CUDA source outside src"))
-            .with_extension("ptx");
-        fs::create_dir_all(ptx.parent().expect("PTX file has no directory"))
-            .expect("cannot create the PTX directory");
+            .with_extension("fatbin");
+        fs::create_dir_all(fatbin.parent().expect("fatbin has no directory"))
+            .expect("cannot create the fatbin directory");
 
         let status = Command::new(&nvcc)
-            .args(["--ptx", "-O3", "-std=c++17", "-arch=compute_86", "-Isrc"])
+            .args(["--fatbin", "-O3", "-std=c++17", "-Isrc"])
+            .args(gencode.iter().flat_map(|code| ["-gencode", code.as_str()]))
             .arg(format!("-DMAXEXCIT={maxexcit}"))
             .arg(format!("-DWORDS={words}"))
             .arg("-o")
-            .arg(&ptx)
+            .arg(&fatbin)
             .arg(&source)
             .status()
             .unwrap_or_else(|e| {

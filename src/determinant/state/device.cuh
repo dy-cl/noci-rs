@@ -72,7 +72,7 @@ __device__ int ones(const unsigned long long *bits, int *out, int max) {
 /// @param particles Particle orbitals, ascending.
 /// @param nparticle Number of particles.
 /// @return `+1` or `-1`.
-__device__ double excitation_phase(
+__device__ double excitation_phase_bits(
     const unsigned long long *occupation,
     const int *holes,
     int nhole,

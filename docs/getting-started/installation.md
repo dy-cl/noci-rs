@@ -105,9 +105,16 @@ cargo build --release --features gpu
 
 This moves the SNOCI couplings and NOCI-PT2 solves onto the first NVIDIA GPU. It needs the CUDA
 toolkit at build time, with `nvcc` on `PATH` or named by the `NVCC` environment variable, and the
-CUDA libraries on `LD_LIBRARY_PATH` at run time. The kernels are compiled for compute capability
-8.6 and newer, from the RTX 30 series to the H100 and H200; the driver finishes compiling them for
-the GPU present on the first run and caches the result.
+CUDA libraries on `LD_LIBRARY_PATH` at run time. The kernels are compiled at build time to native
+code for the RTX 30 series (compute capability 8.6) and the H100 and H200 (9.0); newer GPUs compile
+the bundled 9.0 PTX on their first run. List other compute capabilities in `CUDA_ARCHS`, for example
+`CUDA_ARCHS="90"` for the H200 alone.
+
+:::{note}
+The native compile needs more than 16 GB of memory per GPU architecture. On a machine with less,
+build with `CUDA_ARCHS=""`: the kernels are then embedded as PTX only, which the driver compiles on
+the first run, taking several minutes, and caches for later runs.
+:::
 
 Only real calculations use the GPU. The NOCI-PT2 solve moves onto it only on a single MPI rank and
 without an imaginary shift; with several ranks, each rank evaluates its couplings on the first GPU.

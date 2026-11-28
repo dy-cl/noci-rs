@@ -1,7 +1,7 @@
 // gpu/mod.rs
 //! NVIDIA GPU support for the `gpu` feature: the device context shared by every GPU counterpart of
 //! a host routine. Each counterpart sits beside its host module, its kernels in a `.cu` file that
-//! `build/build.rs` compiles to PTX at the same path under `OUT_DIR`, for example
+//! `build/build.rs` compiles to a fatbin at the same path under `OUT_DIR`, for example
 //! `noci/factorise/onebody/device.{rs,cu}` beside `noci/factorise/onebody.rs`.
 
 // Standard library imports.
@@ -41,16 +41,17 @@ impl Device {
         })
     }
 
-    /// Load the kernels of one PTX module, which the driver compiles for this GPU.
+    /// Load the kernels of one fatbin, from its native code for this GPU or, on a newer GPU, from
+    /// its PTX.
     /// # Arguments:
     /// - `self`: Device.
-    /// - `ptx`: PTX compiled by `build/build.rs`.
+    /// - `fatbin`: Fatbin compiled by `build/build.rs`.
     /// # Returns:
-    /// - `Result<Arc<CudaModule>, DriverError>`: Module holding the PTX's kernels.
+    /// - `Result<Arc<CudaModule>, DriverError>`: Module holding the fatbin's kernels.
     pub(crate) fn load(
         &self,
-        ptx: &str,
+        fatbin: &[u8],
     ) -> Result<Arc<CudaModule>, DriverError> {
-        self.context.load_module(Ptx::from_src(ptx))
+        self.context.load_module(Ptx::from_binary(fatbin.to_vec()))
     }
 }

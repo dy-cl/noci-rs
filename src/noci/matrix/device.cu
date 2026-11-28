@@ -3,13 +3,13 @@
 // `matrix.rs`: `y_l = \sum_r O_{lr} c_r` over the determinant pairs of the reference pairs the GPU
 // evaluates, without storing the block. Pairs of distinct references go through the Wick
 // intermediates of `DeviceWicks`, and pairs of one orthonormal parent through the Slater-Condon
-// integrals of `DeviceOrthogonal`. `build/build.rs` compiles this file to PTX, and
+// integrals of `DeviceOrthogonal`. `build/build.rs` compiles this file to a fatbin, and
 // every kernel has C linkage so the host looks it up by name. Parameters carry the names of the
 // `device.rs` values passed to them.
 //
 // Each block contracts bra rows in a fixed stride of the grid. Its threads take the kets in a fixed
 // stride and sum their shares in a fixed tree, so every row is summed in the same order on every
-// run. Every thread owns one slice of the workspace, sized for the largest contraction order of
+// run. Every thread owns one slice of the scratch, sized for the largest contraction order of
 // the call, so pairs of any excitation rank are served.
 
 #include "elements/nonorthogonalwicks/eval/device.cuh"
@@ -45,7 +45,7 @@ __device__ double reduce(double value, double *shared) {
 /// @param slab Device slab of `DeviceWicks`.
 /// @param parents Orthogonal integrals record of each parent.
 /// @param integrals Device array of `DeviceOrthogonal`.
-/// @param scratch Workspace of every thread of the grid.
+/// @param scratch Scratch of every thread of the grid.
 /// @param lmax Largest contraction order of either spin over the call.
 /// @param left Bra determinants, one row each.
 /// @param nleft Number of bra determinants.
@@ -83,7 +83,7 @@ extern "C" __global__ void contract_fock_rows(
 ) {
     __shared__ double shared[THREADS];
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
-    WickWorkspace w = wick_workspace(scratch + thread * wick_workspace_size(lmax), (int)lmax);
+    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
     double *row = factors + blockIdx.x * 2 * nstring;
 
     for (unsigned long long l = blockIdx.x; l < nleft; l += gridDim.x) {
@@ -98,7 +98,7 @@ extern "C" __global__ void contract_fock_rows(
             }
             const DeviceWicksPair &pair = pairs[bra.parent * nref + string.parent];
             int s = j < nalpha ? 0 : 1;
-            calculate_fs_factor_wicks(
+            xw_spin_factor(
                 pair, combinations, slab, bra, string, s, w, &row[2 * j], &row[2 * j + 1]);
         }
         __syncthreads();
@@ -113,7 +113,7 @@ extern "C" __global__ void contract_fock_rows(
                 if (!parent.fock) {
                     continue;
                 }
-                calculate_fs_pair_orthogonal(parent, integrals, bra, ket, &f, &s);
+                xw_fock_orthogonal(parent, integrals, bra, ket, &f, &s);
             } else {
                 // `S = S_\alpha S_\beta` and `F = F_\alpha S_\beta + S_\alpha F_\beta`.
                 const double *alpha = &row[2 * slots[2 * r]];
@@ -140,7 +140,7 @@ extern "C" __global__ void contract_fock_rows(
 /// @param slab Device slab of `DeviceWicks`.
 /// @param parents Orthogonal integrals record of each parent.
 /// @param integrals Device array of `DeviceOrthogonal`.
-/// @param scratch Workspace of every thread of the grid.
+/// @param scratch Scratch of every thread of the grid.
 /// @param lmax Largest contraction order of either spin over the call.
 /// @param left Bra determinants, one row each.
 /// @param nleft Number of bra determinants.
@@ -170,7 +170,7 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
 ) {
     __shared__ double shared[THREADS];
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
-    WickWorkspace w = wick_workspace(scratch + thread * wick_workspace_size(lmax), (int)lmax);
+    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
 
     for (unsigned long long l = blockIdx.x; l < nleft; l += gridDim.x) {
         const DeviceDeterminant bra = left[l];
@@ -186,10 +186,10 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
                 if (!parent.hamiltonian) {
                     continue;
                 }
-                calculate_hs_pair_orthogonal(parent, integrals, bra, ket, enuc, &h, &o);
+                xw_hamiltonian_orthogonal(parent, integrals, bra, ket, enuc, &h, &o);
             } else {
                 const DeviceWicksPair &pair = pairs[bra.parent * nref + ket.parent];
-                calculate_hs_pair_wicks(pair, combinations, slab, bra, ket, enuc, w, &h, &o);
+                xw_hamiltonian_overlap(pair, combinations, slab, bra, ket, enuc, w, &h, &o);
             }
             hsum = fma(h, c[r], hsum);
             ssum = fma(o, c[r], ssum);
