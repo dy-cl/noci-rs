@@ -24,6 +24,7 @@ use crate::input::{SNOCIPreconditioner, SNOCIStorage, StateType};
 use crate::maths::gmres::{DeviceKrylov, KrylovSpace};
 use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, gmres};
 use crate::maths::{adjoint, general_evp};
+use crate::mpiutils::{broadcast, broadcast_array1};
 use crate::noci::{OneBodyFactorisation, OneBodyScratch, build_noci_hs};
 use crate::scf::fock;
 use crate::time_call;
@@ -339,8 +340,23 @@ where
     #[cfg(feature = "gpu")]
     let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
     let fock = FockData::new(&fock_mocache, &fa, &fb);
-    let (projection, v_omega) =
+    let (mut projection, mut v_omega) =
         build_snoci_couplings(&data, &fock, selected_space, candidates, coeffs, e_noci);
+
+    // Every rank runs the same GMRES on replicated vectors and decides its restarts and
+    // convergence itself, so its inputs must agree to the last bit. Threaded sums leave them
+    // differing between ranks, and a rank stopping an iteration early would pair its reductions
+    // with another rank's different products, so every rank takes rank 0's inputs.
+    broadcast(world, &mut projection.e0);
+    for vector in [
+        &mut projection.s_a0,
+        &mut projection.s_0a,
+        &mut projection.f_a0,
+        &mut projection.f_0a,
+        &mut v_omega,
+    ] {
+        broadcast_array1(world, vector);
+    }
 
     // `M^Omega(epsilon) a(epsilon) = -V^Omega` is solved in scalar `R`.
     // Chemistry-derived projection vectors and `V^Omega` cross the scalar boundary only here.
@@ -408,7 +424,7 @@ where
     let m_slice = m.as_ref().map(|m| m.as_slice());
 
     // Candidate diagonals are needed only for actual preconditioners.
-    let (m_diag, factorised_s_diag) = match opts.preconditioner {
+    let (mut m_diag, factorised_s_diag) = match opts.preconditioner {
         SNOCIPreconditioner::None => (None, None),
         SNOCIPreconditioner::Diag | SNOCIPreconditioner::Woodbury => {
             if let Some(one_body) = one_body.as_ref() {
@@ -431,11 +447,16 @@ where
     };
 
     // Shifted diagonal data are also unnecessary when GMRES is unpreconditioned.
-    let s_diag = if m_diag.is_some() && shifts.iter().any(|&imag_shift| imag_shift != 0.0) {
+    let mut s_diag = if m_diag.is_some() && shifts.iter().any(|&imag_shift| imag_shift != 0.0) {
         factorised_s_diag.or_else(|| Some(build_candidate_s_diag(&op)))
     } else {
         None
     };
+
+    // The preconditioner enters GMRES too, so it follows rank 0 like the other inputs.
+    for diagonal in [m_diag.as_mut(), s_diag.as_mut()].into_iter().flatten() {
+        broadcast_array1(world, diagonal);
+    }
 
     let rhs = v_omega_krylov.mapv(|x| -x);
     let mut one_body_scratch: Option<OneBodyScratch<R>> = one_body

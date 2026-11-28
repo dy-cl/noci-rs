@@ -185,6 +185,37 @@ pub fn broadcast<T>(
     }
 }
 
+/// Replace a vector on every MPI rank with rank 0's copy.
+/// # Arguments:
+/// - `world`: MPI communicator.
+/// - `values`: Vector to send from rank 0 and overwrite on every other rank.
+/// # Returns:
+/// - `()`: Updates `values` in place on non-root ranks.
+pub fn broadcast_array1<T>(
+    world: &impl Communicator,
+    values: &mut Array1<T>,
+) where
+    T: NOCIScalar + Into<Complex64>,
+{
+    if world.size() == 1 {
+        return;
+    }
+
+    // Transfer both real and imaginary lanes because `T` may be complex.
+    let mut lanes = values
+        .iter()
+        .flat_map(|&x| {
+            let z: Complex64 = x.into();
+            [z.re, z.im]
+        })
+        .collect::<Vec<f64>>();
+    world.process_at_rank(0).broadcast_into(&mut lanes[..]);
+
+    for (x, lane) in values.iter_mut().zip(lanes.chunks_exact(2)) {
+        *x = T::from_real(lane[0]) + T::from_imag(lane[1]);
+    }
+}
+
 /// Sum a full vector over all MPI ranks.
 /// # Arguments:
 /// - `world`: MPI communicator.
