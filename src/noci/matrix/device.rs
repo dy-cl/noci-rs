@@ -85,7 +85,7 @@ pub(crate) struct DeviceNOCIRows {
 }
 
 impl DeviceNOCIRows {
-    /// Copy the orthogonal integrals of the current generalised Fock to the first GPU and load the
+    /// Copy the orthogonal integrals of the current generalised Fock to this rank's GPU and load the
     /// kernels. Returns `None` when the Wick intermediates have no GPU copy, as for complex scalars.
     /// # Arguments:
     /// - `data`: Shared NOCI data with the GPU copy of the Wick intermediates.
@@ -112,7 +112,7 @@ impl DeviceNOCIRows {
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
     ) -> Result<Self, DriverError> {
-        let device = Device::new(0)?;
+        let device = Device::new()?;
         let orthogonal = DeviceOrthogonal::new(&device.stream, data, fock)?;
         let module = device.load(KERNELS)?;
 

@@ -167,6 +167,10 @@ struct DeviceSourceClass {
 
 /// Device counterpart of `ContractedPair`: one parent pair applied in contraction form.
 pub(crate) struct DeviceContractedPair {
+    /// Target parent `Q`, the bra.
+    pub(crate) target_parent: usize,
+    /// Source parent `P`, the ket.
+    pub(crate) source_parent: usize,
     /// Alpha points and doubles.
     alpha: DeviceContractionSpin,
     /// Beta points and doubles.
@@ -966,6 +970,8 @@ impl DeviceContractedPair {
         };
 
         Ok(Self {
+            target_parent: pair.target_parent,
+            source_parent: pair.source_parent,
             alpha: DeviceContractionSpin::new(
                 stream,
                 &pair.alpha,

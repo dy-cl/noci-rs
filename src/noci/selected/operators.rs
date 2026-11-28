@@ -5,7 +5,9 @@ mod device;
 
 // Restricted function re-exports.
 #[cfg(feature = "gpu")]
-pub(in crate::noci::selected) use device::apply_device_factorised_shifted_omega_m;
+pub(in crate::noci::selected) use device::{
+    apply_device_factorised_shifted_omega_m, apply_device_factorised_shifted_omega_m_mpi,
+};
 
 // Standard library imports.
 use std::fs::OpenOptions;

@@ -13,6 +13,10 @@
 // tables on every application with `build_spin_one_body_factor_rows`, from the Wick intermediates
 // of `elements/nonorthogonalwicks/eval/device.cuh`. Same-parent pairs of an orthonormal parent apply
 // tabulated Slater-Condon couplings instead.
+//
+// Across MPI ranks each worker applies the target rows of its first-spin strings `t_1` with
+// `t_1 mod nworker = worker`, and those of its alpha strings for an orthogonal pair, as the host
+// does; the partial products are summed over ranks afterwards.
 
 #include "elements/nonorthogonalwicks/eval/device.cuh"
 
@@ -34,8 +38,10 @@
 /// @param x Source determinant vector.
 /// @param n_t1 Number of target first-spin strings.
 /// @param n_s2 Number of source second-spin strings.
-/// @param first_f Output `T^F`, row-major `n_t1 x n_s2`.
-/// @param first_s Output `T^S`, row-major `n_t1 x n_s2`.
+/// @param worker Index of this worker.
+/// @param nworker Number of workers.
+/// @param first_f Output `T^F`, row-major `n_t1 x n_s2`, written only in this worker's rows.
+/// @param first_s Output `T^S`, row-major `n_t1 x n_s2`, written only in this worker's rows.
 extern "C" __global__ void apply_one_body_factorised_first(
     const double *f1,
     const double *s1,
@@ -46,6 +52,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
     const double *x,
     unsigned long long n_t1,
     unsigned long long n_s2,
+    unsigned long long worker,
+    unsigned long long nworker,
     double *first_f,
     double *first_s
 ) {
@@ -56,6 +64,9 @@ extern "C" __global__ void apply_one_body_factorised_first(
 
     unsigned long long t1 = idx / n_s2;
     unsigned long long s2 = idx % n_s2;
+    if (t1 % nworker != worker) {
+        return;
+    }
     const double *f1row = f1 + t1 * n_s1;
     const double *s1row = s1 + t1 * n_s1;
 
@@ -74,7 +85,7 @@ extern "C" __global__ void apply_one_body_factorised_first(
 
 /// @brief Second contraction of a factorised parent pair, accumulated into the target vector.
 ///
-/// One warp forms one target determinant `(t_1, t_2)`:
+/// One warp forms one target determinant `(t_1, t_2)` of this worker's rows:
 /// `y += \sum_{s_2} T^F_{t_1 s_2} S_{2, t_2 s_2} + T^S_{t_1 s_2} (F_{2, t_2 s_2} + \lambda S_{2, t_2 s_2})`.
 /// Each target appears once per pair, so no two warps write the same element.
 ///
@@ -87,6 +98,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
 /// @param t1 First-spin string of each target.
 /// @param t2 Second-spin string of each target.
 /// @param ntarget Number of targets.
+/// @param worker Index of this worker.
+/// @param nworker Number of workers.
 /// @param lambda Overlap shift `\lambda`.
 /// @param y Target determinant vector to accumulate into.
 extern "C" __global__ void apply_one_body_factorised_second(
@@ -99,12 +112,14 @@ extern "C" __global__ void apply_one_body_factorised_second(
     const unsigned long long *t1,
     const unsigned long long *t2,
     unsigned long long ntarget,
+    unsigned long long worker,
+    unsigned long long nworker,
     double lambda,
     double *y
 ) {
     unsigned long long warp = (blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x) / WARP;
     unsigned int lane = threadIdx.x % WARP;
-    if (warp >= ntarget) {
+    if (warp >= ntarget || t1[warp] % nworker != worker) {
         return;
     }
 
@@ -129,7 +144,8 @@ extern "C" __global__ void apply_one_body_factorised_second(
     }
 }
 
-/// @brief Same-parent orthogonal one-body action, one thread per target determinant.
+/// @brief Same-parent orthogonal one-body action, one thread per target determinant of this
+/// worker's alpha strings.
 ///
 /// Row `k` adds its single-excitation couplings `\sum_s F_{ts} x_s` and its identical-occupation
 /// terms `\sum_s (F_{ts} + \lambda S_{ts}) x_s`, each held in compressed rows.
@@ -142,7 +158,10 @@ extern "C" __global__ void apply_one_body_factorised_second(
 /// @param same_f Fock element of each identical-occupation term.
 /// @param same_s Overlap element of each identical-occupation term.
 /// @param targets Position of each target in `y`.
+/// @param alphas Alpha string of each target.
 /// @param ntarget Number of targets.
+/// @param worker Index of this worker.
+/// @param nworker Number of workers.
 /// @param x Source determinant vector.
 /// @param lambda Overlap shift `\lambda`.
 /// @param y Target determinant vector to accumulate into.
@@ -155,13 +174,16 @@ extern "C" __global__ void apply_one_body_orthogonal(
     const double *same_f,
     const double *same_s,
     const unsigned long long *targets,
+    const unsigned long long *alphas,
     unsigned long long ntarget,
+    unsigned long long worker,
+    unsigned long long nworker,
     const double *x,
     double lambda,
     double *y
 ) {
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
-    if (k >= ntarget) {
+    if (k >= ntarget || alphas[k] % nworker != worker) {
         return;
     }
 
@@ -185,7 +207,8 @@ extern "C" __global__ void apply_one_body_orthogonal(
 /// near-zero branches and carrying both excitation phases, row-major `ntarget x nsource`. The Wick
 /// intermediates are oriented by the ordered reference pair `(x, w)`, whose bra is the target when
 /// `target_left` holds and the source otherwise; real factors are the same either way round.
-/// Threads take table entries in a fixed stride of the grid, each with its own scratch slice.
+/// Threads take table entries in a fixed stride of the grid, each with its own scratch slice, and
+/// fill only the rows `t` with `t mod nworker = worker`.
 /// @param pairs Location of each ordered reference pair's combinations.
 /// @param combinations Wick intermediates of every combination.
 /// @param slab Device slab of `DeviceWicks`.
@@ -196,6 +219,8 @@ extern "C" __global__ void apply_one_body_orthogonal(
 /// @param ntarget Number of target spin strings.
 /// @param sources Source spin strings.
 /// @param nsource Number of source spin strings.
+/// @param worker Index of this worker.
+/// @param nworker Number of workers, `1` for every row.
 /// @param scratch Wick scratch of every thread of the grid.
 /// @param lmax Largest contraction order of the table.
 /// @param overlap Overlap factors to write.
@@ -211,6 +236,8 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     unsigned long long ntarget,
     const DeviceSpinString *sources,
     unsigned long long nsource,
+    unsigned long long worker,
+    unsigned long long nworker,
     double *scratch,
     unsigned long long lmax,
     double *overlap,
@@ -221,6 +248,10 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
 
     for (unsigned long long k = thread; k < ntarget * nsource; k += nthread) {
+        if ((k / nsource) % nworker != worker) {
+            continue;
+        }
+
         const DeviceSpinString &target = targets[k / nsource];
         const DeviceSpinString &source = sources[k % nsource];
         if (target_left) {

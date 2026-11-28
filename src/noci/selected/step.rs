@@ -34,7 +34,10 @@ use crate::{PostSCFData, input::Input};
 use super::guess::FollowedStates;
 use super::{CandidatePool, PT2Guess, PT2ProjectedOperator, SNOCIPT2Result, SNOCIState};
 #[cfg(feature = "gpu")]
-use super::{DevicePT2Projection, DevicePreconditioner, apply_device_factorised_shifted_omega_m};
+use super::{
+    DevicePT2Projection, DevicePreconditioner, apply_device_factorised_shifted_omega_m,
+    apply_device_factorised_shifted_omega_m_mpi,
+};
 use super::{
     apply_factorised_omega_s, apply_factorised_shifted_omega_m,
     apply_factorised_shifted_omega_m_mpi, apply_omega_s, apply_omega_s_mpi, apply_shifted_omega_m,
@@ -463,13 +466,13 @@ where
         .as_ref()
         .map(|factorisation| factorisation.scratch());
 
-    // With a real Krylov scalar on one rank, GMRES runs on the GPU that holds the one-body
-    // operator, so no Krylov vector leaves it during the solve.
+    // With a real Krylov scalar, GMRES runs on the GPU that holds the one-body operator, so no
+    // Krylov vector leaves it during the solve except to sum the ranks' partial products.
     #[cfg(feature = "gpu")]
     let device = one_body
         .as_ref()
         .and_then(|one_body| one_body.device.as_ref())
-        .filter(|_| world.size() == 1 && R::from_complex(Complex64::i()).im() == 0.0)
+        .filter(|_| R::from_complex(Complex64::i()).im() == 0.0)
         .map(|one_body| {
             let space = DeviceKrylov::new(&one_body.device).expect("failed to start cuBLAS");
             let projection = DevicePT2Projection::new(&space, &krylov_projection);
@@ -518,14 +521,26 @@ where
                         .and_then(|scratch| scratch.device.as_mut())
                         .expect("GPU one-body buffers are allocated with the operator");
                     let apply = |x: &CudaSlice<f64>| {
-                        apply_device_factorised_shifted_omega_m(
-                            space,
-                            projection,
-                            one_body,
-                            operator_data.device,
-                            scratch,
-                            x,
-                        )
+                        if world.size() > 1 {
+                            apply_device_factorised_shifted_omega_m_mpi(
+                                space,
+                                projection,
+                                one_body,
+                                operator_data.device,
+                                scratch,
+                                x,
+                                world,
+                            )
+                        } else {
+                            apply_device_factorised_shifted_omega_m(
+                                space,
+                                projection,
+                                one_body,
+                                operator_data.device,
+                                scratch,
+                                x,
+                            )
+                        }
                     };
 
                     let result = time_call!(crate::timers::selected::add_gmres, {

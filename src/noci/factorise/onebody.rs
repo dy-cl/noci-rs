@@ -150,7 +150,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Pairs in contraction form, same-parent or not, and the remaining same-parent orthonormal
     /// pairs need no Wick intermediates; every other pair uses Wick factor rows. With the `gpu`
     /// feature, real factorisations whose pairs are all factorised or orthogonal are also uploaded
-    /// to the first GPU, falling back to the host when no GPU can take them.
+    /// to this rank's GPU, falling back to the host when no GPU can take them.
     /// # Arguments:
     /// - `data`: Shared NOCI data, with Wick intermediates when a pair needs factor rows.
     /// - `fock`: Current generalised-Fock data, already reflected in Wick intermediates.
@@ -333,7 +333,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     }
 
     /// Apply `Y = (F + \lambda S)x` using cached spin factors. A factorisation resident on a GPU
-    /// applies a real `x` and `\lambda` there when one worker holds every target row.
+    /// applies a real `x` and `\lambda` there.
     /// # Arguments:
     /// - `x`: Source vector over actual candidate determinants.
     /// - `data`: Shared NOCI data used by same-parent orthogonal blocks.
@@ -358,7 +358,6 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         // A real Krylov scalar keeps only the real part of `i`.
         #[cfg(feature = "gpu")]
         if let (Some(device), Some(scratch)) = (self.device.as_ref(), scratch.device.as_mut())
-            && partition == (0, 1)
             && R::from_complex(Complex64::i()).im() == 0.0
         {
             let stream = &device.device.stream;
@@ -367,7 +366,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                 .clone_htod(&x)
                 .expect("failed to copy a vector to the GPU");
             let y = device
-                .apply_one_body(data.device, &x, lambda.re(), scratch)
+                .apply_one_body(data.device, &x, lambda.re(), scratch, partition)
                 .expect("GPU one-body product failed");
             let y = stream
                 .clone_dtoh(&y)

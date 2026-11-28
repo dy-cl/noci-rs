@@ -123,13 +123,13 @@ pub(crate) struct DeviceWicks {
 }
 
 impl DeviceWicks {
-    /// Copy the intermediates of every ordered reference pair to the first GPU. Real scalars only.
+    /// Copy the intermediates of every ordered reference pair to this rank's GPU. Real scalars only.
     /// # Arguments:
     /// - `view`: Wick intermediates with the current generalised Fock.
     /// # Returns:
     /// - `Result<DeviceWicks, DriverError>`: The intermediates on the GPU.
     pub(crate) fn new<T: NOCIScalar>(view: &WicksView<T>) -> Result<Self, DriverError> {
-        let device = Device::new(0)?;
+        let device = Device::new()?;
         let nref = view.nref;
         let mut slab: Vec<f64> = Vec::new();
         let mut pairs = Vec::with_capacity(nref * nref);
