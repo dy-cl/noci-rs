@@ -27,13 +27,18 @@ const THREADS: u32 = 128;
 /// Resident blocks per streaming multiprocessor the row grid aims for.
 const BLOCKS: usize = 4;
 
-/// One call's determinants, coefficients, workspace and launch configuration on the GPU.
+/// One call's determinants, coefficients, workspace and launch configuration on the GPU. Bras and
+/// kets are sorted by parent and then by their alpha and beta excitation ranks, so neighbouring
+/// threads evaluate pairs of the same kind and size, and the blocks taking rows in a stride share
+/// the expensive rows evenly.
 struct DeviceRowBatch {
-    /// Bra determinants.
+    /// Position in the caller's rows of each sorted bra.
+    rows: Vec<usize>,
+    /// Bra determinants, sorted.
     bras: CudaSlice<DeviceDeterminant>,
-    /// Ket determinants.
+    /// Ket determinants, sorted.
     kets: CudaSlice<DeviceDeterminant>,
-    /// Coefficients of the ket determinants.
+    /// Coefficients of the sorted ket determinants.
     coefficients: CudaSlice<f64>,
     /// Workspace of every thread of the grid.
     scratch: CudaSlice<f64>,
@@ -166,7 +171,7 @@ impl DeviceNOCIRows {
         launch.arg(&shift).arg(&mut y);
         unsafe { launch.launch(batch.config) }?;
 
-        stream.clone_dtoh(&y)
+        Ok(batch.unsort(stream.clone_dtoh(&y)?))
     }
 
     /// Contract Hamiltonian and overlap rows, `v_l = \sum_r H_{lr} c_r` and
@@ -214,7 +219,10 @@ impl DeviceNOCIRows {
         launch.arg(&enuc).arg(&mut v).arg(&mut s);
         unsafe { launch.launch(batch.config) }?;
 
-        Ok((stream.clone_dtoh(&v)?, stream.clone_dtoh(&s)?))
+        Ok((
+            batch.unsort(stream.clone_dtoh(&v)?),
+            batch.unsort(stream.clone_dtoh(&s)?),
+        ))
     }
 }
 
@@ -238,28 +246,45 @@ impl DeviceRowBatch {
         let (left, right) = determinants;
         let stream = &device.stream;
 
+        // Each determinant's parent and alpha and beta excitation ranks, the sort key of its kind
+        // and size, and its order under that key.
+        let key = |i: NOCIIndex| {
+            let (alpha, beta) = (&data.space.alpha(i).data, &data.space.beta(i).data);
+            (
+                data.space.parent(i),
+                usize::from(alpha.cache.rank),
+                usize::from(beta.cache.rank),
+            )
+        };
+        let sorted = |indices: &[NOCIIndex]| {
+            let mut order = (0..indices.len()).collect::<Vec<usize>>();
+            order.sort_by_key(|&k| key(indices[k]));
+            order
+        };
+        let (rows, columns) = (sorted(left), sorted(right));
+
         // The largest excitation rank of either spin bounds each side's contraction labels.
         let rank = |indices: &[NOCIIndex]| {
             indices
                 .iter()
                 .map(|&i| {
-                    let (alpha, beta) = (&data.space.alpha(i).data, &data.space.beta(i).data);
-                    usize::from(alpha.cache.rank.max(beta.cache.rank))
+                    let (_, ra, rb) = key(i);
+                    ra.max(rb)
                 })
                 .max()
                 .unwrap_or(0)
         };
         let lmax = (rank(left) + rank(right)).max(1);
 
-        let bras = left
+        let bras = rows
             .iter()
-            .map(|&i| DeviceDeterminant::new(data.space, i))
+            .map(|&k| DeviceDeterminant::new(data.space, left[k]))
             .collect::<Vec<_>>();
-        let kets = right
+        let kets = columns
             .iter()
-            .map(|&i| DeviceDeterminant::new(data.space, i))
+            .map(|&k| DeviceDeterminant::new(data.space, right[k]))
             .collect::<Vec<_>>();
-        let coefficients = c.iter().map(|v| v.re()).collect::<Vec<f64>>();
+        let coefficients = columns.iter().map(|&k| c[k].re()).collect::<Vec<f64>>();
 
         // `11 L^2 + 2 L` entries for every thread of the grid, as `wick_workspace_size` in
         // `elements/nonorthogonalwicks/eval/device.cuh` lays them out.
@@ -267,6 +292,7 @@ impl DeviceRowBatch {
         let size = (11 * lmax * lmax + 2 * lmax) * blocks * THREADS as usize;
 
         Ok(Self {
+            rows,
             bras: stream.clone_htod(&bras)?,
             kets: stream.clone_htod(&kets)?,
             coefficients: stream.clone_htod(&coefficients)?,
@@ -280,5 +306,22 @@ impl DeviceRowBatch {
                 shared_mem_bytes: 0,
             },
         })
+    }
+
+    /// Return rows contracted in sorted order to the caller's order.
+    /// # Arguments:
+    /// - `self`: The call's data.
+    /// - `sorted`: One value per sorted bra.
+    /// # Returns:
+    /// - `Vec<f64>`: The values in the order of the caller's rows.
+    fn unsort(
+        &self,
+        sorted: Vec<f64>,
+    ) -> Vec<f64> {
+        let mut values = vec![0.0; sorted.len()];
+        for (&row, value) in self.rows.iter().zip(sorted) {
+            values[row] = value;
+        }
+        values
     }
 }
