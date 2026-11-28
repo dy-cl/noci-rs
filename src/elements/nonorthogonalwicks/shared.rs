@@ -395,4 +395,8 @@ pub(crate) fn update_wicks_fock<T: NOCIScalar>(
             }
         }
     }
+
+    // The GPU copy follows the same update.
+    #[cfg(feature = "gpu")]
+    wicks.update_device();
 }

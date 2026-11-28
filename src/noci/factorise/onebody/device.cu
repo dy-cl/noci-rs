@@ -9,8 +9,12 @@
 //     T^F_{t_1 s_2} = \sum_{s_1} F_{1, t_1 s_1} D_{s_1 s_2},  T^S likewise with S_1,
 //     y_{(t_1, t_2)} += \sum_{s_2} T^F_{t_1 s_2} S_{2, t_2 s_2}
 //                       + T^S_{t_1 s_2} (F_{2, t_2 s_2} + \lambda S_{2, t_2 s_2}),
-// where `D` holds the source amplitudes at their spin strings. Same-parent pairs of an orthonormal
-// parent apply tabulated Slater-Condon couplings instead.
+// where `D` holds the source amplitudes at their spin strings. A transient pair regenerates its
+// tables on every application with `build_spin_one_body_factor_rows`, from the Wick intermediates
+// of `elements/nonorthogonalwicks/eval/device.cuh`. Same-parent pairs of an orthonormal parent apply
+// tabulated Slater-Condon couplings instead.
+
+#include "elements/nonorthogonalwicks/eval/device.cuh"
 
 /// Number of threads in a warp.
 #define WARP 32
@@ -173,4 +177,58 @@ extern "C" __global__ void apply_one_body_orthogonal(
     }
 
     y[targets[k]] += value;
+}
+
+/// @brief Same-spin overlap and generalised-Fock factor table of one transient parent pair, the
+/// counterpart of `build_spin_one_body_factor_row` applied to every target spin string:
+/// `S_{ts}` and `F_{ts}` between target string `t` and source string `s`, summed over the
+/// near-zero branches and carrying both excitation phases, row-major `ntarget x nsource`. The Wick
+/// intermediates are oriented by the ordered reference pair `(x, w)`, whose bra is the target when
+/// `target_left` holds and the source otherwise; real factors are the same either way round.
+/// Threads take table entries in a fixed stride of the grid, each with its own scratch slice.
+/// @param pairs Location of each ordered reference pair's combinations.
+/// @param combinations Wick intermediates of every combination.
+/// @param slab Device slab of `DeviceWicks`.
+/// @param pair Ordered reference pair `x * nref + w` of the factors.
+/// @param target_left Whether the target strings are the bra of the reference pair.
+/// @param s `0` for alpha, `1` for beta.
+/// @param targets Target spin strings.
+/// @param ntarget Number of target spin strings.
+/// @param sources Source spin strings.
+/// @param nsource Number of source spin strings.
+/// @param scratch Wick scratch of every thread of the grid.
+/// @param lmax Largest contraction order of the table.
+/// @param overlap Overlap factors to write.
+/// @param fock Generalised-Fock factors to write.
+extern "C" __global__ void build_spin_one_body_factor_rows(
+    const DeviceWicksPair *pairs,
+    const DeviceWicksCombination *combinations,
+    const double *slab,
+    unsigned long long pair,
+    int target_left,
+    int s,
+    const DeviceSpinString *targets,
+    unsigned long long ntarget,
+    const DeviceSpinString *sources,
+    unsigned long long nsource,
+    double *scratch,
+    unsigned long long lmax,
+    double *overlap,
+    double *fock
+) {
+    unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
+    unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
+    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
+
+    for (unsigned long long k = thread; k < ntarget * nsource; k += nthread) {
+        const DeviceSpinString &target = targets[k / nsource];
+        const DeviceSpinString &source = sources[k % nsource];
+        if (target_left) {
+            xw_spin_factor(
+                pairs[pair], combinations, slab, target, source, s, w, &overlap[k], &fock[k]);
+        } else {
+            xw_spin_factor(
+                pairs[pair], combinations, slab, source, target, s, w, &overlap[k], &fock[k]);
+        }
+    }
 }

@@ -336,6 +336,8 @@ where
     // Contract the candidate-current Hamiltonian, overlap and Fock blocks with the current state.
     let wview = wicks.as_ref().map(|ws| ws.view());
     let data = NOCIData::new(post.ao, space, input, post.tol, wview).withmocache(post.mocache);
+    #[cfg(feature = "gpu")]
+    let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
     let fock = FockData::new(&fock_mocache, &fa, &fb);
     let (projection, v_omega) =
         build_snoci_couplings(&data, &fock, selected_space, candidates, coeffs, e_noci);
@@ -351,6 +353,8 @@ where
         .collect::<Vec<_>>();
     let operator_data =
         NOCIData::new(post.ao, candidate_basis, input, post.tol, wview).withmocache(post.mocache);
+    #[cfg(feature = "gpu")]
+    let operator_data = operator_data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
     let op = PT2ProjectedOperator {
         data: &operator_data,
         fock: &fock,
@@ -494,7 +498,12 @@ where
                         .expect("GPU one-body buffers are allocated with the operator");
                     let apply = |x: &CudaSlice<f64>| {
                         apply_device_factorised_shifted_omega_m(
-                            space, projection, one_body, scratch, x,
+                            space,
+                            projection,
+                            one_body,
+                            operator_data.device,
+                            scratch,
+                            x,
                         )
                     };
 

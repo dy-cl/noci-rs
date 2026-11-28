@@ -367,7 +367,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                 .clone_htod(&x)
                 .expect("failed to copy a vector to the GPU");
             let y = device
-                .apply_one_body(&x, lambda.re(), scratch)
+                .apply_one_body(data.device, &x, lambda.re(), scratch)
                 .expect("GPU one-body product failed");
             let y = stream
                 .clone_dtoh(&y)

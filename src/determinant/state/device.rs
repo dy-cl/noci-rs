@@ -13,7 +13,7 @@ use crate::StateScalar;
 
 // Parent/sibling imports.
 use super::super::{Bits, NOCIIndex, NOCISpace};
-use super::SpinStringState;
+use super::SpinStringData;
 
 /// Number of 64-bit words in a bitstring, `WORDS` in `device.cuh`.
 const WORDS: usize = Bits::CAPACITY / 64;
@@ -75,21 +75,23 @@ impl DeviceDeterminant {
 impl DeviceSpinString {
     /// Collect a spin string's occupation, parent and excitation phase.
     /// # Arguments:
-    /// - `string`: Spin string of a parent.
+    /// - `occupation`: Occupation of the spin string in its parent frame.
+    /// - `data`: Spin string relative to the parent's spin string.
     /// - `parent`: Parent orbital frame of the spin string.
     /// # Returns:
     /// - `DeviceSpinString`: Its record for the GPU.
     pub(crate) fn new(
-        string: &SpinStringState,
+        occupation: Bits,
+        data: &SpinStringData,
         parent: usize,
     ) -> Self {
-        let mut occupation = [0; WORDS];
-        occupation.copy_from_slice(string.occupation.words());
+        let mut words = [0; WORDS];
+        words.copy_from_slice(occupation.words());
 
         Self {
-            occupation,
+            occupation: words,
             parent: parent as u64,
-            phase: string.data.phase,
+            phase: data.phase,
         }
     }
 }

@@ -9,6 +9,8 @@ use crate::input::Input;
 use crate::{AoData, NOCIScalar, StateScalar};
 
 // Parent/sibling imports.
+#[cfg(feature = "gpu")]
+use super::nonorthogonalwicks::DeviceWicks;
 use super::nonorthogonalwicks::WicksView;
 
 /// Shared data required for NOCI matrix-element evaluation.
@@ -23,6 +25,9 @@ pub struct NOCIData<'a, T: NOCIScalar> {
     pub tol: f64,
     /// Optional precomputed Wick's intermediates for non-orthogonal evaluation.
     pub wicks: Option<&'a WicksView<T>>,
+    /// Optional copy of the Wick's intermediates on the GPU, for the device evaluators.
+    #[cfg(feature = "gpu")]
+    pub(crate) device: Option<&'a DeviceWicks>,
     /// MO-basis Hamiltonian caches for orthogonal-parent matrix elements.
     pub mocache: Option<&'a [MOCache<T>]>,
 }
@@ -50,6 +55,8 @@ impl<'a, T: NOCIScalar> NOCIData<'a, T> {
             input,
             tol,
             wicks,
+            #[cfg(feature = "gpu")]
+            device: None,
             mocache: None,
         }
     }
@@ -64,6 +71,20 @@ impl<'a, T: NOCIScalar> NOCIData<'a, T> {
         mocache: &'a [MOCache<T>],
     ) -> Self {
         self.mocache = Some(mocache);
+        self
+    }
+
+    /// Attach the GPU copy of the Wick's intermediates, which the device evaluators read.
+    /// # Arguments:
+    /// - `device`: Device copy of the intermediates in `wicks`, if one has been made.
+    /// # Returns:
+    /// - `NOCIData<'a, T>`: Shared data for device matrix-element evaluation.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn withdevice(
+        mut self,
+        device: Option<&'a DeviceWicks>,
+    ) -> Self {
+        self.device = device;
         self
     }
 }

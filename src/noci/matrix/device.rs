@@ -9,12 +9,10 @@
 // External crate imports.
 use cudarc::driver::{CudaFunction, CudaSlice, DriverError, LaunchConfig, PushKernelArg};
 use ndarray::Array1;
-use num_complex::Complex64;
 
 // Crate-root imports.
 use crate::NOCIScalar;
 use crate::determinant::{Bits, DeviceDeterminant, DeviceSpinString, NOCIIndex};
-use crate::elements::nonorthogonalwicks::DeviceWicks;
 use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
 use crate::gpu::Device;
 use crate::hash::FastMap;
@@ -71,19 +69,15 @@ struct DeviceSpinRows {
     factors: CudaSlice<f64>,
 }
 
-/// Row contractions of the GPU-evaluated determinant pairs.
+/// Row contractions of every determinant pair on a GPU, the counterpart of `contract_noci_rows`.
+/// Pairs of distinct references, and of one parent whose orbitals are not orthonormal, go through
+/// the Wick intermediates that `WicksShared` keeps on the GPU and `NOCIData` carries; pairs of one
+/// orthonormal parent go through the Slater-Condon integrals of `DeviceOrthogonal`.
 pub(crate) struct DeviceNOCIRows {
     /// GPU and the stream every transfer and launch is issued on.
     device: Device,
-    /// Wick intermediates of the GPU-evaluated pairs of distinct references.
-    wicks: DeviceWicks,
     /// Slater-Condon integrals of the orthonormal parents.
     orthogonal: DeviceOrthogonal,
-    /// Whether the GPU contracts the Fock elements of each ordered reference pair `x * nref + w`.
-    pub(crate) fock: Vec<bool>,
-    /// Whether the GPU contracts the Hamiltonian and overlap elements of each ordered reference
-    /// pair `x * nref + w`.
-    pub(crate) hamiltonian: Vec<bool>,
     /// Kernel `contract_fock_rows`.
     contract_fock: CudaFunction,
     /// Kernel `contract_hamiltonian_overlap_rows`.
@@ -91,10 +85,10 @@ pub(crate) struct DeviceNOCIRows {
 }
 
 impl DeviceNOCIRows {
-    /// Copy the Wick intermediates and orthogonal integrals of the current generalised Fock to the
-    /// first GPU. Returns `None` without Wick intermediates or for complex scalars.
+    /// Copy the orthogonal integrals of the current generalised Fock to the first GPU and load the
+    /// kernels. Returns `None` when the Wick intermediates have no GPU copy, as for complex scalars.
     /// # Arguments:
-    /// - `data`: Shared NOCI data with Wick intermediates.
+    /// - `data`: Shared NOCI data with the GPU copy of the Wick intermediates.
     /// - `fock`: Current generalised-Fock data.
     /// # Returns:
     /// - `Option<Result<DeviceNOCIRows, DriverError>>`: The GPU rows, a driver error, or `None`
@@ -103,18 +97,14 @@ impl DeviceNOCIRows {
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
     ) -> Option<Result<Self, DriverError>> {
-        // A real scalar keeps only the real part of `i`.
-        let real = T::from_complex(Complex64::i()).im() == 0.0;
-        if !(real && data.input.wicks.enabled && data.wicks.is_some()) {
-            return None;
-        }
+        data.device?;
 
         Some(Self::upload(data, fock))
     }
 
-    /// Open the first GPU, copy the intermediates and integrals and load the kernels.
+    /// Open the first GPU, copy the orthogonal integrals and load the kernels.
     /// # Arguments:
-    /// - `data`: Shared NOCI data with Wick intermediates.
+    /// - `data`: Shared NOCI data with the GPU copy of the Wick intermediates.
     /// - `fock`: Current generalised-Fock data.
     /// # Returns:
     /// - `Result<DeviceNOCIRows, DriverError>`: The GPU rows.
@@ -123,26 +113,13 @@ impl DeviceNOCIRows {
         fock: &FockData<'_, T>,
     ) -> Result<Self, DriverError> {
         let device = Device::new(0)?;
-        let view = data.wicks.expect("GPU rows need Wick intermediates");
-        let wicks = DeviceWicks::new(&device.stream, view)?;
         let orthogonal = DeviceOrthogonal::new(&device.stream, data, fock)?;
         let module = device.load(KERNELS)?;
 
-        // Distinct references through Wick's theorem, one orthonormal parent by Slater-Condon rules.
-        let nref = wicks.nref;
-        let evaluated = |same: &[bool]| {
-            (0..nref * nref)
-                .map(|k| wicks.parents[k] || (k / nref == k % nref && same[k / nref]))
-                .collect::<Vec<bool>>()
-        };
-
         Ok(Self {
-            fock: evaluated(&orthogonal.fock),
-            hamiltonian: evaluated(&orthogonal.hamiltonian),
             contract_fock: module.load_function("contract_fock_rows")?,
             contract_hamiltonian: module.load_function("contract_hamiltonian_overlap_rows")?,
             device,
-            wicks,
             orthogonal,
         })
     }
@@ -174,11 +151,14 @@ impl DeviceNOCIRows {
         let mut batch = DeviceRowBatch::new(&self.device, data, (left, right), c)?;
         let mut rows = DeviceSpinRows::new(&self.device, data, right, &batch)?;
         let mut y = stream.alloc_zeros::<f64>(left.len())?;
-        let nref = self.wicks.nref as u64;
+        let wicks = data
+            .device
+            .expect("GPU rows need the GPU copy of the Wick intermediates");
+        let nref = wicks.nref as u64;
 
         let mut launch = stream.launch_builder(&self.contract_fock);
-        launch.arg(&self.wicks.pairs).arg(&self.wicks.combinations);
-        launch.arg(&nref).arg(&self.wicks.slab);
+        launch.arg(&wicks.pairs).arg(&wicks.combinations);
+        launch.arg(&nref).arg(&wicks.slab);
         launch
             .arg(&self.orthogonal.parents)
             .arg(&self.orthogonal.integrals);
@@ -226,12 +206,15 @@ impl DeviceNOCIRows {
         let mut batch = DeviceRowBatch::new(&self.device, data, (left, right), c)?;
         let mut v = stream.alloc_zeros::<f64>(left.len())?;
         let mut s = stream.alloc_zeros::<f64>(left.len())?;
-        let nref = self.wicks.nref as u64;
+        let wicks = data
+            .device
+            .expect("GPU rows need the GPU copy of the Wick intermediates");
+        let nref = wicks.nref as u64;
         let enuc = data.ao.enuc;
 
         let mut launch = stream.launch_builder(&self.contract_hamiltonian);
-        launch.arg(&self.wicks.pairs).arg(&self.wicks.combinations);
-        launch.arg(&nref).arg(&self.wicks.slab);
+        launch.arg(&wicks.pairs).arg(&wicks.combinations);
+        launch.arg(&nref).arg(&wicks.slab);
         launch
             .arg(&self.orthogonal.parents)
             .arg(&self.orthogonal.integrals);
@@ -385,7 +368,11 @@ impl DeviceSpinRows {
                 let slot = *seen[s]
                     .entry((parent, string.occupation))
                     .or_insert_with(|| {
-                        strings[s].push(DeviceSpinString::new(string, parent));
+                        strings[s].push(DeviceSpinString::new(
+                            string.occupation,
+                            &string.data,
+                            parent,
+                        ));
                         strings[s].len() as u64 - 1
                     });
                 slots.push(slot);

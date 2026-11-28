@@ -27,6 +27,21 @@ struct DeviceSpinString {
     double phase;
 };
 
+/// @brief One spin string of a determinant, the counterpart of `DeterminantData::alpha` and
+/// `beta`.
+/// @param determinant Determinant.
+/// @param s `0` for alpha, `1` for beta.
+/// @return The spin string with its parent and excitation phase.
+__device__ DeviceSpinString spin_string(const DeviceDeterminant &determinant, int s) {
+    DeviceSpinString string;
+    for (int k = 0; k < WORDS; ++k) {
+        string.occupation[k] = determinant.occupation[s][k];
+    }
+    string.parent = determinant.parent;
+    string.phase = determinant.phase[s];
+    return string;
+}
+
 /// @brief Number of set orbitals below `p`, the counterpart of `Bits::count_below`.
 /// @param bits Bitstring of `WORDS` words.
 /// @param p Orbital.

@@ -493,7 +493,7 @@ __device__ void dispatch_spin_ranks(
 /// @param pair Location of the reference pair's combinations.
 /// @param combinations Intermediates of every combination.
 /// @param slab Device slab of `DeviceWicks`.
-/// @param bra Bra determinant, excited from reference `x`.
+/// @param bra Bra spin string, excited from reference `x`.
 /// @param ket Ket spin string, excited from reference `w`.
 /// @param s `0` for alpha, `1` for beta.
 /// @param w Scratch of this thread.
@@ -503,7 +503,7 @@ __device__ void xw_spin_factor(
     const DeviceWicksPair &pair,
     const DeviceWicksCombination *combinations,
     const double *slab,
-    const DeviceDeterminant &bra,
+    const DeviceSpinString &bra,
     const DeviceSpinString &ket,
     int s,
     const WickScratch &w,
@@ -516,14 +516,14 @@ __device__ void xw_spin_factor(
     unsigned long long step = s == 0 ? pair.nb : 1;
     const DeviceWicksSpin &first = combinations[pair.start].spin[s];
     int nocc = (int)first.nocc;
-    bool fixed = excitation_rank(bra.occupation[s], nocc) <= MAXEXCIT
+    bool fixed = excitation_rank(bra.occupation, nocc) <= MAXEXCIT
         && excitation_rank(ket.occupation, nocc) <= MAXEXCIT;
 
     double sum_s = 0.0;
     double sum_f = 0.0;
     if (fixed) {
         int rows[MAXL], cols[MAXL];
-        int l = construct_determinant_indices(first, bra.occupation[s], ket.occupation, rows, cols);
+        int l = construct_determinant_indices(first, bra.occupation, ket.occupation, rows, cols);
         for (unsigned long long k = 0; k < branches; ++k) {
             const DeviceWicksSpin &spin = combinations[pair.start + k * step].spin[s];
             double so, fo;
@@ -533,7 +533,7 @@ __device__ void xw_spin_factor(
         }
     } else {
         int l = construct_determinant_indices(
-            first, bra.occupation[s], ket.occupation, w.rows[s], w.cols[s]);
+            first, bra.occupation, ket.occupation, w.rows[s], w.cols[s]);
         for (unsigned long long k = 0; k < branches; ++k) {
             const DeviceWicksSpin &spin = combinations[pair.start + k * step].spin[s];
             double so, fo;
@@ -543,7 +543,7 @@ __device__ void xw_spin_factor(
         }
     }
 
-    double phase = bra.phase[s] * ket.phase;
+    double phase = bra.phase * ket.phase;
     *overlap = phase * sum_s;
     *fock = phase * sum_f;
 }

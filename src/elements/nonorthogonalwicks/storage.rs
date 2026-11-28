@@ -6,6 +6,8 @@ use std::ptr::NonNull;
 
 // External crate imports.
 use memmap2::{MmapMut, MmapOptions};
+#[cfg(feature = "gpu")]
+use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
 // Crate-root imports.
@@ -14,6 +16,8 @@ use crate::mpiutils::Sharedffi;
 
 // Parent/sibling imports.
 use super::types::{PairBranches, PairMeta, PairOffset};
+#[cfg(feature = "gpu")]
+use super::view::DeviceWicks;
 use super::view::WicksView;
 
 /// Current Wick disk-cache metadata and slab-layout version.
@@ -36,6 +40,10 @@ pub struct WicksShared<T: NOCIScalar> {
     backing: WicksBacking<T>,
     /// View over the tensor slab and per-reference-pair metadata.
     view: WicksView<T>,
+    /// Copy of the intermediates on the GPU, made by the first `update_wicks_fock` of a real
+    /// calculation and kept up to date by each later one.
+    #[cfg(feature = "gpu")]
+    device: Option<DeviceWicks>,
 }
 
 impl<T: NOCIScalar> WicksShared<T> {
@@ -46,6 +54,42 @@ impl<T: NOCIScalar> WicksShared<T> {
     /// - `&WicksView<T>`: Shared view over the tensor slab.
     pub fn view(&self) -> &WicksView<T> {
         &self.view
+    }
+
+    /// Borrow the copy of the intermediates on the GPU, if one has been made.
+    /// # Arguments:
+    /// - `self`: Wick storage and associated view.
+    /// # Returns
+    /// - `Option<&DeviceWicks>`: The device copy.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn device(&self) -> Option<&DeviceWicks> {
+        self.device.as_ref()
+    }
+
+    /// Bring the GPU copy in line with the host intermediates after `update_wicks_fock`: make it
+    /// the first time, for a real calculation, and refresh its generalised-Fock intermediates
+    /// after that. When no GPU can take it, the calculation stays on the host.
+    /// # Arguments:
+    /// - `self`: Wick storage and associated view.
+    /// # Returns
+    /// - `()`: Makes or refreshes the device copy.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn update_device(&mut self) {
+        // A real scalar keeps only the real part of `i`.
+        if T::from_complex(Complex64::i()).im() != 0.0 {
+            return;
+        }
+
+        let result = match self.device.as_mut() {
+            Some(device) => device.update_wicks_fock(&self.view),
+            None => DeviceWicks::new(&self.view).map(|device| {
+                self.device = Some(device);
+            }),
+        };
+        if let Err(e) = result {
+            println!("  GPU unavailable for the Wick intermediates ({e}); using the host.");
+            self.device = None;
+        }
     }
 
     /// Mutably borrow the view metadata without changing the ownership of the backing allocation.
@@ -109,6 +153,8 @@ impl<T: NOCIScalar> WicksShared<T> {
         Self {
             backing: WicksBacking::Shared(rma),
             view,
+            #[cfg(feature = "gpu")]
+            device: None,
         }
     }
 
@@ -125,6 +171,8 @@ impl<T: NOCIScalar> WicksShared<T> {
         Self {
             backing: WicksBacking::MmapCow(mmap),
             view,
+            #[cfg(feature = "gpu")]
+            device: None,
         }
     }
 }

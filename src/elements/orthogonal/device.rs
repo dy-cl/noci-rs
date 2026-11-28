@@ -50,11 +50,6 @@ unsafe impl DeviceRepr for DeviceOrthogonalParent {}
 
 /// Orthogonal Slater-Condon integrals of every orthonormal parent on a GPU.
 pub(crate) struct DeviceOrthogonal {
-    /// Whether each parent's Fock elements are evaluated by the orthogonal rules on the GPU.
-    pub(crate) fock: Vec<bool>,
-    /// Whether each parent's Hamiltonian and overlap elements are evaluated by the orthogonal rules
-    /// on the GPU.
-    pub(crate) hamiltonian: Vec<bool>,
     /// Record of each parent.
     pub(crate) parents: CudaSlice<DeviceOrthogonalParent>,
     /// Every copied matrix and tensor, located by the records.
@@ -77,8 +72,6 @@ impl DeviceOrthogonal {
         let mut slab: Vec<f64> = Vec::new();
         let nparent = fock.fock_mocache.len();
         let mut parents = vec![DeviceOrthogonalParent::default(); nparent];
-        let mut fockflags = vec![false; nparent];
-        let mut hamiltonian = vec![false; nparent];
 
         // Append the real parts of one array in logical order and return where they start.
         let mut push = |values: &mut dyn Iterator<Item = f64>| {
@@ -90,7 +83,6 @@ impl DeviceOrthogonal {
         for (p, record) in parents.iter_mut().enumerate() {
             let cache = &fock.fock_mocache[p];
             if cache.orthogonal_slater_condon {
-                fockflags[p] = true;
                 record.fock = 1;
                 record.n = cache.fa.nrows() as u64;
                 record.fa = push(&mut cache.fa.iter().map(|v| v.re()));
@@ -100,7 +92,6 @@ impl DeviceOrthogonal {
             if let Some(cache) = data.mocache.map(|mocache| &mocache[p])
                 && cache.orthogonal_slater_condon
             {
-                hamiltonian[p] = true;
                 record.hamiltonian = 1;
                 record.n = cache.ha.nrows() as u64;
                 record.ha = push(&mut cache.ha.iter().map(|v| v.re()));
@@ -112,8 +103,6 @@ impl DeviceOrthogonal {
         }
 
         Ok(Self {
-            fock: fockflags,
-            hamiltonian,
             parents: stream.clone_htod(&parents)?,
             integrals: stream.clone_htod(&slab)?,
         })

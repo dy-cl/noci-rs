@@ -1,9 +1,9 @@
 // noci/matrix/device.cu
 // CUDA kernels of `DeviceNOCIRows` in `device.rs`, the GPU counterpart of `contract_noci_rows` in
 // `matrix.rs`: `y_l = \sum_r O_{lr} c_r` over the determinant pairs of the reference pairs the GPU
-// evaluates, without storing the block. Pairs of distinct references go through the Wick
-// intermediates of `DeviceWicks`, and pairs of one orthonormal parent through the Slater-Condon
-// integrals of `DeviceOrthogonal`. `build/build.rs` compiles this file to a fatbin, and
+// evaluates, without storing the block. Each pair takes the engine `route` chooses, as on the host:
+// the Slater-Condon integrals of `DeviceOrthogonal` for one orthonormal parent, and otherwise the
+// Wick intermediates of `DeviceWicks`. `build/build.rs` compiles this file to a fatbin, and
 // every kernel has C linkage so the host looks it up by name. Parameters carry the names of the
 // `device.rs` values passed to them.
 //
@@ -14,6 +14,7 @@
 
 #include "elements/nonorthogonalwicks/eval/device.cuh"
 #include "elements/orthogonal/eval/device.cuh"
+#include "elements/pairs/device.cuh"
 
 /// Threads per block, matching `THREADS` in `device.rs`.
 #define THREADS 128
@@ -36,9 +37,8 @@ __device__ double reduce(double value, double *shared) {
 
 /// @brief Contract generalised-Fock rows, `y_l = \sum_r (F_{lr} - shift S_{lr}) c_r`, over the
 /// GPU-evaluated reference pairs. As `calculate_fs_pairs_wicks` does, each block first evaluates
-/// the bra's factor row over the distinct ket spin strings once, then combines every ket of a
-/// distinct reference from its alpha and beta factors; kets of the bra's own parent use the
-/// orthogonal rules.
+/// the bra's factor row over the distinct ket spin strings once, then combines every Wick-routed
+/// ket from its alpha and beta factors; kets that `route` sends to the orthogonal rules use those.
 /// @param pairs Location of each ordered reference pair's combinations, `nref x nref`.
 /// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
@@ -89,17 +89,20 @@ extern "C" __global__ void contract_fock_rows(
     for (unsigned long long l = blockIdx.x; l < nleft; l += gridDim.x) {
         const DeviceDeterminant bra = left[l];
 
-        // The bra's factor row: `(S_\sigma, F_\sigma)` of every distinct ket spin string of
-        // another reference, evaluated once.
+        // The bra's factor row: `(S_\sigma, F_\sigma)` of every distinct ket spin string that
+        // Wick's theorem serves, evaluated once; the strings of an orthonormal bra parent take the
+        // orthogonal rules instead.
+        bool orthonormal = parents[bra.parent].fock;
+        const DeviceSpinString bras[2] = {spin_string(bra, 0), spin_string(bra, 1)};
         for (unsigned long long j = threadIdx.x; j < nstring; j += THREADS) {
             const DeviceSpinString &string = strings[j];
-            if (string.parent == bra.parent) {
+            if (string.parent == bra.parent && orthonormal) {
                 continue;
             }
             const DeviceWicksPair &pair = pairs[bra.parent * nref + string.parent];
             int s = j < nalpha ? 0 : 1;
             xw_spin_factor(
-                pair, combinations, slab, bra, string, s, w, &row[2 * j], &row[2 * j + 1]);
+                pair, combinations, slab, bras[s], string, s, w, &row[2 * j], &row[2 * j + 1]);
         }
         __syncthreads();
 
@@ -108,18 +111,20 @@ extern "C" __global__ void contract_fock_rows(
         for (unsigned long long r = threadIdx.x; r < nright; r += THREADS) {
             const DeviceDeterminant ket = right[r];
             double f, s;
-            if (bra.parent == ket.parent) {
-                const DeviceOrthogonalParent &parent = parents[bra.parent];
-                if (!parent.fock) {
+            switch (route(bra, ket, 1, orthonormal)) {
+                case RouteZero:
                     continue;
+                case RouteOrthogonal:
+                    xw_fock_orthogonal(parents[bra.parent], integrals, bra, ket, &f, &s);
+                    break;
+                case RouteWicks: {
+                    // `S = S_\alpha S_\beta` and `F = F_\alpha S_\beta + S_\alpha F_\beta`.
+                    const double *alpha = &row[2 * slots[2 * r]];
+                    const double *beta = &row[2 * slots[2 * r + 1]];
+                    s = alpha[0] * beta[0];
+                    f = alpha[1] * beta[0] + alpha[0] * beta[1];
+                    break;
                 }
-                xw_fock_orthogonal(parent, integrals, bra, ket, &f, &s);
-            } else {
-                // `S = S_\alpha S_\beta` and `F = F_\alpha S_\beta + S_\alpha F_\beta`.
-                const double *alpha = &row[2 * slots[2 * r]];
-                const double *beta = &row[2 * slots[2 * r + 1]];
-                s = alpha[0] * beta[0];
-                f = alpha[1] * beta[0] + alpha[0] * beta[1];
             }
             sum = fma(f - shift * s, c[r], sum);
         }
@@ -176,20 +181,24 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
         const DeviceDeterminant bra = left[l];
 
         // This thread's share of the row, kets in a fixed stride.
+        bool orthonormal = parents[bra.parent].hamiltonian;
         double hsum = 0.0;
         double ssum = 0.0;
         for (unsigned long long r = threadIdx.x; r < nright; r += THREADS) {
             const DeviceDeterminant ket = right[r];
             double h, o;
-            if (bra.parent == ket.parent) {
-                const DeviceOrthogonalParent &parent = parents[bra.parent];
-                if (!parent.hamiltonian) {
+            switch (route(bra, ket, 2, orthonormal)) {
+                case RouteZero:
                     continue;
+                case RouteOrthogonal:
+                    xw_hamiltonian_orthogonal(
+                        parents[bra.parent], integrals, bra, ket, enuc, &h, &o);
+                    break;
+                case RouteWicks: {
+                    const DeviceWicksPair &pair = pairs[bra.parent * nref + ket.parent];
+                    xw_hamiltonian_overlap(pair, combinations, slab, bra, ket, enuc, w, &h, &o);
+                    break;
                 }
-                xw_hamiltonian_orthogonal(parent, integrals, bra, ket, enuc, &h, &o);
-            } else {
-                const DeviceWicksPair &pair = pairs[bra.parent * nref + ket.parent];
-                xw_hamiltonian_overlap(pair, combinations, slab, bra, ket, enuc, w, &h, &o);
             }
             hsum = fma(h, c[r], hsum);
             ssum = fma(o, c[r], ssum);

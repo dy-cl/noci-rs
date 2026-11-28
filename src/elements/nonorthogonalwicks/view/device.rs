@@ -1,21 +1,19 @@
 // elements/nonorthogonalwicks/view/device.rs
-//! `DeviceWicks`, the GPU counterpart of `WicksView` in `view.rs`: the intermediates of every ordered
-//! pair of distinct references, for the GPU Wick kernels in `eval/device.cuh`. Each pair holds one
-//! combination of intermediates per near-zero branch combination `(i_\alpha, i_\beta)`, each with
-//! its own number `m_\sigma` of zero-overlap orbital pairs, exactly as `WicksView::combination`
-//! returns them. Every stored matrix and tensor of a combination is copied into one device slab,
-//! except the reduced density contractions, which no overlap, Fock or Hamiltonian element reads.
-//! The generalised-Fock intermediates follow the current Fock, so a new `DeviceWicks` is built
-//! whenever the Fock changes. Real scalars only.
-
-// Standard library imports.
-use std::sync::Arc;
+//! `DeviceWicks`, the GPU counterpart of `WicksView` in `view.rs` and the device copy that
+//! `WicksShared` keeps: the intermediates of every ordered reference pair, for the GPU Wick kernels
+//! in `eval/device.cuh`. Each pair holds one combination of intermediates per near-zero branch
+//! combination `(i_\alpha, i_\beta)`, each with its own number `m_\sigma` of zero-overlap orbital
+//! pairs, exactly as `WicksView::combination` returns them. Every stored matrix and tensor of a
+//! combination is copied into one device slab, except the reduced density contractions, which no
+//! overlap, Fock or Hamiltonian element reads. `update_wicks_fock` rewrites the generalised-Fock
+//! intermediates in place, as its host counterpart of the same name does. Real scalars only.
 
 // External crate imports.
-use cudarc::driver::{CudaSlice, CudaStream, DeviceRepr, DriverError};
+use cudarc::driver::{CudaSlice, DeviceRepr, DriverError};
 
 // Crate-root imports.
 use crate::NOCIScalar;
+use crate::gpu::Device;
 
 // Parent/sibling imports.
 use super::WicksView;
@@ -108,12 +106,14 @@ unsafe impl DeviceRepr for DeviceWicksMixed {}
 unsafe impl DeviceRepr for DeviceWicksCombination {}
 unsafe impl DeviceRepr for DeviceWicksPair {}
 
-/// Wick intermediates of every pair of distinct references on a GPU.
+/// Wick intermediates of every ordered reference pair on a GPU.
 pub(crate) struct DeviceWicks {
+    /// GPU and the stream every transfer is issued on.
+    device: Device,
     /// Number of references.
     pub(crate) nref: usize,
-    /// Whether the GPU evaluates each ordered reference pair, indexed as `x * nref + w`.
-    pub(crate) parents: Vec<bool>,
+    /// Host copy of every combination record, which `update_wicks_fock` rewrites.
+    records: Vec<DeviceWicksCombination>,
     /// Location of each ordered reference pair's combinations.
     pub(crate) pairs: CudaSlice<DeviceWicksPair>,
     /// Intermediates of every combination.
@@ -123,21 +123,17 @@ pub(crate) struct DeviceWicks {
 }
 
 impl DeviceWicks {
-    /// Copy the intermediates of every pair of distinct references. Real scalars only.
+    /// Copy the intermediates of every ordered reference pair to the first GPU. Real scalars only.
     /// # Arguments:
-    /// - `stream`: Stream of the GPU to copy to.
     /// - `view`: Wick intermediates with the current generalised Fock.
     /// # Returns:
     /// - `Result<DeviceWicks, DriverError>`: The intermediates on the GPU.
-    pub(crate) fn new<T: NOCIScalar>(
-        stream: &Arc<CudaStream>,
-        view: &WicksView<T>,
-    ) -> Result<Self, DriverError> {
+    pub(crate) fn new<T: NOCIScalar>(view: &WicksView<T>) -> Result<Self, DriverError> {
+        let device = Device::new(0)?;
         let nref = view.nref;
         let mut slab: Vec<f64> = Vec::new();
         let mut pairs = Vec::with_capacity(nref * nref);
         let mut combinations = Vec::new();
-        let mut parents = Vec::with_capacity(nref * nref);
 
         // Append one block and return where it starts.
         let mut push = |values: &[T]| {
@@ -148,14 +144,6 @@ impl DeviceWicks {
 
         for x in 0..nref {
             for w in 0..nref {
-                // Same-reference pairs are not evaluated through these intermediates: orthonormal
-                // parents use `DeviceOrthogonal`, and the host serves the rest.
-                parents.push(x != w);
-                if x == w {
-                    pairs.push(DeviceWicksPair::default());
-                    continue;
-                }
-
                 let idx = x * nref + w;
                 let branches = &view.branches[idx];
                 pairs.push(DeviceWicksPair {
@@ -233,12 +221,57 @@ impl DeviceWicks {
             }
         }
 
+        let stream = &device.stream;
         Ok(Self {
             nref,
-            parents,
             pairs: stream.clone_htod(&pairs)?,
             combinations: stream.clone_htod(&combinations)?,
             slab: stream.clone_htod(&slab)?,
+            records: combinations,
+            device,
         })
+    }
+
+    /// Rewrite the generalised-Fock intermediates after the host's `update_wicks_fock`, the device
+    /// counterpart of that function: the columns `\mathcal F^{(m_i,m_j)}` and the reference
+    /// elements `F_0^{(m_1)}` of every combination, at the places `new` gave them.
+    /// # Arguments:
+    /// - `self`: Intermediates on the GPU.
+    /// - `view`: Host intermediates with the new generalised Fock.
+    /// # Returns:
+    /// - `Result<(), DriverError>`: Rewrites the device copy in place.
+    pub(crate) fn update_wicks_fock<T: NOCIScalar>(
+        &mut self,
+        view: &WicksView<T>,
+    ) -> Result<(), DriverError> {
+        let stream = &self.device.stream;
+        let nref = self.nref;
+
+        // The combinations in the order `new` laid them out.
+        let mut k = 0;
+        for idx in 0..nref * nref {
+            let branches = &view.branches[idx];
+            for ia in 0..branches.na {
+                for ib in 0..branches.nb {
+                    let pair = view.combination(idx, ia, ib, false);
+                    let record = &mut self.records[k];
+                    for (s, spin) in [&pair.aa, &pair.bb].into_iter().enumerate() {
+                        for mi in 0..2 {
+                            record.spin[s].f0f[mi] = spin.f0f[mi].re();
+                            for mj in 0..2 {
+                                let block = spin.ff_t_slice(mi, mj);
+                                let values = block.iter().map(|v| v.re()).collect::<Vec<f64>>();
+                                let at = record.spin[s].ff[mi][mj] as usize;
+                                let mut target = self.slab.slice_mut(at..at + values.len());
+                                stream.memcpy_htod(&values, &mut target)?;
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        stream.memcpy_htod(&self.records, &mut self.combinations)
     }
 }
