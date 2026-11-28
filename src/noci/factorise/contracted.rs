@@ -7,6 +7,13 @@
 //! occupied overlaps are handled exactly by deformation and extrapolation. The NOCI-PT2 one-body
 //! operator and the QMC overlap products share it.
 
+#[cfg(feature = "gpu")]
+mod device;
+
+// Restricted type re-exports.
+#[cfg(feature = "gpu")]
+pub(super) use device::{DeviceContractedKernels, DeviceContractedPair};
+
 // Standard library imports.
 use std::collections::HashMap;
 

@@ -501,8 +501,11 @@ fn generate_eval() {
 /// `OUT_DIR/x/device.fatbin` and the host module beside it includes the kernels by the same path.
 /// Each fatbin holds native code for the compute capabilities `CUDA_ARCHS` lists, by default 8.6
 /// (RTX 30 series) and 9.0 (H100/H200), so no kernel is compiled at run time on those GPUs, and PTX
-/// of the newest that the driver compiles for any newer GPU. Sources include `.cuh` headers by their path below `src/`, and see the build-time excitation
-/// ceiling as `MAXEXCIT` and the bitstring width as `WORDS`. `NVCC` overrides the compiler.
+/// of the newest that the driver compiles for any newer GPU. Each existing source and header is
+/// watched, so a new `.cu` file is first compiled when this script next runs; touch
+/// `build/build.rs` after adding one. Sources include `.cuh` headers by their path below `src/`,
+/// and see the build-time excitation ceiling as `MAXEXCIT` and the bitstring width as `WORDS`.
+/// `NVCC` overrides the compiler.
 /// # Arguments:
 /// - None.
 /// # Returns:

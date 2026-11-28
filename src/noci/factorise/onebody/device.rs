@@ -4,12 +4,13 @@
 //! for `OneBodyBlock`, with `DeviceFactorisedOneBodyBlock`, `DeviceTransientOneBodyBlock` and
 //! `DeviceOrthogonalOneBodyBlock` for its forms, `DeviceOneBodyScratch` for `OneBodyScratch`, and
 //! `apply_one_body`, `apply_one_body_factorised`, `apply_one_body_transient` and
-//! `apply_one_body_orthogonal` for the host methods. The factor tables of factorised pairs, the
-//! spin strings of transient pairs and the index arrays of the source and target determinants are
-//! uploaded once per factorisation; transient pairs regenerate their tables from the device Wick
-//! intermediates on every application, as the host does. `apply_one_body` takes and returns
-//! vectors resident on the same GPU. Real operators and vectors only; a factorisation with
-//! contraction-form pairs, or with complex factors, stays on the host.
+//! `apply_one_body_orthogonal` for the host methods, with contraction-form pairs applied by
+//! `DeviceContractedPair` in `contracted/device.rs`. The factor tables of factorised pairs, the
+//! spin strings of transient pairs, the contraction points of contracted pairs and the index arrays
+//! of the source and target determinants are uploaded once per factorisation; transient pairs
+//! regenerate their tables from the device Wick intermediates on every application, as the host
+//! does. `apply_one_body` takes and returns vectors resident on the same GPU. Real operators and
+//! vectors only; a factorisation with complex factors stays on the host.
 
 // External crate imports.
 use cudarc::driver::{CudaFunction, CudaSlice, DriverError, LaunchConfig, PushKernelArg};
@@ -25,6 +26,7 @@ use crate::elements::{
 use crate::gpu::Device;
 
 // Parent/sibling imports.
+use super::super::contracted::{DeviceContractedKernels, DeviceContractedPair};
 use super::super::{ParentSpinSpace, ordered_parent_pair};
 use super::{OneBodyBlock, OneBodyContraction, OneBodyFactorisation};
 
@@ -138,6 +140,8 @@ enum DeviceOneBodyBlock {
     Factorised(Box<DeviceFactorisedOneBodyBlock>),
     /// Spin-factorised nonorthogonal pair with regenerated tables.
     Transient(Box<DeviceTransientOneBodyBlock>),
+    /// Pair applied in contraction form.
+    Contracted(Box<DeviceContractedPair>),
     /// Same-parent orthogonal pair.
     Orthogonal(Box<DeviceOrthogonalOneBodyBlock>),
 }
@@ -186,6 +190,8 @@ pub(crate) struct DeviceOneBody {
     orthogonal: CudaFunction,
     /// Kernel `build_spin_one_body_factor_rows`.
     factors: CudaFunction,
+    /// Kernels of the contraction form with their cuBLAS handle.
+    contracted: DeviceContractedKernels,
 }
 
 impl DeviceOneBodyLayout {
@@ -254,8 +260,8 @@ impl DeviceOneBodyLayout {
 
 impl DeviceOneBody {
     /// Upload a one-body factorisation to the first GPU. Returns `None` when the factorisation
-    /// cannot run there: complex scalars, any pair in contraction form, or transient pairs without
-    /// the Wick intermediates on the GPU.
+    /// cannot run there: complex scalars, or transient pairs without the Wick intermediates on the
+    /// GPU.
     /// # Arguments:
     /// - `one_body`: Host factorisation, with its factor tables built.
     /// - `data`: Shared NOCI data over the determinant space the factorisation was built on.
@@ -269,9 +275,10 @@ impl DeviceOneBody {
         fock: &FockData<'_, T>,
     ) -> Option<Result<Self, DriverError>> {
         let supported = one_body.blocks.iter().all(|block| match block {
-            OneBodyBlock::Factorised(_) | OneBodyBlock::Orthogonal(_) => true,
+            OneBodyBlock::Factorised(_)
+            | OneBodyBlock::Orthogonal(_)
+            | OneBodyBlock::Contracted(_) => true,
             OneBodyBlock::Transient(_) => data.device.is_some(),
-            OneBodyBlock::Contracted(_) => false,
         });
         // A real scalar keeps only the real part of `i`.
         let real = T::from_complex(Complex64::i()).im() == 0.0;
@@ -463,8 +470,17 @@ impl DeviceOneBody {
                         },
                     )));
                 }
-                OneBodyBlock::Contracted(_) => {
-                    unreachable!("contraction-form pairs stay on the host")
+                OneBodyBlock::Contracted(block) => {
+                    // The orbital dimensions of the ket, as `ContractedPair::apply_pair` reads them.
+                    let ket = &data.space.parents()[block.source_parent];
+                    let dims = (
+                        ket.ca.ncols(),
+                        ket.oa.count_ones() as usize,
+                        ket.ob.count_ones() as usize,
+                    );
+                    blocks.push(DeviceOneBodyBlock::Contracted(Box::new(
+                        DeviceContractedPair::new(stream, block, &one_body.spin, dims)?,
+                    )));
                 }
             }
         }
@@ -477,6 +493,7 @@ impl DeviceOneBody {
             second: module.load_function("apply_one_body_factorised_second")?,
             orthogonal: module.load_function("apply_one_body_orthogonal")?,
             factors: module.load_function("build_spin_one_body_factor_rows")?,
+            contracted: DeviceContractedKernels::new(&device)?,
             device,
             blocks,
             n,
@@ -548,6 +565,10 @@ impl DeviceOneBody {
                 DeviceOneBodyBlock::Transient(block) => {
                     let wicks = wicks.expect("transient pairs need the Wick intermediates");
                     self.apply_one_body_transient(block, wicks, (x, &mut y), lambda, scratch)?
+                }
+                DeviceOneBodyBlock::Contracted(block) => {
+                    let stream = &self.device.stream;
+                    block.apply_pair(&self.contracted, stream, (x, &mut y), lambda)?
                 }
                 DeviceOneBodyBlock::Orthogonal(block) => {
                     self.apply_one_body_orthogonal(block, (x, &mut y), lambda)?
