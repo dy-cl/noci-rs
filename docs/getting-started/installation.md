@@ -103,14 +103,15 @@ does not need it.
 cargo build --release --features gpu
 ```
 
-This moves the SNOCI couplings and NOCI-PT2 solves onto NVIDIA GPUs, one per MPI rank: each rank
-takes a GPU of its node in turn, so two ranks on a node with two GPUs use one each. It needs the CUDA
-toolkit at build time, with `nvcc` on `PATH` or named by the `NVCC` environment variable, and the
-CUDA libraries on `LD_LIBRARY_PATH` at run time. The kernels are compiled at build time to native
-code for the RTX 30 series (compute capability 8.6) and the H100 and H200 (9.0); newer GPUs compile
-the bundled 9.0 PTX on their first run. List other compute capabilities in `CUDA_ARCHS`, for example
-`CUDA_ARCHS="90"` for the H200 alone. Each kernel is compiled three times, for real calculations,
-for real calculations with complex vectors (imaginary shifts) and for complex calculations.
+This moves the Wick's intermediates build, the SNOCI couplings and the NOCI-PT2 solves onto NVIDIA
+GPUs, one per MPI rank: each rank takes a GPU of its node in turn, so two ranks on a node with two
+GPUs use one each. It needs the CUDA toolkit at build time, with `nvcc` on `PATH` or named by the
+`NVCC` environment variable, and the CUDA libraries on `LD_LIBRARY_PATH` at run time. The kernels
+are compiled at build time to native code for the RTX 30 series (compute capability 8.6) and the
+H100 and H200 (9.0); newer GPUs compile the bundled 9.0 PTX on their first run. List other compute
+capabilities in `CUDA_ARCHS`, for example `CUDA_ARCHS="90"` for the H200 alone. Each kernel is
+compiled three times, for real calculations, for real calculations with complex vectors (imaginary
+shifts) and for complex calculations.
 
 :::{note}
 The native compile needs more than 16 GB of memory per GPU architecture. On a machine with less,
@@ -121,5 +122,7 @@ even this way; a smaller `MAXEXCIT`, such as `MAXEXCIT=2`, shrinks them at some 
 :::
 
 Real and complex calculations, with or without imaginary shifts, use the GPU. The parts of a
-calculation the GPU does not cover run on the CPU as before. Results agree with a CPU build to
-within the GMRES tolerance.
+calculation the GPU does not cover run on the CPU as before, as does the Wick's intermediates
+build when the GPU cannot hold the AO two-electron integrals. The build uses double precision
+throughout, so it is fast only on GPUs with full double-precision throughput, such as the A100,
+H100 and H200. Results agree with a CPU build to within the GMRES tolerance.

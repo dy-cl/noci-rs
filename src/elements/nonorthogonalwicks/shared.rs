@@ -24,6 +24,9 @@ use crate::elements::nonorthogonalwicks::{
 };
 use crate::input::Input;
 use crate::input::Spin;
+use crate::maths::ERITransform;
+#[cfg(feature = "gpu")]
+use crate::maths::eri::DeviceERIs;
 use crate::mpiutils::Sharedffi;
 use crate::mpiutils::broadcast;
 
@@ -33,33 +36,35 @@ use crate::mpiutils::broadcast;
 /// intermediates and metadata.
 /// # Arguments:
 /// - `slab`: Contiguous tensor storage.
-/// - `off`: Offset tables of every ordinary pair followed by those of the branch combinations.
-/// - `branches`: Location of the branch combinations of every ordinary pair.
+/// - `layout`: Offset tables of every ordinary pair followed by those of the branch combinations,
+///   and the location of the branch combinations of every ordinary pair.
 /// - `idx`: Flattened index `i * nref + j` of the ordered reference pair.
 /// - `ao`: Contains AO integrals and other system data.
+/// - `eri`: AO two-electron integrals, on the host or a GPU.
 /// - `parents`: Reference determinants.
 /// - `tol`: Tolerance for a number being zero.
 /// # Returns
 /// - `Vec<(usize, PairMeta<T>)>`: Metadata of every branch combination with its pair index.
 fn build_wicks_pair_into<T: NOCIScalar>(
     slab: &mut [T],
-    off: &[PairOffset],
-    branches: &[PairBranches],
+    layout: (&[PairOffset], &[PairBranches]),
     idx: usize,
     ao: &AoData,
+    eri: &dyn ERITransform<T>,
     parents: &[ParentDeterminant<T>],
     tol: f64,
 ) -> Vec<(usize, PairMeta<T>)> {
     let nref = parents.len();
+    let (off, branches) = layout;
     let (ri, rj) = (&parents[idx / nref], &parents[idx % nref]);
     let branches = &branches[idx];
 
     // Build `\alpha` and `\beta` contractions once per branch of each spin sector.
     let aa: Vec<_> = (0..branches.na)
-        .map(|ia| SameSpinBuild::new(ao, rj, ri, Spin::Alpha, tol, ia))
+        .map(|ia| SameSpinBuild::new(ao, eri, rj, ri, Spin::Alpha, tol, ia))
         .collect();
     let bb: Vec<_> = (0..branches.nb)
-        .map(|ib| SameSpinBuild::new(ao, rj, ri, Spin::Beta, tol, ib))
+        .map(|ib| SameSpinBuild::new(ao, eri, rj, ri, Spin::Beta, tol, ib))
         .collect();
     for (ia, build) in aa.iter().enumerate() {
         write_same_spin(slab, &off[branches.index(idx, ia, 0)].aa, build);
@@ -74,7 +79,7 @@ fn build_wicks_pair_into<T: NOCIScalar>(
     for (ia, aa) in aa.iter().enumerate() {
         for (ib, bb) in bb.iter().enumerate() {
             let k = branches.index(idx, ia, ib);
-            let ab = DiffSpinBuild::new(ao, rj, ri, tol, ia, ib);
+            let ab = DiffSpinBuild::new(ao, eri, rj, ri, tol, ia, ib);
             write_diff_spin(slab, &off[k].ab, &ab);
 
             // The precombined one-column intermediates exist only for all-zero pairs.
@@ -110,6 +115,65 @@ fn build_wicks_pair_into<T: NOCIScalar>(
             meta.push((k, pair));
         }
     }
+    meta
+}
+
+/// Build the intermediates of every ordered reference pair into the tensor slab. The AO-to-MO
+/// transformations and AO contractions run on the GPU when one can hold the integrals, and on the
+/// host otherwise.
+/// # Arguments:
+/// - `slab`: Contiguous tensor storage.
+/// - `off`: Offset tables of every ordinary pair followed by those of the branch combinations.
+/// - `branches`: Location of the branch combinations of every ordinary pair.
+/// - `ao`: Contains AO integrals and other system data.
+/// - `parents`: Reference determinants.
+/// - `tol`: Tolerance for a number being zero.
+/// - `world`: MPI communicator object.
+/// # Returns
+/// - `Vec<PairMeta<T>>`: Metadata of every branch combination.
+fn build_wicks_pairs<T: NOCIScalar>(
+    slab: &mut [T],
+    off: &[PairOffset],
+    branches: &[PairBranches],
+    ao: &AoData,
+    parents: &[ParentDeterminant<T>],
+    tol: f64,
+    world: &impl Communicator,
+) -> Vec<PairMeta<T>> {
+    let nref = parents.len();
+    let mut meta = vec![PairMeta::<T>::default(); off.len()];
+
+    // Copy the AO integrals to the GPU, or keep them on the host when no GPU can take them.
+    #[cfg(feature = "gpu")]
+    let device = DeviceERIs::new(&ao.eri_coul, parents[0].ca.ncols())
+        .inspect_err(|e| println!("  GPU unavailable for the Wick build ({e}); using the host."))
+        .ok();
+    #[cfg(feature = "gpu")]
+    let eri: &dyn ERITransform<T> = match device.as_ref() {
+        Some(device) => device,
+        None => &ao.eri_coul,
+    };
+    #[cfg(not(feature = "gpu"))]
+    let eri: &dyn ERITransform<T> = &ao.eri_coul;
+
+    // Build every ordered parent pair directly into its assigned slab slices.
+    for i in 0..nref {
+        for j in 0..nref {
+            println!(
+                "Building intermediates for reference pair: {}, {} on world rank {}",
+                i,
+                j,
+                world.rank()
+            );
+
+            let layout = (off, branches);
+            let built = build_wicks_pair_into(slab, layout, i * nref + j, ao, eri, parents, tol);
+            for (k, pair) in built {
+                meta[k] = pair;
+            }
+        }
+    }
+
     meta
 }
 
@@ -203,29 +267,7 @@ pub fn build_wicks_shared<T: NOCIScalar>(
                 let tensor: &mut [T] =
                     unsafe { std::slice::from_raw_parts_mut(tensor_ptr, tensor_len) };
 
-                for i in 0..nref {
-                    for j in 0..nref {
-                        println!(
-                            "Building intermediates for reference pair: {}, {} on world rank {}",
-                            i,
-                            j,
-                            world.rank()
-                        );
-
-                        let built = build_wicks_pair_into(
-                            tensor,
-                            &offset,
-                            &branches,
-                            i * nref + j,
-                            ao,
-                            parents,
-                            tol,
-                        );
-                        for (k, pair) in built {
-                            meta[k] = pair;
-                        }
-                    }
-                }
+                meta = build_wicks_pairs(tensor, &offset, &branches, ao, parents, tol, world);
             }
 
             // Publish completed tensor data and identical pair metadata to all ranks.
@@ -286,31 +328,17 @@ pub fn build_wicks_shared<T: NOCIScalar>(
                     tensor_len,
                 )
                 .unwrap();
-                let mut meta = vec![PairMeta::<T>::default(); offset.len()];
 
-                for i in 0..nref {
-                    for j in 0..nref {
-                        println!(
-                            "Building intermediates for reference pair: {}, {} on world rank {}",
-                            i,
-                            j,
-                            world.rank()
-                        );
-
-                        let built = build_wicks_pair_into(
-                            wicks.slab_mut(),
-                            &offset,
-                            &branches,
-                            i * nref + j,
-                            ao,
-                            parents,
-                            tol,
-                        );
-                        for (k, pair) in built {
-                            meta[k] = pair;
-                        }
-                    }
-                }
+                // Build every ordered parent pair directly into the memory map.
+                let meta = build_wicks_pairs(
+                    wicks.slab_mut(),
+                    &offset,
+                    &branches,
+                    ao,
+                    parents,
+                    tol,
+                    world,
+                );
                 wicks.view_mut().meta = meta;
 
                 // Flush numerical data before publishing the matching serialized layout metadata.
