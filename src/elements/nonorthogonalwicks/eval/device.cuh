@@ -42,7 +42,7 @@ struct DeviceWicksSpin {
     /// Number of occupied orbitals.
     unsigned long long nocc;
     /// Reduced reference overlap with its orbital-pairing phase, `{}^{xw}\tilde S`.
-    double pref;
+    T pref;
     /// `X^{(m_i)}`, row-major `nmo x nmo`.
     unsigned long long x[2];
     /// `Y^{(m_i)}`, row-major `nmo x nmo`.
@@ -58,11 +58,11 @@ struct DeviceWicksSpin {
     /// Combined one-column `\mathcal H`, stored transposed, only when both spins have `m = 0`.
     unsigned long long hcol0;
     /// Generalised-Fock reference elements `F_0^{(m_1)}`.
-    double f0f[2];
+    T f0f[2];
     /// One-electron reference elements `F_0^{h,(m_1)}`.
-    double f0h[2];
+    T f0h[2];
     /// Same-spin two-electron reference elements `V_0^{(m_1+m_2)}`.
-    double v0[3];
+    T v0[3];
 };
 
 /// @brief Mixed-spin intermediates of one combination, laid out as `DeviceWicksMixed`.
@@ -76,9 +76,9 @@ struct DeviceWicksMixed {
     /// Two-column `\mathcal{II}^{(m_{\alpha 0},m_{\alpha z},m_{\beta 0},m_{\beta y})}`.
     unsigned long long ii[2][2][2][2];
     /// Reference elements `V_{\alpha\beta,0}^{(m_{\alpha 0},m_{\beta 0})}`.
-    double vab0[2][2];
+    T vab0[2][2];
     /// Reference elements `V_{\beta\alpha,0}^{(m_{\beta 0},m_{\alpha 0})}`.
-    double vba0[2][2];
+    T vba0[2][2];
 };
 
 /// @brief Intermediates of one near-zero branch combination, laid out as `DeviceWicksCombination`.
@@ -107,24 +107,24 @@ struct WickScratch {
     /// Column labels `c_z` of each spin.
     int *cols[2];
     /// All-`m_i = 0` contraction matrix of each spin.
-    double *d0[2];
+    T *d0[2];
     /// All-`m_i = 1` contraction matrix of each spin.
-    double *d1[2];
+    T *d1[2];
     /// Contraction matrix of the current distribution of each spin.
-    double *mixed[2];
+    T *mixed[2];
     /// Cofactor matrix of each spin.
-    double *cof[2];
+    T *cof[2];
     /// Second minor.
-    double *minor;
+    T *minor;
     /// Work area of the Faddeev-LeVerrier recurrence.
-    double *work;
+    T *work;
 };
 
 /// @brief Entries of one thread's slice for contraction orders up to `lmax`, matching the size
 /// `DeviceRowBatch` gives each thread in `noci/matrix/device.rs`: eight matrices for the two
 /// spins, the second minor and the two recurrence matrices, then the labels.
 /// @param lmax Largest contraction order of either spin.
-/// @return Number of `double` entries.
+/// @return Number of `T` entries.
 __host__ __device__ unsigned long long wick_scratch_size(unsigned long long lmax) {
     return 11 * lmax * lmax + 2 * lmax;
 }
@@ -133,7 +133,7 @@ __host__ __device__ unsigned long long wick_scratch_size(unsigned long long lmax
 /// @param slice Slice of `wick_scratch_size(lmax)` entries.
 /// @param lmax Largest contraction order of either spin.
 /// @return The scratch.
-__device__ WickScratch wick_scratch(double *slice, int lmax) {
+__device__ WickScratch wick_scratch(T *slice, int lmax) {
     int area = lmax * lmax;
     WickScratch w;
     for (int s = 0; s < 2; ++s) {
@@ -263,21 +263,21 @@ __device__ int construct_determinant_indices(
 template <int L>
 __device__ void xw_onebody_m0_const(
     const DeviceWicksSpin &spin,
-    const double *slab,
+    const T *slab,
     const int *rows,
     const int *cols,
-    double *overlap,
-    double *fock
+    T *overlap,
+    T *fock
 ) {
     if constexpr (L == 0) {
         *overlap = spin.pref;
         *fock = spin.pref * spin.f0f[0];
     } else {
         unsigned long long n = spin.nmo;
-        const double *x0 = slab + spin.x[0];
-        const double *y0 = slab + spin.y[0];
-        double d[L * L];
-        double cof[L * L];
+        const T *x0 = slab + spin.x[0];
+        const T *y0 = slab + spin.y[0];
+        T d[L * L];
+        T cof[L * L];
 
         // `D_{\eta z} = X^{(0)}_{r_\eta c_z}` for `\eta \ge z`, `Y^{(0)}` otherwise.
 #pragma unroll
@@ -287,16 +287,16 @@ __device__ void xw_onebody_m0_const(
                 d[eta * L + z] = (eta >= z ? x0 : y0)[rows[eta] * n + cols[z]];
             }
         }
-        double det = adjugate_transpose_const<L>(cof, d);
+        T det = adjugate_transpose_const<L>(cof, d);
 
         // `R_F = \sum_{\eta z} C_{\eta z} \mathcal F_{\eta z}`, with `\mathcal F` stored transposed.
-        const double *ff = slab + spin.ff[0][0];
-        double replacement = 0.0;
+        const T *ff = slab + spin.ff[0][0];
+        T replacement = 0.0;
 #pragma unroll
         for (int eta = 0; eta < L; ++eta) {
 #pragma unroll
             for (int z = 0; z < L; ++z) {
-                replacement = fma(cof[eta * L + z], ff[cols[z] * n + rows[eta]], replacement);
+                replacement = multiply_add(cof[eta * L + z], ff[cols[z] * n + rows[eta]], replacement);
             }
         }
 
@@ -320,11 +320,11 @@ __device__ void xw_onebody_m0_const(
 template <int L>
 __device__ void xw_onebody_m_const(
     const DeviceWicksSpin &spin,
-    const double *slab,
+    const T *slab,
     const int *rows,
     const int *cols,
-    double *overlap,
-    double *fock
+    T *overlap,
+    T *fock
 ) {
     constexpr int D = L * L > 0 ? L * L : 1;
     int m = (int)spin.m;
@@ -338,7 +338,7 @@ __device__ void xw_onebody_m_const(
 
     // Both endpoints, `D^{(m)}_{\eta z} = X^{(m)}_{r_\eta c_z}` for `\eta \ge z`, `Y^{(m)}` otherwise.
     unsigned long long n = spin.nmo;
-    double d0[D], d1[D], mixed[D], cof[D];
+    T d0[D], d1[D], mixed[D], cof[D];
 #pragma unroll
     for (int eta = 0; eta < L; ++eta) {
 #pragma unroll
@@ -351,31 +351,31 @@ __device__ void xw_onebody_m_const(
 
     // Bit 0 is the operator assignment `m_1`; bits `1..=L` select the determinant columns.
     unsigned long long bits = m == 0 ? 0 : (1ULL << m) - 1;
-    double sum_s = 0.0;
-    double sum_f = 0.0;
+    T sum_s = 0.0;
+    T sum_f = 0.0;
     do {
 #pragma unroll
         for (int z = 0; z < L; ++z) {
-            const double *source = ((bits >> (z + 1)) & 1) ? d1 : d0;
+            const T *source = ((bits >> (z + 1)) & 1) ? d1 : d0;
 #pragma unroll
             for (int row = 0; row < L; ++row) {
                 mixed[row * L + z] = source[row * L + z];
             }
         }
         int m1 = bits & 1;
-        double det = adjugate_transpose_const<L>(cof, mixed);
+        T det = adjugate_transpose_const<L>(cof, mixed);
         if (m1 == 0) {
             sum_s += det;
         }
 
         // `R_F` with each column reading the transposed block of its own assignment.
-        double replacement = 0.0;
+        T replacement = 0.0;
 #pragma unroll
         for (int z = 0; z < L; ++z) {
-            const double *ff = slab + spin.ff[m1][(bits >> (z + 1)) & 1];
+            const T *ff = slab + spin.ff[m1][(bits >> (z + 1)) & 1];
 #pragma unroll
             for (int eta = 0; eta < L; ++eta) {
-                replacement = fma(cof[eta * L + z], ff[cols[z] * n + rows[eta]], replacement);
+                replacement = multiply_add(cof[eta * L + z], ff[cols[z] * n + rows[eta]], replacement);
             }
         }
         sum_f += det * spin.f0f[m1] - replacement;
@@ -397,12 +397,12 @@ __device__ void xw_onebody_m_const(
 /// @param fock Generalised-Fock factor to write.
 __device__ void xw_onebody_gen(
     const DeviceWicksSpin &spin,
-    const double *slab,
+    const T *slab,
     int s,
     int l,
     const WickScratch &w,
-    double *overlap,
-    double *fock
+    T *overlap,
+    T *fock
 ) {
     const int *rows = w.rows[s];
     const int *cols = w.cols[s];
@@ -425,26 +425,26 @@ __device__ void xw_onebody_gen(
 
     // Bit 0 is the operator assignment `m_1`; bits `1..=L` select the determinant columns.
     unsigned long long bits = m == 0 ? 0 : (1ULL << m) - 1;
-    double sum_s = 0.0;
-    double sum_f = 0.0;
+    T sum_s = 0.0;
+    T sum_f = 0.0;
     do {
         for (int z = 0; z < l; ++z) {
-            const double *source = ((bits >> (z + 1)) & 1) ? w.d1[s] : w.d0[s];
+            const T *source = ((bits >> (z + 1)) & 1) ? w.d1[s] : w.d0[s];
             for (int row = 0; row < l; ++row) {
                 w.mixed[s][row * l + z] = source[row * l + z];
             }
         }
         int m1 = bits & 1;
-        double det = adjugate_transpose_dynamic(w.cof[s], w.mixed[s], l, w.work);
+        T det = adjugate_transpose_dynamic(w.cof[s], w.mixed[s], l, w.work);
         if (m1 == 0) {
             sum_s += det;
         }
 
-        double replacement = 0.0;
+        T replacement = 0.0;
         for (int z = 0; z < l; ++z) {
-            const double *ff = slab + spin.ff[m1][(bits >> (z + 1)) & 1];
+            const T *ff = slab + spin.ff[m1][(bits >> (z + 1)) & 1];
             for (int eta = 0; eta < l; ++eta) {
-                replacement = fma(w.cof[s][eta * l + z], ff[cols[z] * n + rows[eta]], replacement);
+                replacement = multiply_add(w.cof[s][eta * l + z], ff[cols[z] * n + rows[eta]], replacement);
             }
         }
         sum_f += det * spin.f0f[m1] - replacement;
@@ -468,11 +468,11 @@ template <int L>
 __device__ void dispatch_spin_ranks(
     int l,
     const DeviceWicksSpin &spin,
-    const double *slab,
+    const T *slab,
     const int *rows,
     const int *cols,
-    double *overlap,
-    double *fock
+    T *overlap,
+    T *fock
 ) {
     if constexpr (L <= MAXL) {
         if (l != L) {
@@ -502,13 +502,13 @@ __device__ void dispatch_spin_ranks(
 __device__ void xw_spin_factor(
     const DeviceWicksPair &pair,
     const DeviceWicksCombination *combinations,
-    const double *slab,
+    const T *slab,
     const DeviceSpinString &bra,
     const DeviceSpinString &ket,
     int s,
     const WickScratch &w,
-    double *overlap,
-    double *fock
+    T *overlap,
+    T *fock
 ) {
     // Branch `k` of this spin is combination `(k, 0)` for alpha and `(0, k)` for beta; every
     // branch shares the orbital spaces and so the labels.
@@ -519,14 +519,14 @@ __device__ void xw_spin_factor(
     bool fixed = excitation_rank(bra.occupation, nocc) <= MAXEXCIT
         && excitation_rank(ket.occupation, nocc) <= MAXEXCIT;
 
-    double sum_s = 0.0;
-    double sum_f = 0.0;
+    T sum_s = 0.0;
+    T sum_f = 0.0;
     if (fixed) {
         int rows[MAXL], cols[MAXL];
         int l = construct_determinant_indices(first, bra.occupation, ket.occupation, rows, cols);
         for (unsigned long long k = 0; k < branches; ++k) {
             const DeviceWicksSpin &spin = combinations[pair.start + k * step].spin[s];
-            double so, fo;
+            T so, fo;
             dispatch_spin_ranks<0>(l, spin, slab, rows, cols, &so, &fo);
             sum_s += so;
             sum_f += fo;
@@ -536,7 +536,7 @@ __device__ void xw_spin_factor(
             first, bra.occupation, ket.occupation, w.rows[s], w.cols[s]);
         for (unsigned long long k = 0; k < branches; ++k) {
             const DeviceWicksSpin &spin = combinations[pair.start + k * step].spin[s];
-            double so, fo;
+            T so, fo;
             xw_onebody_gen(spin, slab, s, l, w, &so, &fo);
             sum_s += so;
             sum_f += fo;
@@ -565,19 +565,19 @@ __device__ void xw_spin_factor(
 template <int L>
 __device__ void xw_hamiltonian_same_m0_const(
     const DeviceWicksSpin &spin,
-    const double *slab,
+    const T *slab,
     const int *rows,
     const int *cols,
-    double *cof,
-    double *det,
-    double *r,
-    double *q
+    T *cof,
+    T *det,
+    T *r,
+    T *q
 ) {
     constexpr int D = L * L > 0 ? L * L : 1;
     unsigned long long n = spin.nmo;
-    const double *x0 = slab + spin.x[0];
-    const double *y0 = slab + spin.y[0];
-    double d[D];
+    const T *x0 = slab + spin.x[0];
+    const T *y0 = slab + spin.y[0];
+    T d[D];
 #pragma unroll
     for (int eta = 0; eta < L; ++eta) {
 #pragma unroll
@@ -588,21 +588,21 @@ __device__ void xw_hamiltonian_same_m0_const(
     *det = adjugate_transpose_const<L>(cof, d);
 
     // Second minors against the antisymmetrised two-column intermediates.
-    double two = 0.0;
+    T two = 0.0;
     if constexpr (L >= 2) {
         constexpr int M = (L - 2) * (L - 2) > 0 ? (L - 2) * (L - 2) : 1;
-        const double *j = slab + spin.j[0];
-        double minor[M];
+        const T *j = slab + spin.j[0];
+        T minor[M];
         for (int eta = 0; eta < L; ++eta) {
             for (int xi = eta + 1; xi < L; ++xi) {
                 for (int z = 0; z < L; ++z) {
                     for (int y = z + 1; y < L; ++y) {
                         second_minor_const<L>(minor, d, eta, xi, z, y);
-                        double second = det_const<L - 2>(minor);
-                        double direct = j[idx4(n, rows[eta], cols[z], rows[xi], cols[y])];
-                        double exchange = j[idx4(n, rows[eta], cols[y], rows[xi], cols[z])];
+                        T second = det_const<L - 2>(minor);
+                        T direct = j[idx4(n, rows[eta], cols[z], rows[xi], cols[y])];
+                        T exchange = j[idx4(n, rows[eta], cols[y], rows[xi], cols[z])];
                         double sign = ((eta + xi + z + y) & 1) == 0 ? 1.0 : -1.0;
-                        two = fma(sign * second, direct - exchange, two);
+                        two = multiply_add(sign * second, direct - exchange, two);
                     }
                 }
             }
@@ -611,13 +611,13 @@ __device__ void xw_hamiltonian_same_m0_const(
     *q = two;
 
     // `R` with `\mathcal H` stored transposed.
-    const double *hcol0 = slab + spin.hcol0;
-    double one = 0.0;
+    const T *hcol0 = slab + spin.hcol0;
+    T one = 0.0;
 #pragma unroll
     for (int z = 0; z < L; ++z) {
 #pragma unroll
         for (int eta = 0; eta < L; ++eta) {
-            one = fma(cof[eta * L + z], hcol0[cols[z] * n + rows[eta]], one);
+            one = multiply_add(cof[eta * L + z], hcol0[cols[z] * n + rows[eta]], one);
         }
     }
     *r = one;
@@ -643,56 +643,56 @@ __device__ void xw_hamiltonian_same_m0_const(
 template <int LA, int LB>
 __device__ void xw_hamiltonian_overlap_m0_const(
     const DeviceWicksCombination &c,
-    const double *slab,
+    const T *slab,
     const int *rows_a,
     const int *cols_a,
     const int *rows_b,
     const int *cols_b,
     double phase,
     double enuc,
-    double *h,
-    double *s
+    T *h,
+    T *s
 ) {
     constexpr int DA = LA * LA > 0 ? LA * LA : 1;
     constexpr int DB = LB * LB > 0 ? LB * LB : 1;
-    double cof_a[DA], cof_b[DB];
-    double det_a, det_b, r_a, r_b, q_a, q_b;
+    T cof_a[DA], cof_b[DB];
+    T det_a, det_b, r_a, r_b, q_a, q_b;
     xw_hamiltonian_same_m0_const<LA>(c.spin[0], slab, rows_a, cols_a, cof_a, &det_a, &r_a, &q_a);
     xw_hamiltonian_same_m0_const<LB>(c.spin[1], slab, rows_b, cols_b, cof_b, &det_b, &r_b, &q_b);
 
     // `Q_{\alpha\beta} = \sum_{\eta z, \xi y} C^\alpha_{\eta z} \mathcal{II}_{\eta z,\xi y} C^\beta_{\xi y}`.
     unsigned long long n = c.mixed.nab;
-    const double *ii = slab + c.mixed.ii[0][0][0][0];
-    double mixed = 0.0;
+    const T *ii = slab + c.mixed.ii[0][0][0][0];
+    T mixed = 0.0;
     for (int z = 0; z < LA; ++z) {
         for (int eta = 0; eta < LA; ++eta) {
-            double inner = 0.0;
+            T inner = 0.0;
 #pragma unroll
             for (int y = 0; y < LB; ++y) {
 #pragma unroll
                 for (int xi = 0; xi < LB; ++xi) {
-                    double value = ii[idx4(n, rows_a[eta], cols_a[z], rows_b[xi], cols_b[y])];
-                    inner = fma(cof_b[xi * LB + y], value, inner);
+                    T value = ii[idx4(n, rows_a[eta], cols_a[z], rows_b[xi], cols_b[y])];
+                    inner = multiply_add(cof_b[xi * LB + y], value, inner);
                 }
             }
-            mixed = fma(cof_a[eta * LA + z], inner, mixed);
+            mixed = multiply_add(cof_a[eta * LA + z], inner, mixed);
         }
     }
 
     // `g_0 = E_nuc + F^h_{0,\alpha} + F^h_{0,\beta} + (V_{0,\alpha\alpha} + V_{0,\beta\beta}) / 2
     //        + V_{\alpha\beta,0}`.
-    double g0 = enuc + c.spin[0].f0h[0] + 0.5 * c.spin[0].v0[0] + c.spin[1].f0h[0]
+    T g0 = enuc + c.spin[0].f0h[0] + 0.5 * c.spin[0].v0[0] + c.spin[1].f0h[0]
         + 0.5 * c.spin[1].v0[0] + c.mixed.vab0[0][0];
 
-    double det_ab = det_a * det_b;
-    double core = g0 * det_ab;
-    core = fma(-det_b, r_a, core);
-    core = fma(-det_a, r_b, core);
-    core = fma(q_a, det_b, core);
-    core = fma(q_b, det_a, core);
+    T det_ab = det_a * det_b;
+    T core = g0 * det_ab;
+    core = multiply_add(-det_b, r_a, core);
+    core = multiply_add(-det_a, r_b, core);
+    core = multiply_add(q_a, det_b, core);
+    core = multiply_add(q_b, det_a, core);
     core += mixed;
 
-    double p = phase * c.spin[0].pref * c.spin[1].pref;
+    T p = phase * c.spin[0].pref * c.spin[1].pref;
     *h = p * core;
     *s = p * det_ab;
 }
@@ -714,14 +714,14 @@ __device__ void xw_hamiltonian_overlap_m0_const(
 template <int L>
 __device__ void xw_hamiltonian_same_m_const(
     const DeviceWicksSpin &spin,
-    const double *slab,
+    const T *slab,
     const int *rows,
     const int *cols,
-    const double *d0,
-    const double *d1,
-    double *overlap,
-    double *one,
-    double *two
+    const T *d0,
+    const T *d1,
+    T *overlap,
+    T *one,
+    T *two
 ) {
     constexpr int D = L * L > 0 ? L * L : 1;
     *overlap = 0.0;
@@ -733,14 +733,14 @@ __device__ void xw_hamiltonian_same_m_const(
     }
 
     unsigned long long n = spin.nmo;
-    double mixed[D], cof[D];
+    T mixed[D], cof[D];
 
     // Bits 0 and 1 are the operator assignments `m_1` and `m_2`; bits `2..L+2` select the columns.
     unsigned long long bits = m == 0 ? 0 : (1ULL << m) - 1;
     do {
 #pragma unroll
         for (int z = 0; z < L; ++z) {
-            const double *source = ((bits >> (z + 2)) & 1) ? d1 : d0;
+            const T *source = ((bits >> (z + 2)) & 1) ? d1 : d0;
 #pragma unroll
             for (int row = 0; row < L; ++row) {
                 mixed[row * L + z] = source[row * L + z];
@@ -748,7 +748,7 @@ __device__ void xw_hamiltonian_same_m_const(
         }
         int m1 = bits & 1;
         int m2 = (bits >> 1) & 1;
-        double det = adjugate_transpose_const<L>(cof, mixed);
+        T det = adjugate_transpose_const<L>(cof, mixed);
 
         // Overlap class: both operator assignments are zero.
         if (m1 == 0 && m2 == 0) {
@@ -758,13 +758,13 @@ __device__ void xw_hamiltonian_same_m_const(
         // One-body class for `m_2 = 0`:
         // `F^h_0{}^{(m_1)} d - \sum_{\eta z} C_{\eta z} \mathcal F^{h(m_1, m_z)}_{\eta z}`.
         if (m2 == 0) {
-            double replacement = 0.0;
+            T replacement = 0.0;
 #pragma unroll
             for (int z = 0; z < L; ++z) {
-                const double *fh = slab + spin.fh[m1][(bits >> (z + 2)) & 1];
+                const T *fh = slab + spin.fh[m1][(bits >> (z + 2)) & 1];
 #pragma unroll
                 for (int eta = 0; eta < L; ++eta) {
-                    replacement = fma(cof[eta * L + z], fh[cols[z] * n + rows[eta]], replacement);
+                    replacement = multiply_add(cof[eta * L + z], fh[cols[z] * n + rows[eta]], replacement);
                 }
             }
             *one += det * spin.f0h[m1] - replacement;
@@ -772,28 +772,28 @@ __device__ void xw_hamiltonian_same_m_const(
 
         // Scalar and one-column classes:
         // `V_0^{(m_1+m_2)} d - 2 \sum_{\eta z} C_{\eta z} \mathcal V^{(m_1, m_2, m_z)}_{\eta z}`.
-        double replacement = 0.0;
+        T replacement = 0.0;
 #pragma unroll
         for (int z = 0; z < L; ++z) {
-            const double *v = slab + spin.v[m1][m2][(bits >> (z + 2)) & 1];
+            const T *v = slab + spin.v[m1][m2][(bits >> (z + 2)) & 1];
 #pragma unroll
             for (int eta = 0; eta < L; ++eta) {
-                replacement = fma(cof[eta * L + z], v[cols[z] * n + rows[eta]], replacement);
+                replacement = multiply_add(cof[eta * L + z], v[cols[z] * n + rows[eta]], replacement);
             }
         }
-        double term = det * spin.v0[m1 + m2] - 2.0 * replacement;
+        T term = det * spin.v0[m1 + m2] - 2.0 * replacement;
 
         // Two-column class: the ordered pairs fixing `(\eta, z)` or `(\xi, y)` enter with
         // `(-1)^{\eta+\xi+z+y}`, those fixing `(\eta, y)` or `(\xi, z)` with the opposite sign.
         if constexpr (L >= 2) {
             constexpr int M = (L - 2) * (L - 2) > 0 ? (L - 2) * (L - 2) : 1;
-            double minor[M];
+            T minor[M];
             for (int eta = 0; eta < L; ++eta) {
                 for (int xi = eta + 1; xi < L; ++xi) {
                     for (int z = 0; z < L; ++z) {
                         for (int y = z + 1; y < L; ++y) {
                             second_minor_const<L>(minor, mixed, eta, xi, z, y);
-                            double second = det_const<L - 2>(minor);
+                            T second = det_const<L - 2>(minor);
 
                             // Fixed and other label pairs `(row, column)` of the four ordered terms.
                             const int ordered[4][4] = {
@@ -802,23 +802,23 @@ __device__ void xw_hamiltonian_same_m_const(
                                 {eta, y, xi, z},
                                 {xi, z, eta, y},
                             };
-                            double entries[4];
+                            T entries[4];
 #pragma unroll
                             for (int k = 0; k < 4; ++k) {
                                 const int *o = ordered[k];
                                 int mf = (bits >> (o[1] + 2)) & 1;
                                 int mo = (bits >> (o[3] + 2)) & 1;
                                 bool swap;
-                                const double *j = slab + spin.j[jslot(m1, m2, mo, mf, &swap)];
+                                const T *j = slab + spin.j[jslot(m1, m2, mo, mf, &swap)];
                                 entries[k] = swap
                                     ? j[idx4(n, rows[o[2]], cols[o[3]], rows[o[0]], cols[o[1]])]
                                     : j[idx4(n, rows[o[0]], cols[o[1]], rows[o[2]], cols[o[3]])];
                             }
 
-                            double difference =
+                            T difference =
                                 (entries[0] + entries[1]) - (entries[2] + entries[3]);
                             double sign = ((eta + xi + z + y) & 1) == 0 ? 1.0 : -1.0;
-                            term = fma(sign * second, difference, term);
+                            term = multiply_add(sign * second, difference, term);
                         }
                     }
                 }
@@ -849,21 +849,21 @@ __device__ void xw_hamiltonian_same_m_const(
 template <int LA, int LB>
 __device__ void xw_hamiltonian_overlap_m_const(
     const DeviceWicksCombination &c,
-    const double *slab,
+    const T *slab,
     const int *rows_a,
     const int *cols_a,
     const int *rows_b,
     const int *cols_b,
     double phase,
     double enuc,
-    double *h,
-    double *s
+    T *h,
+    T *s
 ) {
     constexpr int DA = LA * LA > 0 ? LA * LA : 1;
     constexpr int DB = LB * LB > 0 ? LB * LB : 1;
 
     // Both endpoints of both spins.
-    double d0_a[DA], d1_a[DA], d0_b[DB], d1_b[DB];
+    T d0_a[DA], d1_a[DA], d0_b[DB], d1_b[DB];
     unsigned long long na = c.spin[0].nmo;
     unsigned long long nb = c.spin[1].nmo;
 #pragma unroll
@@ -885,89 +885,89 @@ __device__ void xw_hamiltonian_overlap_m_const(
         }
     }
 
-    double s_a, h1_a, h2_a, s_b, h1_b, h2_b;
+    T s_a, h1_a, h2_a, s_b, h1_b, h2_b;
     xw_hamiltonian_same_m_const<LA>(c.spin[0], slab, rows_a, cols_a, d0_a, d1_a, &s_a, &h1_a, &h2_a);
     xw_hamiltonian_same_m_const<LB>(c.spin[1], slab, rows_b, cols_b, d0_b, d1_b, &s_b, &h1_b, &h2_b);
 
     // Mixed-spin sum over the independent alpha and beta distributions; bit 0 of each spin's
     // assignment is the operator contraction and the rest select the columns.
-    double h2_ab = 0.0;
+    T h2_ab = 0.0;
     int ma = (int)c.spin[0].m;
     int mb = (int)c.spin[1].m;
     if (ma <= LA + 1 && mb <= LB + 1) {
         unsigned long long n = c.mixed.nab;
-        double mixed_a[DA], mixed_b[DB], cof_a[DA], cof_b[DB];
+        T mixed_a[DA], mixed_b[DB], cof_a[DA], cof_b[DB];
         unsigned long long bits_a = ma == 0 ? 0 : (1ULL << ma) - 1;
         do {
 #pragma unroll
             for (int z = 0; z < LA; ++z) {
-                const double *source = ((bits_a >> (z + 1)) & 1) ? d1_a : d0_a;
+                const T *source = ((bits_a >> (z + 1)) & 1) ? d1_a : d0_a;
 #pragma unroll
                 for (int row = 0; row < LA; ++row) {
                     mixed_a[row * LA + z] = source[row * LA + z];
                 }
             }
             int ma0 = bits_a & 1;
-            double det_a = adjugate_transpose_const<LA>(cof_a, mixed_a);
+            T det_a = adjugate_transpose_const<LA>(cof_a, mixed_a);
 
             unsigned long long bits_b = mb == 0 ? 0 : (1ULL << mb) - 1;
             do {
 #pragma unroll
                 for (int y = 0; y < LB; ++y) {
-                    const double *source = ((bits_b >> (y + 1)) & 1) ? d1_b : d0_b;
+                    const T *source = ((bits_b >> (y + 1)) & 1) ? d1_b : d0_b;
 #pragma unroll
                     for (int row = 0; row < LB; ++row) {
                         mixed_b[row * LB + y] = source[row * LB + y];
                     }
                 }
                 int mb0 = bits_b & 1;
-                double det_b = adjugate_transpose_const<LB>(cof_b, mixed_b);
+                T det_b = adjugate_transpose_const<LB>(cof_b, mixed_b);
 
-                double term = c.mixed.vab0[ma0][mb0] * (det_a * det_b);
+                T term = c.mixed.vab0[ma0][mb0] * (det_a * det_b);
 
                 // `-d_\beta \sum_{\eta z} C^\alpha_{\eta z} \mathcal V^\alpha_{\eta z}`.
-                double replacement_a = 0.0;
+                T replacement_a = 0.0;
 #pragma unroll
                 for (int z = 0; z < LA; ++z) {
-                    const double *v = slab + c.mixed.vab[ma0][mb0][(bits_a >> (z + 1)) & 1];
+                    const T *v = slab + c.mixed.vab[ma0][mb0][(bits_a >> (z + 1)) & 1];
 #pragma unroll
                     for (int eta = 0; eta < LA; ++eta) {
-                        replacement_a = fma(cof_a[eta * LA + z], v[cols_a[z] * n + rows_a[eta]],
+                        replacement_a = multiply_add(cof_a[eta * LA + z], v[cols_a[z] * n + rows_a[eta]],
                             replacement_a);
                     }
                 }
-                term = fma(-det_b, replacement_a, term);
+                term = multiply_add(-det_b, replacement_a, term);
 
                 // `-d_\alpha \sum_{\xi y} C^\beta_{\xi y} \mathcal V^\beta_{\xi y}`.
-                double replacement_b = 0.0;
+                T replacement_b = 0.0;
 #pragma unroll
                 for (int y = 0; y < LB; ++y) {
-                    const double *v = slab + c.mixed.vba[mb0][ma0][(bits_b >> (y + 1)) & 1];
+                    const T *v = slab + c.mixed.vba[mb0][ma0][(bits_b >> (y + 1)) & 1];
 #pragma unroll
                     for (int xi = 0; xi < LB; ++xi) {
-                        replacement_b = fma(cof_b[xi * LB + y], v[cols_b[y] * n + rows_b[xi]],
+                        replacement_b = multiply_add(cof_b[xi * LB + y], v[cols_b[y] * n + rows_b[xi]],
                             replacement_b);
                     }
                 }
-                term = fma(-det_a, replacement_b, term);
+                term = multiply_add(-det_a, replacement_b, term);
 
                 // `\sum_{\eta z, \xi y} C^\alpha_{\eta z} \mathcal{II}_{\eta z,\xi y} C^\beta_{\xi y}`.
                 for (int z = 0; z < LA; ++z) {
                     int maz = (bits_a >> (z + 1)) & 1;
                     for (int eta = 0; eta < LA; ++eta) {
-                        double inner = 0.0;
+                        T inner = 0.0;
 #pragma unroll
                         for (int y = 0; y < LB; ++y) {
-                            const double *ii =
+                            const T *ii =
                                 slab + c.mixed.ii[ma0][maz][mb0][(bits_b >> (y + 1)) & 1];
 #pragma unroll
                             for (int xi = 0; xi < LB; ++xi) {
-                                double value =
+                                T value =
                                     ii[idx4(n, rows_a[eta], cols_a[z], rows_b[xi], cols_b[y])];
-                                inner = fma(cof_b[xi * LB + y], value, inner);
+                                inner = multiply_add(cof_b[xi * LB + y], value, inner);
                             }
                         }
-                        term = fma(cof_a[eta * LA + z], inner, term);
+                        term = multiply_add(cof_a[eta * LA + z], inner, term);
                     }
                 }
 
@@ -976,16 +976,16 @@ __device__ void xw_hamiltonian_overlap_m_const(
         } while (next_m_combination(&bits_a, LA + 1));
     }
 
-    double core = h2_ab;
-    core = fma(h1_a, s_b, core);
-    core = fma(h1_b, s_a, core);
-    core = fma(0.5 * h2_a, s_b, core);
-    core = fma(0.5 * h2_b, s_a, core);
+    T core = h2_ab;
+    core = multiply_add(h1_a, s_b, core);
+    core = multiply_add(h1_b, s_a, core);
+    core = multiply_add(0.5 * h2_a, s_b, core);
+    core = multiply_add(0.5 * h2_b, s_a, core);
 
-    double p = phase * c.spin[0].pref * c.spin[1].pref;
-    double overlap = p * (s_a * s_b);
+    T p = phase * c.spin[0].pref * c.spin[1].pref;
+    T overlap = p * (s_a * s_b);
     *s = overlap;
-    *h = fma(enuc, overlap, p * core);
+    *h = multiply_add(enuc, overlap, p * core);
 }
 
 /// @brief Run-time-order counterpart of `xw_hamiltonian_same_m0_const` for orders beyond the fixed
@@ -1000,18 +1000,18 @@ __device__ void xw_hamiltonian_overlap_m_const(
 /// @param q Two-column term to write.
 __device__ void xw_hamiltonian_same_m0_gen(
     const DeviceWicksSpin &spin,
-    const double *slab,
+    const T *slab,
     int s,
     int l,
     const WickScratch &w,
-    double *det,
-    double *r,
-    double *q
+    T *det,
+    T *r,
+    T *q
 ) {
     const int *rows = w.rows[s];
     const int *cols = w.cols[s];
-    double *d = w.d0[s];
-    double *cof = w.cof[s];
+    T *d = w.d0[s];
+    T *cof = w.cof[s];
     unsigned long long n = spin.nmo;
     for (int eta = 0; eta < l; ++eta) {
         for (int z = 0; z < l; ++z) {
@@ -1021,18 +1021,18 @@ __device__ void xw_hamiltonian_same_m0_gen(
     *det = adjugate_transpose_dynamic(cof, d, l, w.work);
 
     // Second minors against the antisymmetrised two-column intermediates.
-    const double *j = slab + spin.j[0];
-    double two = 0.0;
+    const T *j = slab + spin.j[0];
+    T two = 0.0;
     for (int eta = 0; eta < l; ++eta) {
         for (int xi = eta + 1; xi < l; ++xi) {
             for (int z = 0; z < l; ++z) {
                 for (int y = z + 1; y < l; ++y) {
                     second_minor_dynamic(w.minor, d, l, eta, xi, z, y);
-                    double second = det_dynamic(w.minor, l - 2, w.work);
-                    double direct = j[idx4(n, rows[eta], cols[z], rows[xi], cols[y])];
-                    double exchange = j[idx4(n, rows[eta], cols[y], rows[xi], cols[z])];
+                    T second = det_dynamic(w.minor, l - 2, w.work);
+                    T direct = j[idx4(n, rows[eta], cols[z], rows[xi], cols[y])];
+                    T exchange = j[idx4(n, rows[eta], cols[y], rows[xi], cols[z])];
                     double sign = ((eta + xi + z + y) & 1) == 0 ? 1.0 : -1.0;
-                    two = fma(sign * second, direct - exchange, two);
+                    two = multiply_add(sign * second, direct - exchange, two);
                 }
             }
         }
@@ -1040,11 +1040,11 @@ __device__ void xw_hamiltonian_same_m0_gen(
     *q = two;
 
     // `R` with `\mathcal H` stored transposed.
-    const double *hcol0 = slab + spin.hcol0;
-    double one = 0.0;
+    const T *hcol0 = slab + spin.hcol0;
+    T one = 0.0;
     for (int z = 0; z < l; ++z) {
         for (int eta = 0; eta < l; ++eta) {
-            one = fma(cof[eta * l + z], hcol0[cols[z] * n + rows[eta]], one);
+            one = multiply_add(cof[eta * l + z], hcol0[cols[z] * n + rows[eta]], one);
         }
     }
     *r = one;
@@ -1063,49 +1063,49 @@ __device__ void xw_hamiltonian_same_m0_gen(
 /// @param s Overlap element to write.
 __device__ void xw_hamiltonian_overlap_m0_gen(
     const DeviceWicksCombination &c,
-    const double *slab,
+    const T *slab,
     int la,
     int lb,
     const WickScratch &w,
     double phase,
     double enuc,
-    double *h,
-    double *s
+    T *h,
+    T *s
 ) {
-    double det_a, det_b, r_a, r_b, q_a, q_b;
+    T det_a, det_b, r_a, r_b, q_a, q_b;
     xw_hamiltonian_same_m0_gen(c.spin[0], slab, 0, la, w, &det_a, &r_a, &q_a);
     xw_hamiltonian_same_m0_gen(c.spin[1], slab, 1, lb, w, &det_b, &r_b, &q_b);
 
     // `Q_{\alpha\beta} = \sum_{\eta z, \xi y} C^\alpha_{\eta z} \mathcal{II}_{\eta z,\xi y} C^\beta_{\xi y}`.
     unsigned long long n = c.mixed.nab;
-    const double *ii = slab + c.mixed.ii[0][0][0][0];
-    double mixed = 0.0;
+    const T *ii = slab + c.mixed.ii[0][0][0][0];
+    T mixed = 0.0;
     for (int z = 0; z < la; ++z) {
         for (int eta = 0; eta < la; ++eta) {
-            double inner = 0.0;
+            T inner = 0.0;
             for (int y = 0; y < lb; ++y) {
                 for (int xi = 0; xi < lb; ++xi) {
-                    double value =
+                    T value =
                         ii[idx4(n, w.rows[0][eta], w.cols[0][z], w.rows[1][xi], w.cols[1][y])];
-                    inner = fma(w.cof[1][xi * lb + y], value, inner);
+                    inner = multiply_add(w.cof[1][xi * lb + y], value, inner);
                 }
             }
-            mixed = fma(w.cof[0][eta * la + z], inner, mixed);
+            mixed = multiply_add(w.cof[0][eta * la + z], inner, mixed);
         }
     }
 
-    double g0 = enuc + c.spin[0].f0h[0] + 0.5 * c.spin[0].v0[0] + c.spin[1].f0h[0]
+    T g0 = enuc + c.spin[0].f0h[0] + 0.5 * c.spin[0].v0[0] + c.spin[1].f0h[0]
         + 0.5 * c.spin[1].v0[0] + c.mixed.vab0[0][0];
 
-    double det_ab = det_a * det_b;
-    double core = g0 * det_ab;
-    core = fma(-det_b, r_a, core);
-    core = fma(-det_a, r_b, core);
-    core = fma(q_a, det_b, core);
-    core = fma(q_b, det_a, core);
+    T det_ab = det_a * det_b;
+    T core = g0 * det_ab;
+    core = multiply_add(-det_b, r_a, core);
+    core = multiply_add(-det_a, r_b, core);
+    core = multiply_add(q_a, det_b, core);
+    core = multiply_add(q_b, det_a, core);
     core += mixed;
 
-    double p = phase * c.spin[0].pref * c.spin[1].pref;
+    T p = phase * c.spin[0].pref * c.spin[1].pref;
     *h = p * core;
     *s = p * det_ab;
 }
@@ -1122,13 +1122,13 @@ __device__ void xw_hamiltonian_overlap_m0_gen(
 /// @param two Two-body sum to write.
 __device__ void xw_hamiltonian_same_m_gen(
     const DeviceWicksSpin &spin,
-    const double *slab,
+    const T *slab,
     int s,
     int l,
     const WickScratch &w,
-    double *overlap,
-    double *one,
-    double *two
+    T *overlap,
+    T *one,
+    T *two
 ) {
     *overlap = 0.0;
     *one = 0.0;
@@ -1140,53 +1140,53 @@ __device__ void xw_hamiltonian_same_m_gen(
 
     const int *rows = w.rows[s];
     const int *cols = w.cols[s];
-    double *mixed = w.mixed[s];
-    double *cof = w.cof[s];
+    T *mixed = w.mixed[s];
+    T *cof = w.cof[s];
     unsigned long long n = spin.nmo;
 
     // Bits 0 and 1 are the operator assignments `m_1` and `m_2`; bits `2..L+2` select the columns.
     unsigned long long bits = m == 0 ? 0 : (1ULL << m) - 1;
     do {
         for (int z = 0; z < l; ++z) {
-            const double *source = ((bits >> (z + 2)) & 1) ? w.d1[s] : w.d0[s];
+            const T *source = ((bits >> (z + 2)) & 1) ? w.d1[s] : w.d0[s];
             for (int row = 0; row < l; ++row) {
                 mixed[row * l + z] = source[row * l + z];
             }
         }
         int m1 = bits & 1;
         int m2 = (bits >> 1) & 1;
-        double det = adjugate_transpose_dynamic(cof, mixed, l, w.work);
+        T det = adjugate_transpose_dynamic(cof, mixed, l, w.work);
 
         if (m1 == 0 && m2 == 0) {
             *overlap += det;
         }
 
         if (m2 == 0) {
-            double replacement = 0.0;
+            T replacement = 0.0;
             for (int z = 0; z < l; ++z) {
-                const double *fh = slab + spin.fh[m1][(bits >> (z + 2)) & 1];
+                const T *fh = slab + spin.fh[m1][(bits >> (z + 2)) & 1];
                 for (int eta = 0; eta < l; ++eta) {
-                    replacement = fma(cof[eta * l + z], fh[cols[z] * n + rows[eta]], replacement);
+                    replacement = multiply_add(cof[eta * l + z], fh[cols[z] * n + rows[eta]], replacement);
                 }
             }
             *one += det * spin.f0h[m1] - replacement;
         }
 
-        double replacement = 0.0;
+        T replacement = 0.0;
         for (int z = 0; z < l; ++z) {
-            const double *v = slab + spin.v[m1][m2][(bits >> (z + 2)) & 1];
+            const T *v = slab + spin.v[m1][m2][(bits >> (z + 2)) & 1];
             for (int eta = 0; eta < l; ++eta) {
-                replacement = fma(cof[eta * l + z], v[cols[z] * n + rows[eta]], replacement);
+                replacement = multiply_add(cof[eta * l + z], v[cols[z] * n + rows[eta]], replacement);
             }
         }
-        double term = det * spin.v0[m1 + m2] - 2.0 * replacement;
+        T term = det * spin.v0[m1 + m2] - 2.0 * replacement;
 
         for (int eta = 0; eta < l; ++eta) {
             for (int xi = eta + 1; xi < l; ++xi) {
                 for (int z = 0; z < l; ++z) {
                     for (int y = z + 1; y < l; ++y) {
                         second_minor_dynamic(w.minor, mixed, l, eta, xi, z, y);
-                        double second = det_dynamic(w.minor, l - 2, w.work);
+                        T second = det_dynamic(w.minor, l - 2, w.work);
 
                         const int ordered[4][4] = {
                             {eta, z, xi, y},
@@ -1194,21 +1194,21 @@ __device__ void xw_hamiltonian_same_m_gen(
                             {eta, y, xi, z},
                             {xi, z, eta, y},
                         };
-                        double entries[4];
+                        T entries[4];
                         for (int k = 0; k < 4; ++k) {
                             const int *o = ordered[k];
                             int mf = (bits >> (o[1] + 2)) & 1;
                             int mo = (bits >> (o[3] + 2)) & 1;
                             bool swap;
-                            const double *j = slab + spin.j[jslot(m1, m2, mo, mf, &swap)];
+                            const T *j = slab + spin.j[jslot(m1, m2, mo, mf, &swap)];
                             entries[k] = swap
                                 ? j[idx4(n, rows[o[2]], cols[o[3]], rows[o[0]], cols[o[1]])]
                                 : j[idx4(n, rows[o[0]], cols[o[1]], rows[o[2]], cols[o[3]])];
                         }
 
-                        double difference = (entries[0] + entries[1]) - (entries[2] + entries[3]);
+                        T difference = (entries[0] + entries[1]) - (entries[2] + entries[3]);
                         double sign = ((eta + xi + z + y) & 1) == 0 ? 1.0 : -1.0;
-                        term = fma(sign * second, difference, term);
+                        term = multiply_add(sign * second, difference, term);
                     }
                 }
             }
@@ -1232,14 +1232,14 @@ __device__ void xw_hamiltonian_same_m_gen(
 /// @param s Overlap element to write.
 __device__ void xw_hamiltonian_overlap_gen(
     const DeviceWicksCombination &c,
-    const double *slab,
+    const T *slab,
     int la,
     int lb,
     const WickScratch &w,
     double phase,
     double enuc,
-    double *h,
-    double *s
+    T *h,
+    T *s
 ) {
     // Both endpoints of both spins.
     int l[2] = {la, lb};
@@ -1256,12 +1256,12 @@ __device__ void xw_hamiltonian_overlap_gen(
         }
     }
 
-    double s_a, h1_a, h2_a, s_b, h1_b, h2_b;
+    T s_a, h1_a, h2_a, s_b, h1_b, h2_b;
     xw_hamiltonian_same_m_gen(c.spin[0], slab, 0, la, w, &s_a, &h1_a, &h2_a);
     xw_hamiltonian_same_m_gen(c.spin[1], slab, 1, lb, w, &s_b, &h1_b, &h2_b);
 
     // Mixed-spin sum over the independent alpha and beta distributions.
-    double h2_ab = 0.0;
+    T h2_ab = 0.0;
     int ma = (int)c.spin[0].m;
     int mb = (int)c.spin[1].m;
     if (ma <= la + 1 && mb <= lb + 1) {
@@ -1269,61 +1269,61 @@ __device__ void xw_hamiltonian_overlap_gen(
         unsigned long long bits_a = ma == 0 ? 0 : (1ULL << ma) - 1;
         do {
             for (int z = 0; z < la; ++z) {
-                const double *source = ((bits_a >> (z + 1)) & 1) ? w.d1[0] : w.d0[0];
+                const T *source = ((bits_a >> (z + 1)) & 1) ? w.d1[0] : w.d0[0];
                 for (int row = 0; row < la; ++row) {
                     w.mixed[0][row * la + z] = source[row * la + z];
                 }
             }
             int ma0 = bits_a & 1;
-            double det_a = adjugate_transpose_dynamic(w.cof[0], w.mixed[0], la, w.work);
+            T det_a = adjugate_transpose_dynamic(w.cof[0], w.mixed[0], la, w.work);
 
             unsigned long long bits_b = mb == 0 ? 0 : (1ULL << mb) - 1;
             do {
                 for (int y = 0; y < lb; ++y) {
-                    const double *source = ((bits_b >> (y + 1)) & 1) ? w.d1[1] : w.d0[1];
+                    const T *source = ((bits_b >> (y + 1)) & 1) ? w.d1[1] : w.d0[1];
                     for (int row = 0; row < lb; ++row) {
                         w.mixed[1][row * lb + y] = source[row * lb + y];
                     }
                 }
                 int mb0 = bits_b & 1;
-                double det_b = adjugate_transpose_dynamic(w.cof[1], w.mixed[1], lb, w.work);
+                T det_b = adjugate_transpose_dynamic(w.cof[1], w.mixed[1], lb, w.work);
 
-                double term = c.mixed.vab0[ma0][mb0] * (det_a * det_b);
+                T term = c.mixed.vab0[ma0][mb0] * (det_a * det_b);
 
-                double replacement_a = 0.0;
+                T replacement_a = 0.0;
                 for (int z = 0; z < la; ++z) {
-                    const double *v = slab + c.mixed.vab[ma0][mb0][(bits_a >> (z + 1)) & 1];
+                    const T *v = slab + c.mixed.vab[ma0][mb0][(bits_a >> (z + 1)) & 1];
                     for (int eta = 0; eta < la; ++eta) {
-                        replacement_a = fma(w.cof[0][eta * la + z],
+                        replacement_a = multiply_add(w.cof[0][eta * la + z],
                             v[w.cols[0][z] * n + w.rows[0][eta]], replacement_a);
                     }
                 }
-                term = fma(-det_b, replacement_a, term);
+                term = multiply_add(-det_b, replacement_a, term);
 
-                double replacement_b = 0.0;
+                T replacement_b = 0.0;
                 for (int y = 0; y < lb; ++y) {
-                    const double *v = slab + c.mixed.vba[mb0][ma0][(bits_b >> (y + 1)) & 1];
+                    const T *v = slab + c.mixed.vba[mb0][ma0][(bits_b >> (y + 1)) & 1];
                     for (int xi = 0; xi < lb; ++xi) {
-                        replacement_b = fma(w.cof[1][xi * lb + y],
+                        replacement_b = multiply_add(w.cof[1][xi * lb + y],
                             v[w.cols[1][y] * n + w.rows[1][xi]], replacement_b);
                     }
                 }
-                term = fma(-det_a, replacement_b, term);
+                term = multiply_add(-det_a, replacement_b, term);
 
                 for (int z = 0; z < la; ++z) {
                     int maz = (bits_a >> (z + 1)) & 1;
                     for (int eta = 0; eta < la; ++eta) {
-                        double inner = 0.0;
+                        T inner = 0.0;
                         for (int y = 0; y < lb; ++y) {
-                            const double *ii =
+                            const T *ii =
                                 slab + c.mixed.ii[ma0][maz][mb0][(bits_b >> (y + 1)) & 1];
                             for (int xi = 0; xi < lb; ++xi) {
-                                double value = ii[idx4(n, w.rows[0][eta], w.cols[0][z],
+                                T value = ii[idx4(n, w.rows[0][eta], w.cols[0][z],
                                     w.rows[1][xi], w.cols[1][y])];
-                                inner = fma(w.cof[1][xi * lb + y], value, inner);
+                                inner = multiply_add(w.cof[1][xi * lb + y], value, inner);
                             }
                         }
-                        term = fma(w.cof[0][eta * la + z], inner, term);
+                        term = multiply_add(w.cof[0][eta * la + z], inner, term);
                     }
                 }
 
@@ -1332,16 +1332,16 @@ __device__ void xw_hamiltonian_overlap_gen(
         } while (next_m_combination(&bits_a, la + 1));
     }
 
-    double core = h2_ab;
-    core = fma(h1_a, s_b, core);
-    core = fma(h1_b, s_a, core);
-    core = fma(0.5 * h2_a, s_b, core);
-    core = fma(0.5 * h2_b, s_a, core);
+    T core = h2_ab;
+    core = multiply_add(h1_a, s_b, core);
+    core = multiply_add(h1_b, s_a, core);
+    core = multiply_add(0.5 * h2_a, s_b, core);
+    core = multiply_add(0.5 * h2_b, s_a, core);
 
-    double p = phase * c.spin[0].pref * c.spin[1].pref;
-    double overlap = p * (s_a * s_b);
+    T p = phase * c.spin[0].pref * c.spin[1].pref;
+    T overlap = p * (s_a * s_b);
     *s = overlap;
-    *h = fma(enuc, overlap, p * core);
+    *h = multiply_add(enuc, overlap, p * core);
 }
 
 /// @brief Choose the fixed-order Hamiltonian kernel of orders `(la, lb)`, the counterpart of
@@ -1364,12 +1364,12 @@ __device__ void dispatch_hamiltonian_ranks(
     int la,
     int lb,
     const DeviceWicksCombination &c,
-    const double *slab,
+    const T *slab,
     const int (&labels)[4][MAXL],
     double phase,
     double enuc,
-    double *h,
-    double *s
+    T *h,
+    T *s
 ) {
     if constexpr (LA <= MAXL) {
         if constexpr (LA + LB > MAXL) {
@@ -1403,13 +1403,13 @@ __device__ void dispatch_hamiltonian_ranks(
 __device__ void xw_hamiltonian_overlap(
     const DeviceWicksPair &pair,
     const DeviceWicksCombination *combinations,
-    const double *slab,
+    const T *slab,
     const DeviceDeterminant &bra,
     const DeviceDeterminant &ket,
     double enuc,
     const WickScratch &w,
-    double *h,
-    double *s
+    T *h,
+    T *s
 ) {
     // Every combination of the pair shares the orbital spaces and so the labels.
     const DeviceWicksCombination &first = combinations[pair.start];
@@ -1431,7 +1431,7 @@ __device__ void xw_hamiltonian_overlap(
         int lb = construct_determinant_indices(
             first.spin[1], bra.occupation[1], ket.occupation[1], labels[2], labels[3]);
         for (unsigned long long k = 0; k < ncombination; ++k) {
-            double hk, sk;
+            T hk, sk;
             dispatch_hamiltonian_ranks<0, 0>(
                 la, lb, combinations[pair.start + k], slab, labels, phase, enuc, &hk, &sk);
             *h += hk;
@@ -1444,7 +1444,7 @@ __device__ void xw_hamiltonian_overlap(
             first.spin[1], bra.occupation[1], ket.occupation[1], w.rows[1], w.cols[1]);
         for (unsigned long long k = 0; k < ncombination; ++k) {
             const DeviceWicksCombination &c = combinations[pair.start + k];
-            double hk, sk;
+            T hk, sk;
             if (c.spin[0].m == 0 && c.spin[1].m == 0) {
                 xw_hamiltonian_overlap_m0_gen(c, slab, la, lb, w, phase, enuc, &hk, &sk);
             } else {

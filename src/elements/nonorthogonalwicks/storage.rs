@@ -6,8 +6,6 @@ use std::ptr::NonNull;
 
 // External crate imports.
 use memmap2::{MmapMut, MmapOptions};
-#[cfg(feature = "gpu")]
-use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
 // Crate-root imports.
@@ -40,10 +38,10 @@ pub struct WicksShared<T: NOCIScalar> {
     backing: WicksBacking<T>,
     /// View over the tensor slab and per-reference-pair metadata.
     view: WicksView<T>,
-    /// Copy of the intermediates on the GPU, made by the first `update_wicks_fock` of a real
-    /// calculation and kept up to date by each later one.
+    /// Copy of the intermediates on the GPU, made by the first `update_wicks_fock` and kept up to
+    /// date by each later one.
     #[cfg(feature = "gpu")]
-    device: Option<DeviceWicks>,
+    device: Option<DeviceWicks<T>>,
 }
 
 impl<T: NOCIScalar> WicksShared<T> {
@@ -60,26 +58,21 @@ impl<T: NOCIScalar> WicksShared<T> {
     /// # Arguments:
     /// - `self`: Wick storage and associated view.
     /// # Returns
-    /// - `Option<&DeviceWicks>`: The device copy.
+    /// - `Option<&DeviceWicks<T>>`: The device copy.
     #[cfg(feature = "gpu")]
-    pub(crate) fn device(&self) -> Option<&DeviceWicks> {
+    pub(crate) fn device(&self) -> Option<&DeviceWicks<T>> {
         self.device.as_ref()
     }
 
     /// Bring the GPU copy in line with the host intermediates after `update_wicks_fock`: make it
-    /// the first time, for a real calculation, and refresh its generalised-Fock intermediates
-    /// after that. When no GPU can take it, the calculation stays on the host.
+    /// the first time and refresh its generalised-Fock intermediates after that. When no GPU can
+    /// take it, the calculation stays on the host.
     /// # Arguments:
     /// - `self`: Wick storage and associated view.
     /// # Returns
     /// - `()`: Makes or refreshes the device copy.
     #[cfg(feature = "gpu")]
     pub(crate) fn update_device(&mut self) {
-        // A real scalar keeps only the real part of `i`.
-        if T::from_complex(Complex64::i()).im() != 0.0 {
-            return;
-        }
-
         let result = match self.device.as_mut() {
             Some(device) => device.update_wicks_fock(&self.view),
             None => DeviceWicks::new(&self.view).map(|device| {

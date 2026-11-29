@@ -137,10 +137,7 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
             if let Some(device) = device.as_ref() {
                 return device
                     .contract_fock_rows(data, left, selected_space, coeffs, op.shift)
-                    .expect("GPU Fock rows failed")
-                    .into_iter()
-                    .map(T::from_real)
-                    .collect();
+                    .expect("GPU Fock rows failed");
             }
             contract_noci_rows(data, &op, left, selected_space, coeffs, fock_row)
         };
@@ -162,11 +159,7 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
                 let (v, s) = device
                     .contract_hamiltonian_overlap_rows(data, candidates, selected_space, coeffs)
                     .expect("GPU Hamiltonian rows failed");
-                return v
-                    .into_iter()
-                    .zip(s)
-                    .map(|(v, s)| (T::from_real(v), T::from_real(s)))
-                    .collect();
+                return v.into_iter().zip(s).collect();
             }
             contract_noci_rows(
                 data,

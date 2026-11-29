@@ -11,6 +11,13 @@
 // virtual tile is contiguous. A string slot is `(rank, i, j, a, b, phase)` as `StringSlot` holds
 // it, with hole positions `i < j` among the occupied orbitals and particle positions `a < b`
 // among the virtual ones. Every sum runs in a fixed order.
+//
+// The pipeline runs in the chemistry scalar `T` and is linear in the source vector, so a complex
+// Krylov vector over real chemistry passes through it as its real and imaginary planes in turn:
+// `gather_string_amplitudes` reads one plane, and `apply_contracted_targets` adds that plane's
+// result in the Krylov scalar `R` with its phase, one or `i`.
+
+#include "gpu/scalar.cuh"
 
 /// @brief A string slot, laid out as `DeviceStringSlot` in `device.rs`.
 struct DeviceStringSlot {
@@ -25,10 +32,11 @@ struct DeviceStringSlot {
 };
 
 /// @brief Add source amplitudes into string amplitudes, the counterpart of
-/// `StringAmplitudes::gather`: entry `e` adds `x[det_e]` times its slot's phase into vector
-/// `batch_e` at its string `id_e`, antisymmetrically for doubles. Every entry reaches a distinct
-/// element, so the additions never collide.
+/// `StringAmplitudes::gather`: entry `e` adds plane `p` of `x[det_e]` times its slot's phase into
+/// vector `batch_e` at its string `id_e`, antisymmetrically for doubles. Every entry reaches a
+/// distinct element, so the additions never collide.
 /// @param x Determinant vector.
+/// @param p Plane of `x` to read.
 /// @param det Vector position of each entry.
 /// @param batch Vector of each entry within the batch.
 /// @param id String of each entry.
@@ -40,7 +48,8 @@ struct DeviceStringSlot {
 /// @param c1 Single amplitudes to add into.
 /// @param c2 Double amplitudes to add into, or null when the batch keeps no doubles.
 extern "C" __global__ void gather_string_amplitudes(
-    const double *x,
+    const R *x,
+    int p,
     const unsigned long long *det,
     const unsigned long long *batch,
     const unsigned long long *id,
@@ -48,9 +57,9 @@ extern "C" __global__ void gather_string_amplitudes(
     const DeviceStringSlot *slots,
     unsigned long long nb,
     unsigned long long v,
-    double *c0,
-    double *c1,
-    double *c2
+    T *c0,
+    T *c1,
+    T *c2
 ) {
     unsigned long long e = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (e >= nentry) {
@@ -58,7 +67,7 @@ extern "C" __global__ void gather_string_amplitudes(
     }
 
     const DeviceStringSlot &slot = slots[id[e]];
-    double value = x[det[e]] * slot.phase;
+    T value = plane(x[det[e]], p) * slot.phase;
     unsigned long long n = batch[e];
     unsigned long long i = slot.holes[0];
     unsigned long long j = slot.holes[1];
@@ -69,9 +78,9 @@ extern "C" __global__ void gather_string_amplitudes(
     } else if (slot.rank == 1) {
         c1[(i * nb + n) * v + a] += value;
     } else if (c2 != nullptr) {
-        unsigned long long p = j * (j - 1) / 2 + i;
-        c2[(p * v + a) * v + b] += value;
-        c2[(p * v + b) * v + a] -= value;
+        unsigned long long pair = j * (j - 1) / 2 + i;
+        c2[(pair * v + a) * v + b] += value;
+        c2[(pair * v + b) * v + a] -= value;
     }
 }
 
@@ -86,24 +95,24 @@ extern "C" __global__ void gather_string_amplitudes(
 /// @param v Number of virtual orbitals.
 /// @param out Traces to write.
 extern "C" __global__ void contraction_traced(
-    const double *x,
-    const double *m,
-    const double *add,
-    double factor,
+    const T *x,
+    const T *m,
+    const T *add,
+    T factor,
     unsigned long long o,
     unsigned long long nb,
     unsigned long long v,
-    double *out
+    T *out
 ) {
     unsigned long long n = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (n >= nb) {
         return;
     }
 
-    double sum = add != nullptr ? factor * add[n] : 0.0;
+    T sum = add != nullptr ? factor * add[n] : 0.0;
     for (unsigned long long k = 0; k < o; ++k) {
         for (unsigned long long b = 0; b < v; ++b) {
-            sum = fma(x[(k * nb + n) * v + b], m[k * v + b], sum);
+            sum = multiply_add(x[(k * nb + n) * v + b], m[k * v + b], sum);
         }
     }
     out[n] = sum;
@@ -121,23 +130,23 @@ extern "C" __global__ void contraction_traced(
 /// @param r0 Reference amplitudes to update.
 /// @param t1 Singles `o x nb x v` to update.
 extern "C" __global__ void contraction_fold(
-    const double *zy,
+    const T *zy,
     unsigned long long width,
-    const double *alpha,
+    const T *alpha,
     unsigned long long o,
     unsigned long long nb,
     unsigned long long v,
-    double *r0,
-    double *t1
+    T *r0,
+    T *t1
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) {
         return;
     }
 
-    double sum = 0.0;
+    T sum = 0.0;
     for (unsigned long long k = 0; k < o; ++k) {
         for (unsigned long long b = 0; b < v; ++b) {
-            sum = fma(zy[b * width + k], alpha[k * v + b], sum);
+            sum = multiply_add(zy[b * width + k], alpha[k * v + b], sum);
         }
     }
     r0[0] += 0.5 * sum;
@@ -165,17 +174,17 @@ extern "C" __global__ void contraction_fold(
 /// @param v Number of virtual orbitals.
 /// @param s1 Sigma singles to write.
 extern "C" __global__ void contraction_sigma(
-    const double *r0,
-    const double *r1,
-    const double *fvo,
-    double e0,
-    const double *vv,
-    const double *oo,
-    const double *y,
+    const T *r0,
+    const T *r1,
+    const T *fvo,
+    T e0,
+    const T *vv,
+    const T *oo,
+    const T *y,
     unsigned long long o,
     unsigned long long nb,
     unsigned long long v,
-    double *s1
+    T *s1
 ) {
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (k >= o * nb * v) {
@@ -185,7 +194,7 @@ extern "C" __global__ void contraction_sigma(
     unsigned long long i = k / (nb * v);
     unsigned long long n = (k / v) % nb;
     unsigned long long a = k % v;
-    double value = fvo[a * o + i] * r0[n] + e0 * r1[k] + vv[k] - oo[k];
+    T value = fvo[a * o + i] * r0[n] + e0 * r1[k] + vv[k] - oo[k];
     if (y != nullptr && n == 0) {
         value += y[i * v + a];
     }
@@ -206,15 +215,15 @@ extern "C" __global__ void contraction_sigma(
 /// @param w0 Output references to add into.
 /// @param w1 Output singles to add into.
 extern "C" __global__ void contraction_raise(
-    const double *x0,
-    const double *x1,
-    const double *beta,
-    double scale,
+    const T *x0,
+    const T *x1,
+    const T *beta,
+    T scale,
     unsigned long long o,
     unsigned long long nb,
     unsigned long long v,
-    double *w0,
-    double *w1
+    T *w0,
+    T *w1
 ) {
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (k < nb) {
@@ -262,21 +271,21 @@ extern "C" __global__ void contraction_doubles(
     const unsigned long long *pair,
     unsigned long long ntarget,
     const unsigned long long *holes,
-    const double *r,
-    const double *qm,
-    const double *vv,
-    const double *r0,
-    const double *r1,
-    const double *s0,
-    const double *s1,
-    const double *beta,
-    const double *fvo,
+    const T *r,
+    const T *qm,
+    const T *vv,
+    const T *r0,
+    const T *r1,
+    const T *s0,
+    const T *s1,
+    const T *beta,
+    const T *fvo,
     unsigned long long o,
     unsigned long long v,
     unsigned long long nb,
-    double scale,
-    double *ds,
-    double *df
+    T scale,
+    T *ds,
+    T *df
 ) {
     unsigned long long t = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (t >= ntarget) {
@@ -294,21 +303,21 @@ extern "C" __global__ void contraction_doubles(
 
     // `P(ij)P(ab) x_{ia} y_{bj}` for singles `x` of vector zero, rows at stride `nb v`, and a
     // `v x o` matrix `y`.
-    auto single = [&](const double *x, int row, int col) { return x[(row * nb) * v + col]; };
-    auto outer = [&](const double *x, const double *y) {
+    auto single = [&](const T *x, int row, int col) { return x[(row * nb) * v + col]; };
+    auto outer = [&](const T *x, const T *y) {
         return single(x, i, a) * y[b * io + j] - single(x, j, a) * y[b * io + i]
             - single(x, i, b) * y[a * io + j] + single(x, j, b) * y[a * io + i];
     };
 
-    double pairing = beta[a * io + i] * beta[b * io + j] - beta[a * io + j] * beta[b * io + i];
-    const double *rp = r != nullptr ? r + p * v * v : nullptr;
-    double ws = (rp != nullptr ? rp[a * iv + b] : 0.0) + outer(r1, beta) + r0[0] * pairing;
+    T pairing = beta[a * io + i] * beta[b * io + j] - beta[a * io + j] * beta[b * io + i];
+    const T *rp = r != nullptr ? r + p * v * v : nullptr;
+    T ws = (rp != nullptr ? rp[a * iv + b] : 0.0) + outer(r1, beta) + r0[0] * pairing;
     ds[k] += scale * ws;
 
     if (df != nullptr) {
-        const double *qp = qm != nullptr ? qm + p * v * v : nullptr;
-        const double *vp = vv != nullptr ? vv + p * v * v : nullptr;
-        double wf = (qp != nullptr ? qp[a * iv + b] : 0.0)
+        const T *qp = qm != nullptr ? qm + p * v * v : nullptr;
+        const T *vp = vv != nullptr ? vv + p * v * v : nullptr;
+        T wf = (qp != nullptr ? qp[a * iv + b] : 0.0)
             + (vp != nullptr ? vp[a * iv + b] - vp[b * iv + a] : 0.0) + outer(r1, fvo)
             + outer(s1, beta) + s0[0] * pairing;
         df[k] += scale * wf;
@@ -326,12 +335,12 @@ extern "C" __global__ void contraction_doubles(
 /// @param width Columns of `e`: `o`, or `2 o` with `\tilde f`.
 /// @param zy Contraction to write, `v x width`.
 extern "C" __global__ void contraction_lowered(
-    const double *t2,
-    const double *e,
+    const T *t2,
+    const T *e,
     unsigned long long npair,
     unsigned long long v,
     unsigned long long width,
-    double *zy
+    T *zy
 ) {
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (k >= v * width) {
@@ -340,10 +349,10 @@ extern "C" __global__ void contraction_lowered(
 
     unsigned long long a = k / width;
     unsigned long long w = k % width;
-    double sum = 0.0;
+    T sum = 0.0;
     for (unsigned long long p = 0; p < npair; ++p) {
         for (unsigned long long b = 0; b < v; ++b) {
-            sum = fma(t2[(p * v + a) * v + b], e[(p * v + b) * width + w], sum);
+            sum = multiply_add(t2[(p * v + a) * v + b], e[(p * v + b) * width + w], sum);
         }
     }
     zy[k] = sum;
@@ -358,12 +367,12 @@ extern "C" __global__ void contraction_lowered(
 /// @param v Number of virtual orbitals.
 /// @param x Singles of one vector to write, `o x v`.
 extern "C" __global__ void weighted_string_amplitudes(
-    const double *c,
-    const double *w,
+    const T *c,
+    const T *w,
     unsigned long long o,
     unsigned long long ncol,
     unsigned long long v,
-    double *x
+    T *x
 ) {
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (k >= o * v) {
@@ -372,9 +381,9 @@ extern "C" __global__ void weighted_string_amplitudes(
 
     unsigned long long i = k / v;
     unsigned long long a = k % v;
-    double sum = 0.0;
+    T sum = 0.0;
     for (unsigned long long n = 0; n < ncol; ++n) {
-        sum = fma(c[(i * ncol + n) * v + a], w[n], sum);
+        sum = multiply_add(c[(i * ncol + n) * v + a], w[n], sum);
     }
     x[k] = sum;
 }
@@ -389,12 +398,12 @@ extern "C" __global__ void weighted_string_amplitudes(
 /// @param v Number of virtual orbitals.
 /// @param x Singles of one vector to write into, `o x v`, zeroed beforehand.
 extern "C" __global__ void scatter_reference_row(
-    const double *pick,
+    const T *pick,
     const unsigned long long *id,
     unsigned long long ncol,
     const DeviceStringSlot *slots,
     unsigned long long v,
-    double *x
+    T *x
 ) {
     unsigned long long c = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (c >= ncol) {
@@ -423,15 +432,15 @@ extern "C" __global__ void scatter_reference_row(
 extern "C" __global__ void read_string_amplitudes(
     const DeviceStringSlot *slots,
     unsigned long long nstring,
-    const double *c0,
-    const double *c1,
-    const double *d2,
+    const T *c0,
+    const T *c1,
+    const T *d2,
     unsigned long long n,
     unsigned long long nb,
     unsigned long long v,
     unsigned long long stride,
     unsigned long long field,
-    double *records
+    T *records
 ) {
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (k >= nstring) {
@@ -439,7 +448,7 @@ extern "C" __global__ void read_string_amplitudes(
     }
 
     const DeviceStringSlot &slot = slots[k];
-    double value;
+    T value;
     if (slot.rank == 0) {
         value = c0[n];
     } else if (slot.rank == 1) {
@@ -461,13 +470,13 @@ extern "C" __global__ void read_string_amplitudes(
 /// @param v Number of virtual orbitals.
 /// @param m Matrix to write, `ncol x nsingle`.
 extern "C" __global__ void read_single_rows(
-    const double *c,
+    const T *c,
     const unsigned long long *ids,
     unsigned long long nsingle,
     const DeviceStringSlot *slots,
     unsigned long long ncol,
     unsigned long long v,
-    double *m
+    T *m
 ) {
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (k >= ncol * nsingle) {
@@ -481,7 +490,7 @@ extern "C" __global__ void read_single_rows(
 }
 
 /// @brief Every class of `ContractedPair::apply_pair` at its target determinants,
-/// `y_{det} += F + \lambda S` with
+/// `y_{det} += \phi (F + \lambda S)` for the plane of phase `\phi` the records came from, with
 /// `F = F^\alpha_1 S^\beta_0 + S^\alpha_1 F^\beta_0 + F^\alpha_0 S^\beta_2 + S^\alpha_0 F^\beta_2`
 /// and `S = S^\alpha_1 S^\beta_0 + S^\alpha_0 S^\beta_2` for classes 1 and 2, plus class 3 by the
 /// target's class: the weighted alpha applies at a beta reference, the reference rows at an alpha
@@ -501,21 +510,23 @@ extern "C" __global__ void read_single_rows(
 /// @param ys Single-single overlap products, `nsa x nsb`.
 /// @param nsb Number of target beta singles.
 /// @param lambda Overlap shift `\lambda`.
+/// @param phase Phase `\phi` of the plane, one or `i`.
 /// @param y Determinant vector to add into.
 extern "C" __global__ void apply_contracted_targets(
     const unsigned long long *targets,
     unsigned long long ntarget,
-    const double *alpha,
-    const double *beta,
+    const T *alpha,
+    const T *beta,
     const DeviceStringSlot *aslots,
     const DeviceStringSlot *bslots,
     const unsigned long long *arows,
     const unsigned long long *brows,
-    const double *yf,
-    const double *ys,
+    const T *yf,
+    const T *ys,
     unsigned long long nsb,
-    double lambda,
-    double *y
+    R lambda,
+    R phase,
+    R *y
 ) {
     unsigned long long t = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (t >= ntarget) {
@@ -525,12 +536,12 @@ extern "C" __global__ void apply_contracted_targets(
     unsigned long long det = targets[3 * t];
     unsigned long long i = targets[3 * t + 1];
     unsigned long long j = targets[3 * t + 2];
-    const double *ar = alpha + 7 * i;
-    const double *br = beta + 7 * j;
+    const T *ar = alpha + 7 * i;
+    const T *br = beta + 7 * j;
 
     // Classes 1 and 2.
-    double f = ar[0] * br[1] + ar[1] * br[0] + ar[2] * br[3] + ar[3] * br[2];
-    double s = ar[1] * br[1] + ar[3] * br[3];
+    T f = ar[0] * br[1] + ar[1] * br[0] + ar[2] * br[3] + ar[3] * br[2];
+    T s = ar[1] * br[1] + ar[3] * br[3];
 
     // Class 3 by target class.
     unsigned long long ra = aslots[i].rank;
@@ -547,5 +558,5 @@ extern "C" __global__ void apply_contracted_targets(
         s += ys[at];
     }
 
-    y[det] += f + lambda * s;
+    y[det] += phase * (f + lambda * s);
 }

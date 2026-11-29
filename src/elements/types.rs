@@ -27,7 +27,7 @@ pub struct NOCIData<'a, T: NOCIScalar> {
     pub wicks: Option<&'a WicksView<T>>,
     /// Optional copy of the Wick's intermediates on the GPU, for the device evaluators.
     #[cfg(feature = "gpu")]
-    pub(crate) device: Option<&'a DeviceWicks>,
+    pub(crate) device: Option<&'a DeviceWicks<T>>,
     /// MO-basis Hamiltonian caches for orthogonal-parent matrix elements.
     pub mocache: Option<&'a [MOCache<T>]>,
 }
@@ -82,7 +82,7 @@ impl<'a, T: NOCIScalar> NOCIData<'a, T> {
     #[cfg(feature = "gpu")]
     pub(crate) fn withdevice(
         mut self,
-        device: Option<&'a DeviceWicks>,
+        device: Option<&'a DeviceWicks<T>>,
     ) -> Self {
         self.device = device;
         self

@@ -4,7 +4,8 @@
 //! matrices and, when its Hamiltonian cache is orthonormal too, its one-electron matrices and
 //! antisymmetrised and Coulomb two-electron tensors, copied into one device array. The kernels that
 //! read them are in `eval/device.cuh`. The Fock matrices follow the current generalised Fock, so a
-//! new `DeviceOrthogonal` is built whenever the Fock changes. Real scalars only.
+//! new `DeviceOrthogonal` is built whenever the Fock changes. The integrals keep the chemistry
+//! scalar `T` of the caches.
 
 // Standard library imports.
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use cudarc::driver::{CudaSlice, CudaStream, DeviceRepr, DriverError};
 
 // Crate-root imports.
 use crate::NOCIScalar;
+use crate::gpu::upload;
 
 // Parent/sibling imports.
 use super::super::{FockData, NOCIData};
@@ -49,14 +51,14 @@ pub(crate) struct DeviceOrthogonalParent {
 unsafe impl DeviceRepr for DeviceOrthogonalParent {}
 
 /// Orthogonal Slater-Condon integrals of every orthonormal parent on a GPU.
-pub(crate) struct DeviceOrthogonal {
+pub(crate) struct DeviceOrthogonal<T: NOCIScalar> {
     /// Record of each parent.
     pub(crate) parents: CudaSlice<DeviceOrthogonalParent>,
     /// Every copied matrix and tensor, located by the records.
-    pub(crate) integrals: CudaSlice<f64>,
+    pub(crate) integrals: CudaSlice<T::Device>,
 }
 
-impl DeviceOrthogonal {
+impl<T: NOCIScalar> DeviceOrthogonal<T> {
     /// Copy the integrals of every orthonormal parent.
     /// # Arguments:
     /// - `stream`: Stream of the GPU to copy to.
@@ -64,17 +66,17 @@ impl DeviceOrthogonal {
     /// - `fock`: Current generalised-Fock data with the Fock MO caches.
     /// # Returns:
     /// - `Result<DeviceOrthogonal, DriverError>`: The integrals on the GPU.
-    pub(crate) fn new<T: NOCIScalar>(
+    pub(crate) fn new(
         stream: &Arc<CudaStream>,
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
     ) -> Result<Self, DriverError> {
-        let mut slab: Vec<f64> = Vec::new();
+        let mut slab: Vec<T> = Vec::new();
         let nparent = fock.fock_mocache.len();
         let mut parents = vec![DeviceOrthogonalParent::default(); nparent];
 
-        // Append the real parts of one array in logical order and return where they start.
-        let mut push = |values: &mut dyn Iterator<Item = f64>| {
+        // Append one array in logical order and return where it starts.
+        let mut push = |values: &mut dyn Iterator<Item = &T>| {
             let offset = slab.len() as u64;
             slab.extend(values);
             offset
@@ -85,8 +87,8 @@ impl DeviceOrthogonal {
             if cache.orthogonal_slater_condon {
                 record.fock = 1;
                 record.n = cache.fa.nrows() as u64;
-                record.fa = push(&mut cache.fa.iter().map(|v| v.re()));
-                record.fb = push(&mut cache.fb.iter().map(|v| v.re()));
+                record.fa = push(&mut cache.fa.iter());
+                record.fb = push(&mut cache.fb.iter());
             }
 
             if let Some(cache) = data.mocache.map(|mocache| &mocache[p])
@@ -94,17 +96,17 @@ impl DeviceOrthogonal {
             {
                 record.hamiltonian = 1;
                 record.n = cache.ha.nrows() as u64;
-                record.ha = push(&mut cache.ha.iter().map(|v| v.re()));
-                record.hb = push(&mut cache.hb.iter().map(|v| v.re()));
-                record.aa = push(&mut cache.eri_aa_asym.iter().map(|v| v.re()));
-                record.bb = push(&mut cache.eri_bb_asym.iter().map(|v| v.re()));
-                record.ab = push(&mut cache.eri_ab_coul.iter().map(|v| v.re()));
+                record.ha = push(&mut cache.ha.iter());
+                record.hb = push(&mut cache.hb.iter());
+                record.aa = push(&mut cache.eri_aa_asym.iter());
+                record.bb = push(&mut cache.eri_bb_asym.iter());
+                record.ab = push(&mut cache.eri_ab_coul.iter());
             }
         }
 
         Ok(Self {
             parents: stream.clone_htod(&parents)?,
-            integrals: stream.clone_htod(&slab)?,
+            integrals: upload(stream, &slab)?,
         })
     }
 }

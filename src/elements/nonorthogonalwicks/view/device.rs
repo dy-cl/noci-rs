@@ -6,7 +6,9 @@
 //! pairs, exactly as `WicksView::combination` returns them. Every stored matrix and tensor of a
 //! combination is copied into one device slab, except the reduced density contractions, which no
 //! overlap, Fock or Hamiltonian element reads. `update_wicks_fock` rewrites the generalised-Fock
-//! intermediates in place, as its host counterpart of the same name does. Real scalars only.
+//! intermediates in place, as its host counterpart of the same name does. The intermediates keep
+//! the chemistry scalar `T` of the view, and the scalar fields of the records its GPU layout `S`,
+//! so the records match the CUDA structs of `eval/device.cuh` compiled for that scalar.
 
 // External crate imports.
 use cudarc::driver::{CudaSlice, DeviceRepr, DriverError};
@@ -24,10 +26,10 @@ use super::WicksView;
 const JSUM: [usize; 10] = [0, 1, 1, 2, 2, 2, 3, 2, 3, 4];
 
 /// Same-spin intermediates of one combination: offsets into the device slab, stored blocks only,
-/// and scalars. Every field is eight bytes wide, matching the CUDA struct of the same name.
+/// and scalars in their GPU layout `S`, matching the CUDA struct of the same name.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DeviceWicksSpin {
+pub(crate) struct DeviceWicksSpin<S> {
     /// Number `m` of zero-overlap orbital pairs.
     m: u64,
     /// Number of molecular orbitals.
@@ -35,7 +37,7 @@ pub(crate) struct DeviceWicksSpin {
     /// Number of occupied orbitals.
     nocc: u64,
     /// Reduced reference overlap with its orbital-pairing phase, `{}^{xw}\tilde S`.
-    pref: f64,
+    pref: S,
     /// `X^{(m_i)}`, row-major `nmo x nmo`.
     x: [u64; 2],
     /// `Y^{(m_i)}`, row-major `nmo x nmo`.
@@ -51,17 +53,18 @@ pub(crate) struct DeviceWicksSpin {
     /// Combined one-column `\mathcal H`, stored transposed, only when both spins have `m = 0`.
     hcol0: u64,
     /// Generalised-Fock reference elements `F_0^{(m_1)}`.
-    f0f: [f64; 2],
+    f0f: [S; 2],
     /// One-electron reference elements `F_0^{h,(m_1)}`.
-    f0h: [f64; 2],
+    f0h: [S; 2],
     /// Same-spin two-electron reference elements `V_0^{(m_1+m_2)}`.
-    v0: [f64; 3],
+    v0: [S; 3],
 }
 
-/// Mixed-spin intermediates of one combination, as offsets into the device slab and scalars.
+/// Mixed-spin intermediates of one combination, as offsets into the device slab and scalars in
+/// their GPU layout `S`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DeviceWicksMixed {
+pub(crate) struct DeviceWicksMixed<S> {
     /// Orbital dimension of the mixed-spin intermediates.
     nab: u64,
     /// Alpha one-column `\mathcal V^{\alpha(m_{\alpha 0},m_{\beta 0},m_{\alpha z})}`, transposed.
@@ -72,19 +75,19 @@ pub(crate) struct DeviceWicksMixed {
     /// entries each, stored blocks only.
     ii: [[[[u64; 2]; 2]; 2]; 2],
     /// Reference elements `V_{\alpha\beta,0}^{(m_{\alpha 0},m_{\beta 0})}`.
-    vab0: [[f64; 2]; 2],
+    vab0: [[S; 2]; 2],
     /// Reference elements `V_{\beta\alpha,0}^{(m_{\beta 0},m_{\alpha 0})}`.
-    vba0: [[f64; 2]; 2],
+    vba0: [[S; 2]; 2],
 }
 
 /// Intermediates of one near-zero branch combination of a reference pair.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DeviceWicksCombination {
+pub(crate) struct DeviceWicksCombination<S> {
     /// Alpha and beta same-spin intermediates.
-    spin: [DeviceWicksSpin; 2],
+    spin: [DeviceWicksSpin<S>; 2],
     /// Mixed-spin intermediates.
-    mixed: DeviceWicksMixed,
+    mixed: DeviceWicksMixed<S>,
 }
 
 /// Location of one ordered reference pair's combinations.
@@ -101,44 +104,44 @@ pub(crate) struct DeviceWicksPair {
 }
 
 // Plain data with a C layout, so the driver may copy them byte for byte.
-unsafe impl DeviceRepr for DeviceWicksSpin {}
-unsafe impl DeviceRepr for DeviceWicksMixed {}
-unsafe impl DeviceRepr for DeviceWicksCombination {}
+unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksSpin<S> {}
+unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksMixed<S> {}
+unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksCombination<S> {}
 unsafe impl DeviceRepr for DeviceWicksPair {}
 
 /// Wick intermediates of every ordered reference pair on a GPU.
-pub(crate) struct DeviceWicks {
+pub(crate) struct DeviceWicks<T: NOCIScalar> {
     /// GPU and the stream every transfer is issued on.
     device: Device,
     /// Number of references.
     pub(crate) nref: usize,
     /// Host copy of every combination record, which `update_wicks_fock` rewrites.
-    records: Vec<DeviceWicksCombination>,
+    records: Vec<DeviceWicksCombination<T::Device>>,
     /// Location of each ordered reference pair's combinations.
     pub(crate) pairs: CudaSlice<DeviceWicksPair>,
     /// Intermediates of every combination.
-    pub(crate) combinations: CudaSlice<DeviceWicksCombination>,
+    pub(crate) combinations: CudaSlice<DeviceWicksCombination<T::Device>>,
     /// Every copied block, located by the combinations.
-    pub(crate) slab: CudaSlice<f64>,
+    pub(crate) slab: CudaSlice<T::Device>,
 }
 
-impl DeviceWicks {
-    /// Copy the intermediates of every ordered reference pair to this rank's GPU. Real scalars only.
+impl<T: NOCIScalar> DeviceWicks<T> {
+    /// Copy the intermediates of every ordered reference pair to this rank's GPU.
     /// # Arguments:
     /// - `view`: Wick intermediates with the current generalised Fock.
     /// # Returns:
     /// - `Result<DeviceWicks, DriverError>`: The intermediates on the GPU.
-    pub(crate) fn new<T: NOCIScalar>(view: &WicksView<T>) -> Result<Self, DriverError> {
+    pub(crate) fn new(view: &WicksView<T>) -> Result<Self, DriverError> {
         let device = Device::new()?;
         let nref = view.nref;
-        let mut slab: Vec<f64> = Vec::new();
+        let mut slab: Vec<T::Device> = Vec::new();
         let mut pairs = Vec::with_capacity(nref * nref);
         let mut combinations = Vec::new();
 
         // Append one block and return where it starts.
         let mut push = |values: &[T]| {
             let offset = slab.len() as u64;
-            slab.extend(values.iter().map(|v| v.re()));
+            slab.extend(values.iter().map(|v| v.to_device()));
             offset
         };
 
@@ -163,12 +166,13 @@ impl DeviceWicks {
                             record.m = spin.m as u64;
                             record.nmo = spin.nmo as u64;
                             record.nocc = spin.nocc as u64;
-                            record.pref = (spin.phase * T::from_real(spin.tilde_s_prod)).re();
+                            record.pref =
+                                (spin.phase * T::from_real(spin.tilde_s_prod)).to_device();
                             for mi in 0..2 {
                                 record.x[mi] = push(spin.x_slice(mi));
                                 record.y[mi] = push(spin.y_slice(mi));
-                                record.f0f[mi] = spin.f0f[mi].re();
-                                record.f0h[mi] = spin.f0h[mi].re();
+                                record.f0f[mi] = spin.f0f[mi].to_device();
+                                record.f0h[mi] = spin.f0h[mi].to_device();
                                 for mj in 0..2 {
                                     record.ff[mi][mj] = push(spin.ff_t_slice(mi, mj));
                                     record.fh[mi][mj] = push(spin.fh_t_slice(mi, mj));
@@ -186,7 +190,7 @@ impl DeviceWicks {
                                 record.hcol0 = push(spin.hcol0_t_slice());
                             }
                             for (v0, value) in record.v0.iter_mut().zip(&spin.v0) {
-                                *v0 = value.re();
+                                *v0 = value.to_device();
                             }
                         }
 
@@ -194,8 +198,8 @@ impl DeviceWicks {
                         mixed.nab = ab.n() as u64;
                         for m0 in 0..2 {
                             for m1 in 0..2 {
-                                mixed.vab0[m0][m1] = ab.vab0[m0][m1].re();
-                                mixed.vba0[m0][m1] = ab.vba0[m0][m1].re();
+                                mixed.vab0[m0][m1] = ab.vab0[m0][m1].to_device();
+                                mixed.vba0[m0][m1] = ab.vba0[m0][m1].to_device();
                                 for m2 in 0..2 {
                                     mixed.vab[m0][m1][m2] = push(ab.vab_t_slice(m0, m1, m2));
                                     mixed.vba[m0][m1][m2] = push(ab.vba_t_slice(m0, m1, m2));
@@ -240,7 +244,7 @@ impl DeviceWicks {
     /// - `view`: Host intermediates with the new generalised Fock.
     /// # Returns:
     /// - `Result<(), DriverError>`: Rewrites the device copy in place.
-    pub(crate) fn update_wicks_fock<T: NOCIScalar>(
+    pub(crate) fn update_wicks_fock(
         &mut self,
         view: &WicksView<T>,
     ) -> Result<(), DriverError> {
@@ -257,10 +261,11 @@ impl DeviceWicks {
                     let record = &mut self.records[k];
                     for (s, spin) in [&pair.aa, &pair.bb].into_iter().enumerate() {
                         for mi in 0..2 {
-                            record.spin[s].f0f[mi] = spin.f0f[mi].re();
+                            record.spin[s].f0f[mi] = spin.f0f[mi].to_device();
                             for mj in 0..2 {
                                 let block = spin.ff_t_slice(mi, mj);
-                                let values = block.iter().map(|v| v.re()).collect::<Vec<f64>>();
+                                let values =
+                                    block.iter().map(|v| v.to_device()).collect::<Vec<_>>();
                                 let at = record.spin[s].ff[mi][mj] as usize;
                                 let mut target = self.slab.slice_mut(at..at + values.len());
                                 stream.memcpy_htod(&values, &mut target)?;

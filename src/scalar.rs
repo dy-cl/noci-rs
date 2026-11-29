@@ -2,6 +2,8 @@
 use std::{ops::AddAssign, sync::Arc};
 
 // External crate imports.
+#[cfg(feature = "gpu")]
+use cudarc::driver::{DeviceRepr, ValidAsZeroBits};
 use ndarray::{Array2, Array4, LinalgScalar};
 use ndarray_linalg::{Lapack, Scalar};
 use num_complex::Complex64;
@@ -9,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 // Crate-root imports.
 use crate::determinant::Bits;
+#[cfg(feature = "gpu")]
+use crate::gpu::DeviceComplex;
 use crate::maths::{C64x1, F64x1, Simd};
 #[cfg(target_arch = "x86_64")]
 use crate::maths::{C64x4, C64x8, F64x4, F64x8};
@@ -94,6 +98,30 @@ pub trait NOCIScalar: StateScalar + From<f64> + Scalar<Real = f64> {
     #[cfg(target_arch = "x86_64")]
     type Packed8: Simd<8, Scalar = Self>;
 
+    /// Layout of the scalar on a GPU, `f64` as itself and `Complex64` as `DeviceComplex`.
+    #[cfg(feature = "gpu")]
+    type Device: DeviceRepr + ValidAsZeroBits + Copy + Default + Unpin + Send + Sync + 'static;
+
+    /// Number of real numbers in one scalar, one for `f64` and two for `Complex64`.
+    #[cfg(feature = "gpu")]
+    const LANES: usize;
+
+    /// The scalar in its GPU layout.
+    /// # Arguments:
+    /// - `self`: Host scalar.
+    /// # Returns
+    /// - `Self::Device`: The same value laid out for a GPU.
+    #[cfg(feature = "gpu")]
+    fn to_device(self) -> Self::Device;
+
+    /// A scalar copied back from a GPU.
+    /// # Arguments:
+    /// - `value`: Scalar in its GPU layout.
+    /// # Returns
+    /// - `Self`: The same value on the host.
+    #[cfg(feature = "gpu")]
+    fn from_device(value: Self::Device) -> Self;
+
     /// Construct a purely imaginary scalar.
     /// # Arguments:
     /// - `x`: Imaginary component.
@@ -169,6 +197,30 @@ impl NOCIScalar for f64 {
     type Packed4 = F64x4;
     #[cfg(target_arch = "x86_64")]
     type Packed8 = F64x8;
+    #[cfg(feature = "gpu")]
+    type Device = f64;
+    #[cfg(feature = "gpu")]
+    const LANES: usize = 1;
+
+    /// A real scalar is laid out as itself on a GPU.
+    /// # Arguments:
+    /// - `self`: Host scalar.
+    /// # Returns
+    /// - `f64`: The same value.
+    #[cfg(feature = "gpu")]
+    fn to_device(self) -> f64 {
+        self
+    }
+
+    /// A real scalar copied back from a GPU.
+    /// # Arguments:
+    /// - `value`: Scalar on the GPU.
+    /// # Returns
+    /// - `f64`: The same value.
+    #[cfg(feature = "gpu")]
+    fn from_device(value: f64) -> Self {
+        value
+    }
 
     /// Convert a zero imaginary component to a real scalar.
     /// # Arguments:
@@ -263,6 +315,33 @@ impl NOCIScalar for Complex64 {
     type Packed4 = C64x4;
     #[cfg(target_arch = "x86_64")]
     type Packed8 = C64x8;
+    #[cfg(feature = "gpu")]
+    type Device = DeviceComplex;
+    #[cfg(feature = "gpu")]
+    const LANES: usize = 2;
+
+    /// A complex scalar laid out as `cuda::std::complex<double>`.
+    /// # Arguments:
+    /// - `self`: Host scalar.
+    /// # Returns
+    /// - `DeviceComplex`: The same value.
+    #[cfg(feature = "gpu")]
+    fn to_device(self) -> DeviceComplex {
+        DeviceComplex {
+            re: self.re,
+            im: self.im,
+        }
+    }
+
+    /// A complex scalar copied back from a GPU.
+    /// # Arguments:
+    /// - `value`: Scalar on the GPU.
+    /// # Returns
+    /// - `Complex64`: The same value.
+    #[cfg(feature = "gpu")]
+    fn from_device(value: DeviceComplex) -> Self {
+        Complex64::new(value.re, value.im)
+    }
 
     /// Construct a purely imaginary complex scalar.
     /// # Arguments:

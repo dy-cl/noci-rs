@@ -54,7 +54,7 @@ pub mod write;
 
 mod config;
 #[cfg(feature = "gpu")]
-mod gpu;
+pub mod gpu;
 mod hash;
 
 // External crate imports.

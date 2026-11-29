@@ -14,8 +14,6 @@ use std::path::Path;
 
 // External crate imports.
 use ndarray::Array1;
-#[cfg(feature = "gpu")]
-use num_complex::Complex64;
 use rayon::prelude::*;
 
 // Crate-root imports.
@@ -30,6 +28,8 @@ use crate::elements::nonorthogonalwicks::{
     xw_spin_factor_row,
 };
 use crate::elements::{DetPair, Fock, FockData, FockMOCache, NOCIData, Overlap, calculate_pairs};
+#[cfg(feature = "gpu")]
+use crate::gpu::{download, upload};
 use crate::hash::FastMap;
 use crate::input::SNOCIStorage;
 
@@ -120,7 +120,7 @@ pub(crate) struct OneBodyScratch<T: NOCIScalar> {
     first_s: Vec<T>,
     /// First-contraction buffers on the GPU when the factorisation is resident there.
     #[cfg(feature = "gpu")]
-    pub(crate) device: Option<DeviceOneBodyScratch>,
+    pub(crate) device: Option<DeviceOneBodyScratch<T>>,
 }
 
 /// Dense one-body contraction order for one parent pair.
@@ -142,15 +142,15 @@ pub(crate) struct OneBodyFactorisation<T: NOCIScalar> {
     nparent: usize,
     /// The same operator resident on a GPU, when every pair is supported there.
     #[cfg(feature = "gpu")]
-    pub(crate) device: Option<DeviceOneBody>,
+    pub(crate) device: Option<DeviceOneBody<T>>,
 }
 
 impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Build `F^{QP}_{\bar a\bar b,ab}` spin factors for the current generalised Fock operator.
     /// Pairs in contraction form, same-parent or not, and the remaining same-parent orthonormal
     /// pairs need no Wick intermediates; every other pair uses Wick factor rows. With the `gpu`
-    /// feature, real factorisations whose pairs are all factorised or orthogonal are also uploaded
-    /// to this rank's GPU, falling back to the host when no GPU can take them.
+    /// feature, the factorisation is also uploaded to this rank's GPU, unless it has transient pairs
+    /// without the Wick intermediates there, falling back to the host when no GPU can take it.
     /// # Arguments:
     /// - `data`: Shared NOCI data, with Wick intermediates when a pair needs factor rows.
     /// - `fock`: Current generalised-Fock data, already reflected in Wick intermediates.
@@ -267,7 +267,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             #[cfg(feature = "gpu")]
             device: self.device.as_ref().map(|device| {
                 device
-                    .scratch()
+                    .scratch::<R>()
                     .expect("failed to allocate the GPU one-body buffers")
             }),
         }
@@ -332,8 +332,8 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             .expect("one-body factor byte size overflow")
     }
 
-    /// Apply `Y = (F + \lambda S)x` using cached spin factors. A factorisation resident on a GPU
-    /// applies a real `x` and `\lambda` there.
+    /// Apply `Y = (F + \lambda S)x` using cached spin factors, on the GPU when the factorisation is
+    /// resident there.
     /// # Arguments:
     /// - `x`: Source vector over actual candidate determinants.
     /// - `data`: Shared NOCI data used by same-parent orthogonal blocks.
@@ -355,23 +355,16 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     where
         R: NOCIScalar + From<T>,
     {
-        // A real Krylov scalar keeps only the real part of `i`.
         #[cfg(feature = "gpu")]
-        if let (Some(device), Some(scratch)) = (self.device.as_ref(), scratch.device.as_mut())
-            && R::from_complex(Complex64::i()).im() == 0.0
-        {
+        if let (Some(device), Some(scratch)) = (self.device.as_ref(), scratch.device.as_mut()) {
             let stream = &device.device.stream;
-            let x = x.iter().map(|v| v.re()).collect::<Vec<f64>>();
-            let x = stream
-                .clone_htod(&x)
-                .expect("failed to copy a vector to the GPU");
+            let x = x.as_slice().expect("NOCI-PT2 vector must be contiguous.");
+            let x = upload(stream, x).expect("failed to copy a vector to the GPU");
             let y = device
-                .apply_one_body(data.device, &x, lambda.re(), scratch, partition)
+                .apply_one_body(data.device, &x, lambda, scratch, partition)
                 .expect("GPU one-body product failed");
-            let y = stream
-                .clone_dtoh(&y)
-                .expect("failed to copy a vector from the GPU");
-            return y.into_iter().map(R::from_real).collect();
+            let y = download(stream, &y).expect("failed to copy a vector from the GPU");
+            return Array1::from_vec(y);
         }
 
         let zero = R::from_real(0.0);

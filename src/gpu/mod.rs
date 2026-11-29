@@ -1,17 +1,137 @@
 // gpu/mod.rs
 //! NVIDIA GPU support for the `gpu` feature: the device context shared by every GPU counterpart of
-//! a host routine. Each counterpart sits beside its host module, its kernels in a `.cu` file that
-//! `build/build.rs` compiles to a fatbin at the same path under `OUT_DIR`, for example
-//! `noci/factorise/onebody/device.{rs,cu}` beside `noci/factorise/onebody.rs`.
+//! a host routine, and the scalars they share. Each counterpart sits beside its host module, its
+//! kernels in a `.cu` file that `build/build.rs` compiles to fatbins at the same path under
+//! `OUT_DIR`, for example `noci/factorise/onebody/device.{rs,cu}` beside
+//! `noci/factorise/onebody.rs`.
+//!
+//! Device code is generic over the host's two scalars, the chemistry scalar `T` of the integrals,
+//! intermediates and couplings and the Krylov scalar `R` of the vectors the operators act on, each
+//! `f64` or `Complex64`, each laid out on a GPU as `NOCIScalar::Device`. A kernel source is written
+//! once against the aliases `T` and `R` of `scalar.cuh` and compiled once per pairing the host uses,
+//! `dd`, `dz` and `zz` in the letters of BLAS precisions; `Fatbins` holds the three and
+//! `Fatbins::select` picks the one of a pairing.
+
+mod blas;
 
 // Standard library imports.
 use std::sync::{Arc, OnceLock};
 
 // External crate imports.
 use cudarc::driver::sys::CUdevice_attribute;
-use cudarc::driver::{CudaContext, CudaModule, CudaStream, DriverError};
+use cudarc::driver::{
+    CudaContext, CudaModule, CudaSlice, CudaStream, DeviceRepr, DriverError, LaunchConfig,
+    ValidAsZeroBits,
+};
 use cudarc::nvrtc::Ptx;
 use mpi::topology::Communicator;
+
+// Crate-root imports.
+use crate::NOCIScalar;
+
+// Restricted type re-exports.
+pub(crate) use blas::Blas;
+
+/// A complex number laid out as `cuda::std::complex<double>`, the `complex` of `scalar.cuh`: real
+/// then imaginary part, aligned to sixteen bytes. It is the GPU layout `NOCIScalar::Device` of
+/// `Complex64`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+pub struct DeviceComplex {
+    /// Real part.
+    pub re: f64,
+    /// Imaginary part.
+    pub im: f64,
+}
+
+// Plain data with a C layout, so the driver may copy it byte for byte, and zero bits are zero.
+unsafe impl DeviceRepr for DeviceComplex {}
+unsafe impl ValidAsZeroBits for DeviceComplex {}
+
+/// The fatbins `build/build.rs` compiles from one `.cu` file, one per pairing of chemistry scalar
+/// `T` and Krylov scalar `R`.
+pub(crate) struct Fatbins {
+    /// Real chemistry and real Krylov vectors.
+    pub(crate) dd: &'static [u8],
+    /// Real chemistry and complex Krylov vectors, as imaginary shifts need.
+    pub(crate) dz: &'static [u8],
+    /// Complex chemistry and complex Krylov vectors.
+    pub(crate) zz: &'static [u8],
+}
+
+impl Fatbins {
+    /// The fatbin of one pairing of scalars. A complex chemistry scalar always comes with a complex
+    /// Krylov scalar, as on the host.
+    /// # Arguments:
+    /// - `self`: Fatbins of one `.cu` file.
+    /// # Returns:
+    /// - `&'static [u8]`: The fatbin compiled for `T` and `R`.
+    pub(crate) fn select<T: NOCIScalar, R: NOCIScalar>(&self) -> &'static [u8] {
+        match (T::LANES, R::LANES) {
+            (1, 1) => self.dd,
+            (1, _) => self.dz,
+            _ => self.zz,
+        }
+    }
+}
+
+/// The `Fatbins` of the `.cu` file at a path below `src`, given without its extension.
+macro_rules! fatbins {
+    ($path:literal) => {
+        $crate::gpu::Fatbins {
+            dd: include_bytes!(concat!(env!("OUT_DIR"), "/", $path, ".dd.fatbin")),
+            dz: include_bytes!(concat!(env!("OUT_DIR"), "/", $path, ".dz.fatbin")),
+            zz: include_bytes!(concat!(env!("OUT_DIR"), "/", $path, ".zz.fatbin")),
+        }
+    };
+}
+pub(crate) use fatbins;
+
+/// Launch configuration with one thread per work item in blocks of `THREADS`.
+/// # Arguments:
+/// - `items`: Number of threads needed.
+/// # Returns:
+/// - `LaunchConfig`: Grid covering `items`, at least one thread.
+pub(crate) fn threads(items: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: ((items.max(1) as u32).div_ceil(THREADS), 1, 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// Copy host scalars to a GPU in its layout.
+/// # Arguments:
+/// - `stream`: Stream of the GPU.
+/// - `values`: Host scalars.
+/// # Returns:
+/// - `Result<CudaSlice<S::Device>, DriverError>`: The scalars on the GPU.
+pub(crate) fn upload<S: NOCIScalar>(
+    stream: &Arc<CudaStream>,
+    values: &[S],
+) -> Result<CudaSlice<S::Device>, DriverError> {
+    let values = values.iter().map(|&v| v.to_device()).collect::<Vec<_>>();
+    stream.clone_htod(&values)
+}
+
+/// Copy scalars back from a GPU.
+/// # Arguments:
+/// - `stream`: Stream of the GPU.
+/// - `values`: Scalars on the GPU.
+/// # Returns:
+/// - `Result<Vec<S>, DriverError>`: The scalars on the host.
+pub(crate) fn download<S: NOCIScalar>(
+    stream: &Arc<CudaStream>,
+    values: &CudaSlice<S::Device>,
+) -> Result<Vec<S>, DriverError> {
+    let values = stream.clone_dtoh(values)?;
+    Ok(values.into_iter().map(S::from_device).collect())
+}
+
+/// Threads per block of the kernels launched one thread per work item. A complex scalar's kernels
+/// take many registers, and 128 threads of the most a thread may take, 255, still fit the 64K
+/// registers of one block.
+const THREADS: u32 = 128;
 
 /// Index of the GPU every `Device` of this process opens, set once by `select`.
 static ORDINAL: OnceLock<usize> = OnceLock::new();

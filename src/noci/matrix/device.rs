@@ -4,7 +4,8 @@
 //! `y_l = \sum_r O_{lr} c_r` over the determinant pairs of the reference pairs `DeviceWicks` holds
 //! and the same-parent pairs of every orthonormal parent `DeviceOrthogonal` holds. `fock` and
 //! `hamiltonian` tell `contract_noci_rows` which reference pairs to leave out for each operator, so
-//! the host and GPU rows add up to the whole contraction. Real scalars only.
+//! the host and GPU rows add up to the whole contraction. Coefficients, intermediates and rows keep
+//! the chemistry scalar `T`.
 
 // External crate imports.
 use cudarc::driver::{CudaFunction, CudaSlice, DriverError, LaunchConfig, PushKernelArg};
@@ -14,11 +15,11 @@ use ndarray::Array1;
 use crate::NOCIScalar;
 use crate::determinant::{Bits, DeviceDeterminant, DeviceSpinString, NOCIIndex};
 use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
-use crate::gpu::Device;
+use crate::gpu::{Device, Fatbins, download, fatbins, upload};
 use crate::hash::FastMap;
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
-const KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/noci/matrix/device.fatbin"));
+const KERNELS: Fatbins = fatbins!("noci/matrix/device");
 
 /// Threads per block, matching `THREADS` in `device.cu`.
 const THREADS: u32 = 128;
@@ -30,7 +31,7 @@ const BLOCKS: usize = 4;
 /// kets are sorted by parent and then by their alpha and beta excitation ranks, so neighbouring
 /// threads evaluate pairs of the same kind and size, and the blocks taking rows in a stride share
 /// the expensive rows evenly.
-struct DeviceRowBatch {
+struct DeviceRowBatch<T: NOCIScalar> {
     /// Position in the caller's rows of each sorted bra.
     rows: Vec<usize>,
     /// Position in the caller's columns of each sorted ket.
@@ -40,9 +41,9 @@ struct DeviceRowBatch {
     /// Ket determinants, sorted.
     kets: CudaSlice<DeviceDeterminant>,
     /// Coefficients of the sorted ket determinants.
-    coefficients: CudaSlice<f64>,
+    coefficients: CudaSlice<T::Device>,
     /// Scratch of every thread of the grid.
-    scratch: CudaSlice<f64>,
+    scratch: CudaSlice<T::Device>,
     /// Largest contraction order of either spin.
     lmax: u64,
     /// Number of bra determinants.
@@ -56,7 +57,7 @@ struct DeviceRowBatch {
 /// The distinct ket spin strings of one call with each ket's alpha and beta positions among them,
 /// the counterpart of the ket side of `SpinPairRows`, and a factor row per block for the bra in
 /// hand. The ket spin strings do not depend on the bra, so they are collected once per call.
-struct DeviceSpinRows {
+struct DeviceSpinRows<T: NOCIScalar> {
     /// Distinct ket spin strings, the alpha ones first.
     strings: CudaSlice<DeviceSpinString>,
     /// Number of distinct alpha spin strings.
@@ -66,34 +67,34 @@ struct DeviceSpinRows {
     /// Alpha and beta spin-string positions of each sorted ket.
     slots: CudaSlice<u64>,
     /// Overlap and Fock factor of every spin string, one row per block.
-    factors: CudaSlice<f64>,
+    factors: CudaSlice<T::Device>,
 }
 
 /// Row contractions of every determinant pair on a GPU, the counterpart of `contract_noci_rows`.
 /// Pairs of distinct references, and of one parent whose orbitals are not orthonormal, go through
 /// the Wick intermediates that `WicksShared` keeps on the GPU and `NOCIData` carries; pairs of one
 /// orthonormal parent go through the Slater-Condon integrals of `DeviceOrthogonal`.
-pub(crate) struct DeviceNOCIRows {
+pub(crate) struct DeviceNOCIRows<T: NOCIScalar> {
     /// GPU and the stream every transfer and launch is issued on.
     device: Device,
     /// Slater-Condon integrals of the orthonormal parents.
-    orthogonal: DeviceOrthogonal,
+    orthogonal: DeviceOrthogonal<T>,
     /// Kernel `contract_fock_rows`.
     contract_fock: CudaFunction,
     /// Kernel `contract_hamiltonian_overlap_rows`.
     contract_hamiltonian: CudaFunction,
 }
 
-impl DeviceNOCIRows {
+impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// Copy the orthogonal integrals of the current generalised Fock to this rank's GPU and load the
-    /// kernels. Returns `None` when the Wick intermediates have no GPU copy, as for complex scalars.
+    /// kernels. Returns `None` when the Wick intermediates have no GPU copy.
     /// # Arguments:
     /// - `data`: Shared NOCI data with the GPU copy of the Wick intermediates.
     /// - `fock`: Current generalised-Fock data.
     /// # Returns:
     /// - `Option<Result<DeviceNOCIRows, DriverError>>`: The GPU rows, a driver error, or `None`
     ///   when the contraction stays on the host.
-    pub(crate) fn new<T: NOCIScalar>(
+    pub(crate) fn new(
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
     ) -> Option<Result<Self, DriverError>> {
@@ -108,13 +109,13 @@ impl DeviceNOCIRows {
     /// - `fock`: Current generalised-Fock data.
     /// # Returns:
     /// - `Result<DeviceNOCIRows, DriverError>`: The GPU rows.
-    fn upload<T: NOCIScalar>(
+    fn upload(
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
     ) -> Result<Self, DriverError> {
         let device = Device::new()?;
         let orthogonal = DeviceOrthogonal::new(&device.stream, data, fock)?;
-        let module = device.load(KERNELS)?;
+        let module = device.load(KERNELS.select::<T, T>())?;
 
         Ok(Self {
             contract_fock: module.load_function("contract_fock_rows")?,
@@ -134,15 +135,15 @@ impl DeviceNOCIRows {
     /// - `c`: Coefficients of the column determinants.
     /// - `shift`: Overlap shift of the Fock operator.
     /// # Returns:
-    /// - `Result<Vec<f64>, DriverError>`: Contracted rows in the order of `left`.
-    pub(crate) fn contract_fock_rows<T: NOCIScalar>(
+    /// - `Result<Vec<T>, DriverError>`: Contracted rows in the order of `left`.
+    pub(crate) fn contract_fock_rows(
         &self,
         data: &NOCIData<'_, T>,
         left: &[NOCIIndex],
         right: &[NOCIIndex],
         c: &Array1<T>,
         shift: f64,
-    ) -> Result<Vec<f64>, DriverError> {
+    ) -> Result<Vec<T>, DriverError> {
         if left.is_empty() {
             return Ok(Vec::new());
         }
@@ -150,7 +151,7 @@ impl DeviceNOCIRows {
         let stream = &self.device.stream;
         let mut batch = DeviceRowBatch::new(&self.device, data, (left, right), c)?;
         let mut rows = DeviceSpinRows::new(&self.device, data, right, &batch)?;
-        let mut y = stream.alloc_zeros::<f64>(left.len())?;
+        let mut y = stream.alloc_zeros::<T::Device>(left.len())?;
         let wicks = data
             .device
             .expect("GPU rows need the GPU copy of the Wick intermediates");
@@ -176,7 +177,7 @@ impl DeviceNOCIRows {
         launch.arg(&shift).arg(&mut y);
         unsafe { launch.launch(batch.config) }?;
 
-        Ok(batch.unsort(stream.clone_dtoh(&y)?))
+        Ok(batch.unsort(download(stream, &y)?))
     }
 
     /// Contract Hamiltonian and overlap rows, `v_l = \sum_r H_{lr} c_r` and
@@ -189,23 +190,23 @@ impl DeviceNOCIRows {
     /// - `right`: Column determinants, the order of `c`.
     /// - `c`: Coefficients of the column determinants.
     /// # Returns:
-    /// - `Result<(Vec<f64>, Vec<f64>), DriverError>`: Contracted Hamiltonian and overlap rows in
-    ///   the order of `left`.
-    pub(crate) fn contract_hamiltonian_overlap_rows<T: NOCIScalar>(
+    /// - `Result<(Vec<T>, Vec<T>), DriverError>`: Contracted Hamiltonian and overlap rows in the
+    ///   order of `left`.
+    pub(crate) fn contract_hamiltonian_overlap_rows(
         &self,
         data: &NOCIData<'_, T>,
         left: &[NOCIIndex],
         right: &[NOCIIndex],
         c: &Array1<T>,
-    ) -> Result<(Vec<f64>, Vec<f64>), DriverError> {
+    ) -> Result<(Vec<T>, Vec<T>), DriverError> {
         if left.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
 
         let stream = &self.device.stream;
         let mut batch = DeviceRowBatch::new(&self.device, data, (left, right), c)?;
-        let mut v = stream.alloc_zeros::<f64>(left.len())?;
-        let mut s = stream.alloc_zeros::<f64>(left.len())?;
+        let mut v = stream.alloc_zeros::<T::Device>(left.len())?;
+        let mut s = stream.alloc_zeros::<T::Device>(left.len())?;
         let wicks = data
             .device
             .expect("GPU rows need the GPU copy of the Wick intermediates");
@@ -228,13 +229,13 @@ impl DeviceNOCIRows {
         unsafe { launch.launch(batch.config) }?;
 
         Ok((
-            batch.unsort(stream.clone_dtoh(&v)?),
-            batch.unsort(stream.clone_dtoh(&s)?),
+            batch.unsort(download(stream, &v)?),
+            batch.unsort(download(stream, &s)?),
         ))
     }
 }
 
-impl DeviceRowBatch {
+impl<T: NOCIScalar> DeviceRowBatch<T> {
     /// Copy one call's determinants and coefficients to the GPU and size its grid and scratch.
     /// The grid holds a few blocks per multiprocessor, each taking rows in a fixed stride, so the
     /// scratch scales with the resident threads rather than with the rows.
@@ -244,8 +245,8 @@ impl DeviceRowBatch {
     /// - `determinants`: Row and column determinants.
     /// - `c`: Coefficients of the column determinants.
     /// # Returns:
-    /// - `Result<DeviceRowBatch, DriverError>`: The call's data on the GPU.
-    fn new<T: NOCIScalar>(
+    /// - `Result<DeviceRowBatch<T>, DriverError>`: The call's data on the GPU.
+    fn new(
         device: &Device,
         data: &NOCIData<'_, T>,
         determinants: (&[NOCIIndex], &[NOCIIndex]),
@@ -292,7 +293,7 @@ impl DeviceRowBatch {
             .iter()
             .map(|&k| DeviceDeterminant::new(data.space, right[k]))
             .collect::<Vec<_>>();
-        let coefficients = columns.iter().map(|&k| c[k].re()).collect::<Vec<f64>>();
+        let coefficients = columns.iter().map(|&k| c[k]).collect::<Vec<T>>();
 
         // `11 L^2 + 2 L` entries for every thread of the grid, as `wick_scratch_size` in
         // `elements/nonorthogonalwicks/eval/device.cuh` lays them out.
@@ -304,7 +305,7 @@ impl DeviceRowBatch {
             columns,
             bras: stream.clone_htod(&bras)?,
             kets: stream.clone_htod(&kets)?,
-            coefficients: stream.clone_htod(&coefficients)?,
+            coefficients: upload(stream, &coefficients)?,
             scratch: stream.alloc_zeros(size)?,
             lmax: lmax as u64,
             nleft: left.len() as u64,
@@ -322,12 +323,12 @@ impl DeviceRowBatch {
     /// - `self`: The call's data.
     /// - `sorted`: One value per sorted bra.
     /// # Returns:
-    /// - `Vec<f64>`: The values in the order of the caller's rows.
+    /// - `Vec<T>`: The values in the order of the caller's rows.
     fn unsort(
         &self,
-        sorted: Vec<f64>,
-    ) -> Vec<f64> {
-        let mut values = vec![0.0; sorted.len()];
+        sorted: Vec<T>,
+    ) -> Vec<T> {
+        let mut values = vec![T::from_real(0.0); sorted.len()];
         for (&row, value) in self.rows.iter().zip(sorted) {
             values[row] = value;
         }
@@ -335,7 +336,7 @@ impl DeviceRowBatch {
     }
 }
 
-impl DeviceSpinRows {
+impl<T: NOCIScalar> DeviceSpinRows<T> {
     /// Collect the distinct ket spin strings of one call, the alpha ones first, and each sorted
     /// ket's positions among them.
     /// # Arguments:
@@ -344,12 +345,12 @@ impl DeviceSpinRows {
     /// - `right`: Column determinants in the caller's order.
     /// - `batch`: The call's sorted determinants and grid.
     /// # Returns:
-    /// - `Result<DeviceSpinRows, DriverError>`: The spin strings and factor rows on the GPU.
-    fn new<T: NOCIScalar>(
+    /// - `Result<DeviceSpinRows<T>, DriverError>`: The spin strings and factor rows on the GPU.
+    fn new(
         device: &Device,
         data: &NOCIData<'_, T>,
         right: &[NOCIIndex],
-        batch: &DeviceRowBatch,
+        batch: &DeviceRowBatch<T>,
     ) -> Result<Self, DriverError> {
         let stream = &device.stream;
 

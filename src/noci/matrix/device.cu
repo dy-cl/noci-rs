@@ -10,7 +10,8 @@
 // Each block contracts bra rows in a fixed stride of the grid. Its threads take the kets in a fixed
 // stride and sum their shares in a fixed tree, so every row is summed in the same order on every
 // run. Every thread owns one slice of the scratch, sized for the largest contraction order of
-// the call, so pairs of any excitation rank are served.
+// the call, so pairs of any excitation rank are served. Coefficients, intermediates and rows are
+// in the chemistry scalar `T`.
 
 #include "elements/nonorthogonalwicks/eval/device.cuh"
 #include "elements/orthogonal/eval/device.cuh"
@@ -23,7 +24,7 @@
 /// @param value This thread's value.
 /// @param shared Block-shared buffer of `THREADS` entries.
 /// @return The block sum, in thread zero.
-__device__ double reduce(double value, double *shared) {
+__device__ T reduce(T value, T *shared) {
     shared[threadIdx.x] = value;
     __syncthreads();
     for (int stride = THREADS / 2; stride > 0; stride /= 2) {
@@ -63,28 +64,30 @@ extern "C" __global__ void contract_fock_rows(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
     unsigned long long nref,
-    const double *slab,
+    const T *slab,
     const DeviceOrthogonalParent *parents,
-    const double *integrals,
-    double *scratch,
+    const T *integrals,
+    T *scratch,
     unsigned long long lmax,
     const DeviceDeterminant *left,
     unsigned long long nleft,
     const DeviceDeterminant *right,
-    const double *c,
+    const T *c,
     unsigned long long nright,
     const DeviceSpinString *strings,
     unsigned long long nalpha,
     unsigned long long nstring,
     const unsigned long long *slots,
-    double *factors,
+    T *factors,
     double shift,
-    double *y
+    T *y
 ) {
-    __shared__ double shared[THREADS];
+    // Shared memory holds no type with a constructor, so the buffer is raw storage for `T`.
+    __shared__ alignas(T) unsigned char storage[THREADS * sizeof(T)];
+    T *shared = reinterpret_cast<T *>(storage);
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
     WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
-    double *row = factors + blockIdx.x * 2 * nstring;
+    T *row = factors + blockIdx.x * 2 * nstring;
 
     for (unsigned long long l = blockIdx.x; l < nleft; l += gridDim.x) {
         const DeviceDeterminant bra = left[l];
@@ -107,10 +110,10 @@ extern "C" __global__ void contract_fock_rows(
         __syncthreads();
 
         // This thread's share of the row, kets in a fixed stride.
-        double sum = 0.0;
+        T sum = 0.0;
         for (unsigned long long r = threadIdx.x; r < nright; r += THREADS) {
             const DeviceDeterminant ket = right[r];
-            double f, s;
+            T f, s;
             switch (route(bra, ket, 1, orthonormal)) {
                 case RouteZero:
                     continue;
@@ -119,17 +122,17 @@ extern "C" __global__ void contract_fock_rows(
                     break;
                 case RouteWicks: {
                     // `S = S_\alpha S_\beta` and `F = F_\alpha S_\beta + S_\alpha F_\beta`.
-                    const double *alpha = &row[2 * slots[2 * r]];
-                    const double *beta = &row[2 * slots[2 * r + 1]];
+                    const T *alpha = &row[2 * slots[2 * r]];
+                    const T *beta = &row[2 * slots[2 * r + 1]];
                     s = alpha[0] * beta[0];
                     f = alpha[1] * beta[0] + alpha[0] * beta[1];
                     break;
                 }
             }
-            sum = fma(f - shift * s, c[r], sum);
+            sum = multiply_add(f - shift * s, c[r], sum);
         }
 
-        double total = reduce(sum, shared);
+        T total = reduce(sum, shared);
         if (threadIdx.x == 0) {
             y[l] = total;
         }
@@ -159,21 +162,23 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
     unsigned long long nref,
-    const double *slab,
+    const T *slab,
     const DeviceOrthogonalParent *parents,
-    const double *integrals,
-    double *scratch,
+    const T *integrals,
+    T *scratch,
     unsigned long long lmax,
     const DeviceDeterminant *left,
     unsigned long long nleft,
     const DeviceDeterminant *right,
-    const double *c,
+    const T *c,
     unsigned long long nright,
     double enuc,
-    double *v,
-    double *s
+    T *v,
+    T *s
 ) {
-    __shared__ double shared[THREADS];
+    // Shared memory holds no type with a constructor, so the buffer is raw storage for `T`.
+    __shared__ alignas(T) unsigned char storage[THREADS * sizeof(T)];
+    T *shared = reinterpret_cast<T *>(storage);
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
     WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
 
@@ -182,11 +187,11 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
 
         // This thread's share of the row, kets in a fixed stride.
         bool orthonormal = parents[bra.parent].hamiltonian;
-        double hsum = 0.0;
-        double ssum = 0.0;
+        T hsum = 0.0;
+        T ssum = 0.0;
         for (unsigned long long r = threadIdx.x; r < nright; r += THREADS) {
             const DeviceDeterminant ket = right[r];
-            double h, o;
+            T h, o;
             switch (route(bra, ket, 2, orthonormal)) {
                 case RouteZero:
                     continue;
@@ -200,13 +205,13 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
                     break;
                 }
             }
-            hsum = fma(h, c[r], hsum);
-            ssum = fma(o, c[r], ssum);
+            hsum = multiply_add(h, c[r], hsum);
+            ssum = multiply_add(o, c[r], ssum);
         }
 
-        double htotal = reduce(hsum, shared);
+        T htotal = reduce(hsum, shared);
         __syncthreads();
-        double stotal = reduce(ssum, shared);
+        T stotal = reduce(ssum, shared);
         if (threadIdx.x == 0) {
             v[l] = htotal;
             s[l] = stotal;

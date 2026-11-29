@@ -5,9 +5,11 @@
 // `second_minor_dynamic` take the order at run time and a caller-supplied work area, as the generic
 // evaluators use them. Every determinant and cofactor matrix comes from the pivot-free
 // Faddeev-LeVerrier recurrence, which serves singular matrices and every order alike. `idx4` is the
-// row-major rank-four tensor index.
+// row-major rank-four tensor index. Matrices hold the chemistry scalar `T` of `gpu/scalar.cuh`.
 
 #pragma once
+
+#include "gpu/scalar.cuh"
 
 /// @brief Determinant of a row-major `N x N` matrix by the Faddeev-LeVerrier recurrence, the
 /// counterpart of `det_const`.
@@ -15,12 +17,12 @@
 /// @param matrix Row-major matrix.
 /// @return The determinant, one for `N = 0`.
 template <int N>
-__device__ double det_const(const double *matrix) {
+__device__ T det_const(const T *matrix) {
     if constexpr (N == 0) {
         return 1.0;
     } else {
-        double b[N * N];
-        double product[N * N];
+        T b[N * N];
+        T product[N * N];
 
         // Start the recurrence with `B_0 = I`.
         #pragma unroll
@@ -34,21 +36,21 @@ __device__ double det_const(const double *matrix) {
 
         for (int k = 1; k <= N; ++k) {
             // `A B_{k-1}` and its characteristic coefficient `c_k = -tr(A B_{k-1}) / k`.
-            double trace = 0.0;
+            T trace = 0.0;
 #pragma unroll
             for (int row = 0; row < N; ++row) {
 #pragma unroll
                 for (int col = 0; col < N; ++col) {
-                    double value = 0.0;
+                    T value = 0.0;
 #pragma unroll
                     for (int inner = 0; inner < N; ++inner) {
-                        value = fma(matrix[row * N + inner], b[inner * N + col], value);
+                        value = multiply_add(matrix[row * N + inner], b[inner * N + col], value);
                     }
                     product[row * N + col] = value;
                 }
                 trace += product[row * N + row];
             }
-            double coefficient = trace * (-1.0 / k);
+            T coefficient = trace * (-1.0 / k);
 
             if (k == N) {
                 return (N & 1) == 0 ? coefficient : -coefficient;
@@ -77,12 +79,12 @@ __device__ double det_const(const double *matrix) {
 /// @param matrix Row-major matrix.
 /// @return The determinant, one for `N = 0`.
 template <int N>
-__device__ double adjugate_transpose_const(double *cof, const double *matrix) {
+__device__ T adjugate_transpose_const(T *cof, const T *matrix) {
     if constexpr (N == 0) {
         return 1.0;
     } else {
-        double b[N * N];
-        double product[N * N];
+        T b[N * N];
+        T product[N * N];
 
         #pragma unroll
         for (int i = 0; i < N * N; ++i) {
@@ -99,21 +101,21 @@ __device__ double adjugate_transpose_const(double *cof, const double *matrix) {
         }
 
         for (int k = 1; k <= N; ++k) {
-            double trace = 0.0;
+            T trace = 0.0;
 #pragma unroll
             for (int row = 0; row < N; ++row) {
 #pragma unroll
                 for (int col = 0; col < N; ++col) {
-                    double value = 0.0;
+                    T value = 0.0;
 #pragma unroll
                     for (int inner = 0; inner < N; ++inner) {
-                        value = fma(matrix[row * N + inner], b[inner * N + col], value);
+                        value = multiply_add(matrix[row * N + inner], b[inner * N + col], value);
                     }
                     product[row * N + col] = value;
                 }
                 trace += product[row * N + row];
             }
-            double coefficient = trace * (-1.0 / k);
+            T coefficient = trace * (-1.0 / k);
 
             if (k == N) {
                 return (N & 1) == 0 ? coefficient : -coefficient;
@@ -156,7 +158,7 @@ __device__ double adjugate_transpose_const(double *cof, const double *matrix) {
 /// @param y Second removed column.
 template <int L>
 __device__ void second_minor_const(
-    double *minor, const double *matrix, int eta, int xi, int z, int y
+    T *minor, const T *matrix, int eta, int xi, int z, int y
 ) {
     int k = 0;
 #pragma unroll
@@ -180,13 +182,13 @@ __device__ void second_minor_const(
 /// @param n Order.
 /// @param work Work area of `2 n^2` entries.
 /// @return The determinant, one for `n = 0`.
-__device__ double det_dynamic(const double *matrix, int n, double *work) {
+__device__ T det_dynamic(const T *matrix, int n, T *work) {
     if (n == 0) {
         return 1.0;
     }
 
-    double *b = work;
-    double *product = work + n * n;
+    T *b = work;
+    T *product = work + n * n;
 
     // Start the recurrence with `B_0 = I`.
     for (int i = 0; i < n * n; ++i) {
@@ -198,18 +200,18 @@ __device__ double det_dynamic(const double *matrix, int n, double *work) {
 
     for (int k = 1; k <= n; ++k) {
         // `A B_{k-1}` and its characteristic coefficient `c_k = -tr(A B_{k-1}) / k`.
-        double trace = 0.0;
+        T trace = 0.0;
         for (int row = 0; row < n; ++row) {
             for (int col = 0; col < n; ++col) {
-                double value = 0.0;
+                T value = 0.0;
                 for (int inner = 0; inner < n; ++inner) {
-                    value = fma(matrix[row * n + inner], b[inner * n + col], value);
+                    value = multiply_add(matrix[row * n + inner], b[inner * n + col], value);
                 }
                 product[row * n + col] = value;
             }
             trace += product[row * n + row];
         }
-        double coefficient = trace * (-1.0 / k);
+        T coefficient = trace * (-1.0 / k);
 
         if (k == n) {
             return (n & 1) == 0 ? coefficient : -coefficient;
@@ -235,15 +237,15 @@ __device__ double det_dynamic(const double *matrix, int n, double *work) {
 /// @param n Order.
 /// @param work Work area of `2 n^2` entries.
 /// @return The determinant, one for `n = 0`.
-__device__ double adjugate_transpose_dynamic(
-    double *cof, const double *matrix, int n, double *work
+__device__ T adjugate_transpose_dynamic(
+    T *cof, const T *matrix, int n, T *work
 ) {
     if (n == 0) {
         return 1.0;
     }
 
-    double *b = work;
-    double *product = work + n * n;
+    T *b = work;
+    T *product = work + n * n;
 
     for (int i = 0; i < n * n; ++i) {
         b[i] = 0.0;
@@ -258,18 +260,18 @@ __device__ double adjugate_transpose_dynamic(
     }
 
     for (int k = 1; k <= n; ++k) {
-        double trace = 0.0;
+        T trace = 0.0;
         for (int row = 0; row < n; ++row) {
             for (int col = 0; col < n; ++col) {
-                double value = 0.0;
+                T value = 0.0;
                 for (int inner = 0; inner < n; ++inner) {
-                    value = fma(matrix[row * n + inner], b[inner * n + col], value);
+                    value = multiply_add(matrix[row * n + inner], b[inner * n + col], value);
                 }
                 product[row * n + col] = value;
             }
             trace += product[row * n + row];
         }
-        double coefficient = trace * (-1.0 / k);
+        T coefficient = trace * (-1.0 / k);
 
         if (k == n) {
             return (n & 1) == 0 ? coefficient : -coefficient;
@@ -305,7 +307,7 @@ __device__ double adjugate_transpose_dynamic(
 /// @param z First removed column.
 /// @param y Second removed column.
 __device__ void second_minor_dynamic(
-    double *minor, const double *matrix, int n, int eta, int xi, int z, int y
+    T *minor, const T *matrix, int n, int eta, int xi, int z, int y
 ) {
     int k = 0;
     for (int row = 0; row < n; ++row) {

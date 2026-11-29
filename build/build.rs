@@ -496,20 +496,21 @@ fn generate_eval() {
         .unwrap_or_else(|e| panic!("failed to write generated dispatch.rs: {e}"));
 }
 
-/// Compile every CUDA source under `src/` to a fatbin for the `gpu` feature, written under `OUT_DIR`
-/// at the source's path with the `.fatbin` extension, so `src/x/device.cu` becomes
-/// `OUT_DIR/x/device.fatbin` and the host module beside it includes the kernels by the same path.
-/// Each fatbin holds native code for the compute capabilities `CUDA_ARCHS` lists, by default 8.6
-/// (RTX 30 series) and 9.0 (H100/H200), so no kernel is compiled at run time on those GPUs, and PTX
-/// of the newest that the driver compiles for any newer GPU. Each existing source and header is
-/// watched, so a new `.cu` file is first compiled when this script next runs; touch
-/// `build/build.rs` after adding one. Sources include `.cuh` headers by their path below `src/`,
-/// and see the build-time excitation ceiling as `MAXEXCIT` and the bitstring width as `WORDS`.
-/// `NVCC` overrides the compiler.
+/// Compile every CUDA source under `src/` to fatbins for the `gpu` feature, written under `OUT_DIR`
+/// at the source's path, one per pairing of chemistry and Krylov scalar named by its BLAS letters,
+/// so `src/x/device.cu` becomes `OUT_DIR/x/device.dd.fatbin`, `device.dz.fatbin` and
+/// `device.zz.fatbin`, and the host module beside it includes them by the same path through
+/// `fatbins!` in `gpu/mod.rs`. Each fatbin holds native code for the compute capabilities
+/// `CUDA_ARCHS` lists, by default 8.6 (RTX 30 series) and 9.0 (H100/H200), so no kernel is compiled
+/// at run time on those GPUs, and PTX of the newest that the driver compiles for any newer GPU.
+/// Each existing source and header is watched, so a new `.cu` file is first compiled when this
+/// script next runs; touch `build/build.rs` after adding one. Sources include `.cuh` headers by
+/// their path below `src/`, see the build-time excitation ceiling as `MAXEXCIT` and the bitstring
+/// width as `WORDS`, and see the scalars through `gpu/scalar.cuh`. `NVCC` overrides the compiler.
 /// # Arguments:
 /// - None.
 /// # Returns:
-/// - `()`: Writes one fatbin per CUDA source under `OUT_DIR`.
+/// - `()`: Writes three fatbins per CUDA source under `OUT_DIR`.
 #[cfg(feature = "gpu")]
 fn compile_gpu_kernels() {
     println!("cargo:rerun-if-env-changed=NVCC");
@@ -561,30 +562,44 @@ fn compile_gpu_kernels() {
         }
     }
 
+    // One fatbin per pairing of chemistry and Krylov scalar the host uses, named as `Fatbins` in
+    // `gpu/mod.rs` reads them: real `dd`, real chemistry with complex vectors `dz`, complex `zz`.
+    let pairings: [(&str, &[&str]); 3] = [
+        ("dd", &[]),
+        ("dz", &["-DKRYLOV_COMPLEX"]),
+        ("zz", &["-DCHEMISTRY_COMPLEX", "-DKRYLOV_COMPLEX"]),
+    ];
+
     for source in sources {
         println!("cargo:rerun-if-changed={}", source.display());
 
-        let fatbin = out
-            .join(source.strip_prefix("src").expect("CUDA source outside src"))
-            .with_extension("fatbin");
-        fs::create_dir_all(fatbin.parent().expect("fatbin has no directory"))
-            .expect("cannot create the fatbin directory");
+        for (pairing, defines) in pairings {
+            let fatbin = out
+                .join(source.strip_prefix("src").expect("CUDA source outside src"))
+                .with_extension(format!("{pairing}.fatbin"));
+            fs::create_dir_all(fatbin.parent().expect("fatbin has no directory"))
+                .expect("cannot create the fatbin directory");
 
-        let status = Command::new(&nvcc)
-            .args(["--fatbin", "-O3", "-std=c++17", "-Isrc"])
-            .args(gencode.iter().flat_map(|code| ["-gencode", code.as_str()]))
-            .arg(format!("-DMAXEXCIT={maxexcit}"))
-            .arg(format!("-DWORDS={words}"))
-            .arg("-o")
-            .arg(&fatbin)
-            .arg(&source)
-            .status()
-            .unwrap_or_else(|e| {
-                panic!("could not run {nvcc}: {e}; install the CUDA toolkit or set NVCC")
-            });
+            let status = Command::new(&nvcc)
+                .args(["--fatbin", "-O3", "-std=c++17", "-Isrc"])
+                .args(gencode.iter().flat_map(|code| ["-gencode", code.as_str()]))
+                .arg(format!("-DMAXEXCIT={maxexcit}"))
+                .arg(format!("-DWORDS={words}"))
+                .args(defines)
+                .arg("-o")
+                .arg(&fatbin)
+                .arg(&source)
+                .status()
+                .unwrap_or_else(|e| {
+                    panic!("could not run {nvcc}: {e}; install the CUDA toolkit or set NVCC")
+                });
 
-        if !status.success() {
-            panic!("{nvcc} failed to compile {}", source.display());
+            if !status.success() {
+                panic!(
+                    "{nvcc} failed to compile {} for {pairing}",
+                    source.display()
+                );
+            }
         }
     }
 }

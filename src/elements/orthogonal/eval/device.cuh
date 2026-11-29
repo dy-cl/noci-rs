@@ -3,7 +3,8 @@
 // with the connection of `connection_data` in `pairs.rs`, one same-parent determinant pair per
 // thread in an orthonormal frame. They read the integrals that `DeviceOrthogonal` in
 // `orthogonal/device.rs` copies. The bra is measured from the ket, so the ket occupations are the
-// source of every sum over occupied orbitals.
+// source of every sum over occupied orbitals. Integrals and elements are in the chemistry scalar
+// `T`; phases are real.
 
 #pragma once
 
@@ -88,11 +89,11 @@ __device__ int connection_data(
 /// @param s Overlap element to write.
 __device__ void xw_fock_orthogonal(
     const DeviceOrthogonalParent &parent,
-    const double *integrals,
+    const T *integrals,
     const DeviceDeterminant &bra,
     const DeviceDeterminant &ket,
-    double *f,
-    double *s
+    T *f,
+    T *s
 ) {
     int holes[2][2], particles[2][2], ranks[2];
     double phase;
@@ -104,11 +105,11 @@ __device__ void xw_fock_orthogonal(
     }
 
     unsigned long long n = parent.n;
-    const double *fock[2] = {integrals + parent.fa, integrals + parent.fb};
+    const T *fock[2] = {integrals + parent.fa, integrals + parent.fb};
 
     if (total == 0) {
         // `F_xx = \sum_{i \in O_\alpha} F^\alpha_{ii} + \sum_{i \in O_\beta} F^\beta_{ii}`.
-        double value = 0.0;
+        T value = 0.0;
         for (int spin = 0; spin < 2; ++spin) {
             for (int k = 0; k < WORDS; ++k) {
                 unsigned long long word = ket.occupation[spin][k];
@@ -140,12 +141,12 @@ __device__ void xw_fock_orthogonal(
 /// @param s Overlap element to write.
 __device__ void xw_hamiltonian_orthogonal(
     const DeviceOrthogonalParent &parent,
-    const double *integrals,
+    const T *integrals,
     const DeviceDeterminant &bra,
     const DeviceDeterminant &ket,
     double enuc,
-    double *h,
-    double *s
+    T *h,
+    T *s
 ) {
     int holes[2][2], particles[2][2], ranks[2];
     double phase;
@@ -157,9 +158,9 @@ __device__ void xw_hamiltonian_orthogonal(
     }
 
     unsigned long long n = parent.n;
-    const double *one[2] = {integrals + parent.ha, integrals + parent.hb};
-    const double *same[2] = {integrals + parent.aa, integrals + parent.bb};
-    const double *ab = integrals + parent.ab;
+    const T *one[2] = {integrals + parent.ha, integrals + parent.hb};
+    const T *same[2] = {integrals + parent.aa, integrals + parent.bb};
+    const T *ab = integrals + parent.ab;
     int occupied[2][64 * WORDS];
     int nocc[2] = {
         ones(ket.occupation[0], occupied[0], 64 * WORDS),
@@ -169,7 +170,7 @@ __device__ void xw_hamiltonian_orthogonal(
     if (total == 0) {
         // `H_xx = E_nuc + \sum_{i\sigma} h^\sigma_{ii} + \frac12 \sum_{ij\sigma} \langle ii||jj\rangle
         //        + \sum_{i \in O_\alpha, j \in O_\beta} (ii|jj)`.
-        double value = enuc;
+        T value = enuc;
         for (int spin = 0; spin < 2; ++spin) {
             for (int k = 0; k < nocc[spin]; ++k) {
                 int i = occupied[spin][k];
@@ -205,7 +206,7 @@ __device__ void xw_hamiltonian_orthogonal(
         int other = 1 - spin;
         int i = holes[spin][0];
         int a = particles[spin][0];
-        double value = one[spin][a * n + i];
+        T value = one[spin][a * n + i];
         for (int k = 0; k < nocc[spin]; ++k) {
             int j = occupied[spin][k];
             if (j != i) {

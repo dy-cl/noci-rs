@@ -466,15 +466,14 @@ where
         .as_ref()
         .map(|factorisation| factorisation.scratch());
 
-    // With a real Krylov scalar, GMRES runs on the GPU that holds the one-body operator, so no
-    // Krylov vector leaves it during the solve except to sum the ranks' partial products.
+    // GMRES runs on the GPU that holds the one-body operator, so no Krylov vector leaves it during
+    // the solve except to sum the ranks' partial products.
     #[cfg(feature = "gpu")]
     let device = one_body
         .as_ref()
         .and_then(|one_body| one_body.device.as_ref())
-        .filter(|_| R::from_complex(Complex64::i()).im() == 0.0)
         .map(|one_body| {
-            let space = DeviceKrylov::new(&one_body.device).expect("failed to start cuBLAS");
+            let space = DeviceKrylov::<R>::new(&one_body.device);
             let projection = DevicePT2Projection::new(&space, &krylov_projection);
             (space, projection, one_body)
         });
@@ -505,77 +504,74 @@ where
 
         // The GPU solves the amplitude equation whenever it holds the operator.
         #[cfg(feature = "gpu")]
-        let solved =
-            device
+        let solved = device.as_ref().map(|(space, projection, one_body)| {
+            let b = space.upload(&rhs.to_vec());
+            let x0 = x0.as_ref().map(|x0| space.upload(&x0.to_vec()));
+            let prec = prec
                 .as_ref()
-                .filter(|_| imag_shift == 0.0)
-                .map(|(space, projection, one_body)| {
-                    let real = |v: &Array1<R>| v.iter().map(|x| x.re()).collect::<Vec<f64>>();
-                    let b = space.upload(&real(&rhs));
-                    let x0 = x0.as_ref().map(|x0| space.upload(&real(x0)));
-                    let prec = prec
-                        .as_ref()
-                        .map(|prec| DevicePreconditioner::new(space, prec));
-                    let scratch = one_body_scratch
-                        .as_mut()
-                        .and_then(|scratch| scratch.device.as_mut())
-                        .expect("GPU one-body buffers are allocated with the operator");
-                    let apply = |x: &CudaSlice<f64>| {
-                        if world.size() > 1 {
-                            apply_device_factorised_shifted_omega_m_mpi(
-                                space,
-                                projection,
-                                one_body,
-                                operator_data.device,
-                                scratch,
-                                x,
-                                world,
-                            )
-                        } else {
-                            apply_device_factorised_shifted_omega_m(
-                                space,
-                                projection,
-                                one_body,
-                                operator_data.device,
-                                scratch,
-                                x,
-                            )
-                        }
-                    };
+                .map(|prec| DevicePreconditioner::new(space, prec));
+            let scratch = one_body_scratch
+                .as_mut()
+                .and_then(|scratch| scratch.device.as_mut())
+                .expect("GPU one-body buffers are allocated with the operator");
+            let apply = |x: &CudaSlice<R::Device>| {
+                if world.size() > 1 {
+                    apply_device_factorised_shifted_omega_m_mpi(
+                        space,
+                        projection,
+                        one_body,
+                        operator_data.device,
+                        scratch,
+                        x,
+                        world,
+                        imag_shift,
+                    )
+                } else {
+                    apply_device_factorised_shifted_omega_m(
+                        space,
+                        projection,
+                        one_body,
+                        operator_data.device,
+                        scratch,
+                        x,
+                        imag_shift,
+                    )
+                }
+            };
 
-                    let result = time_call!(crate::timers::selected::add_gmres, {
-                        if let Some(prec) = prec.as_ref() {
-                            gmres(
-                                space,
-                                apply,
-                                |x: &CudaSlice<f64>| prec.apply(space, x),
-                                (&b, x0.as_ref()),
-                                g.restart,
-                                g.max_iter,
-                                g.res_tol,
-                                print,
-                            )
-                        } else {
-                            gmres(
-                                space,
-                                apply,
-                                |x: &CudaSlice<f64>| space.copy(x),
-                                (&b, x0.as_ref()),
-                                g.restart,
-                                g.max_iter,
-                                g.res_tol,
-                                print,
-                            )
-                        }
-                    });
+            let result = time_call!(crate::timers::selected::add_gmres, {
+                if let Some(prec) = prec.as_ref() {
+                    gmres(
+                        space,
+                        apply,
+                        |x: &CudaSlice<R::Device>| prec.apply(space, x),
+                        (&b, x0.as_ref()),
+                        g.restart,
+                        g.max_iter,
+                        g.res_tol,
+                        print,
+                    )
+                } else {
+                    gmres(
+                        space,
+                        apply,
+                        |x: &CudaSlice<R::Device>| space.copy(x),
+                        (&b, x0.as_ref()),
+                        g.restart,
+                        g.max_iter,
+                        g.res_tol,
+                        print,
+                    )
+                }
+            });
 
-                    GMRESResult {
-                        x: Array1::from(space.download(&result.x)).mapv(R::from_real),
-                        residual_rms: result.residual_rms,
-                        iterations: result.iterations,
-                        converged: result.converged,
-                    }
-                });
+            GMRESResult {
+                x: Array1::from(space.download(&result.x)),
+                residual_rms: result.residual_rms,
+                iterations: result.iterations,
+                converged: result.converged,
+            }
+        });
         #[cfg(not(feature = "gpu"))]
         let solved = None;
 

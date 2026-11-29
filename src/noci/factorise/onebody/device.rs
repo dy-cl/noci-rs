@@ -9,12 +9,15 @@
 //! spin strings of transient pairs, the contraction points of contracted pairs and the index arrays
 //! of the source and target determinants are uploaded once per factorisation; transient pairs
 //! regenerate their tables from the device Wick intermediates on every application, as the host
-//! does. `apply_one_body` takes and returns vectors resident on the same GPU. Real operators and
-//! vectors only; a factorisation with complex factors stays on the host.
+//! does. `apply_one_body` takes and returns vectors resident on the same GPU. The operator keeps the
+//! chemistry scalar `T` of the host factorisation and acts on vectors of any Krylov scalar `R`
+//! the host pairs with it, with the kernels of each pairing loaded the first time it is applied.
+
+// Standard library imports.
+use std::sync::OnceLock;
 
 // External crate imports.
 use cudarc::driver::{CudaFunction, CudaSlice, DriverError, LaunchConfig, PushKernelArg};
-use num_complex::Complex64;
 
 // Crate-root imports.
 use crate::NOCIScalar;
@@ -23,7 +26,7 @@ use crate::elements::nonorthogonalwicks::DeviceWicks;
 use crate::elements::{
     FockData, NOCIData, calculate_f_pair_orthogonal, calculate_s_pair_orthogonal,
 };
-use crate::gpu::Device;
+use crate::gpu::{Device, Fatbins, fatbins, threads, upload};
 
 // Parent/sibling imports.
 use super::super::contracted::{DeviceContractedKernels, DeviceContractedPair};
@@ -31,10 +34,7 @@ use super::super::{ParentSpinSpace, ordered_parent_pair};
 use super::{OneBodyBlock, OneBodyContraction, OneBodyFactorisation};
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
-const KERNELS: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/noci/factorise/onebody/device.fatbin"
-));
+const KERNELS: Fatbins = fatbins!("noci/factorise/onebody/device");
 
 /// Threads per warp, matching `WARP` in `device.cu`.
 const WARP: u64 = 32;
@@ -73,15 +73,15 @@ struct DeviceOneBodyLayout {
 
 /// Device counterpart of `FactorisedOneBodyBlock`: one factorised parent pair with its stored
 /// factor tables.
-struct DeviceFactorisedOneBodyBlock {
+struct DeviceFactorisedOneBodyBlock<T: NOCIScalar> {
     /// First-spin Fock factors, `n_t1 x n_s1`.
-    f1: CudaSlice<f64>,
+    f1: CudaSlice<T::Device>,
     /// First-spin overlap factors, `n_t1 x n_s1`.
-    s1: CudaSlice<f64>,
+    s1: CudaSlice<T::Device>,
     /// Second-spin Fock factors, `n_t2 x n_s2`.
-    f2: CudaSlice<f64>,
+    f2: CudaSlice<T::Device>,
     /// Second-spin overlap factors, `n_t2 x n_s2`.
-    s2: CudaSlice<f64>,
+    s2: CudaSlice<T::Device>,
     /// Determinant layout.
     layout: DeviceOneBodyLayout,
 }
@@ -113,21 +113,21 @@ struct DeviceTransientOneBodyBlock {
 
 /// Device counterpart of `OrthogonalOneBodyBlock`: one same-parent orthogonal pair, as compressed
 /// rows over its target determinants.
-struct DeviceOrthogonalOneBodyBlock {
+struct DeviceOrthogonalOneBodyBlock<T: NOCIScalar> {
     /// Start of each row's single couplings, `ntarget + 1` entries.
     single_offsets: CudaSlice<u64>,
     /// Source position of each single coupling.
     single_source: CudaSlice<u64>,
     /// Fock element of each single coupling.
-    single_f: CudaSlice<f64>,
+    single_f: CudaSlice<T::Device>,
     /// Start of each row's identical-occupation terms, `ntarget + 1` entries.
     same_offsets: CudaSlice<u64>,
     /// Source position of each identical-occupation term.
     same_source: CudaSlice<u64>,
     /// Fock element of each identical-occupation term.
-    same_f: CudaSlice<f64>,
+    same_f: CudaSlice<T::Device>,
     /// Overlap element of each identical-occupation term.
-    same_s: CudaSlice<f64>,
+    same_s: CudaSlice<T::Device>,
     /// Vector position of each target determinant.
     targets: CudaSlice<u64>,
     /// Alpha string of each target determinant, which decides the worker applying its row.
@@ -137,41 +137,60 @@ struct DeviceOrthogonalOneBodyBlock {
 }
 
 /// Device counterpart of `OneBodyBlock`: one parent pair.
-enum DeviceOneBodyBlock {
+enum DeviceOneBodyBlock<T: NOCIScalar> {
     /// Spin-factorised nonorthogonal pair with stored tables.
-    Factorised(Box<DeviceFactorisedOneBodyBlock>),
+    Factorised(Box<DeviceFactorisedOneBodyBlock<T>>),
     /// Spin-factorised nonorthogonal pair with regenerated tables.
     Transient(Box<DeviceTransientOneBodyBlock>),
     /// Pair applied in contraction form.
-    Contracted(Box<DeviceContractedPair>),
+    Contracted(Box<DeviceContractedPair<T>>),
     /// Same-parent orthogonal pair.
-    Orthogonal(Box<DeviceOrthogonalOneBodyBlock>),
+    Orthogonal(Box<DeviceOrthogonalOneBodyBlock<T>>),
 }
 
-/// Work buffers, the counterpart of `OneBodyScratch`.
-pub(crate) struct DeviceOneBodyScratch {
+/// Work buffers, the counterpart of `OneBodyScratch`, in the Krylov scalar `R`.
+pub(crate) struct DeviceOneBodyScratch<R: NOCIScalar> {
     /// First contraction `T^F` of the current factorised pair, sized for the largest pair.
-    first_f: CudaSlice<f64>,
+    first_f: CudaSlice<R::Device>,
     /// First contraction `T^S` of the current factorised pair, sized for the largest pair.
-    first_s: CudaSlice<f64>,
-    /// Regenerated first-spin Fock factors of the current transient pair.
-    f1: CudaSlice<f64>,
-    /// Regenerated first-spin overlap factors of the current transient pair.
-    s1: CudaSlice<f64>,
-    /// Regenerated second-spin Fock factors of the current transient pair.
-    f2: CudaSlice<f64>,
-    /// Regenerated second-spin overlap factors of the current transient pair.
-    s2: CudaSlice<f64>,
+    first_s: CudaSlice<R::Device>,
+}
+
+/// The factor tables of the transient pair in hand and the Wick scratch that regenerates them,
+/// made for one application as the host makes its factor rows within one.
+struct DeviceTransientOneBodyTables<T: NOCIScalar> {
+    /// Regenerated first-spin Fock factors.
+    f1: CudaSlice<T::Device>,
+    /// Regenerated first-spin overlap factors.
+    s1: CudaSlice<T::Device>,
+    /// Regenerated second-spin Fock factors.
+    f2: CudaSlice<T::Device>,
+    /// Regenerated second-spin overlap factors.
+    s2: CudaSlice<T::Device>,
     /// Wick scratch of every thread of the factor-row grid.
-    wick: CudaSlice<f64>,
+    wick: CudaSlice<T::Device>,
+}
+
+/// The kernels of `device.cu` and `contracted/device.cu` compiled for one Krylov scalar.
+struct DeviceOneBodyKernels {
+    /// Kernel `apply_one_body_factorised_first`.
+    first: CudaFunction,
+    /// Kernel `apply_one_body_factorised_second`.
+    second: CudaFunction,
+    /// Kernel `apply_one_body_orthogonal`.
+    orthogonal: CudaFunction,
+    /// Kernel `build_spin_one_body_factor_rows`.
+    factors: CudaFunction,
+    /// Kernels of the contraction form with their cuBLAS handle.
+    contracted: DeviceContractedKernels,
 }
 
 /// The spin-factorised one-body operator on a GPU.
-pub(crate) struct DeviceOneBody {
+pub(crate) struct DeviceOneBody<T: NOCIScalar> {
     /// GPU and the stream every transfer and launch is issued on.
     pub(crate) device: Device,
     /// Parent pairs in the host factorisation's order.
-    blocks: Vec<DeviceOneBodyBlock>,
+    blocks: Vec<DeviceOneBodyBlock<T>>,
     /// Length of the determinant vectors.
     n: usize,
     /// Number of parents, which with a contracted pair's parents decides the worker applying it.
@@ -186,16 +205,8 @@ pub(crate) struct DeviceOneBody {
     lmax: usize,
     /// Blocks of the factor-row grid.
     grid: u32,
-    /// Kernel `apply_one_body_factorised_first`.
-    first: CudaFunction,
-    /// Kernel `apply_one_body_factorised_second`.
-    second: CudaFunction,
-    /// Kernel `apply_one_body_orthogonal`.
-    orthogonal: CudaFunction,
-    /// Kernel `build_spin_one_body_factor_rows`.
-    factors: CudaFunction,
-    /// Kernels of the contraction form with their cuBLAS handle.
-    contracted: DeviceContractedKernels,
+    /// Kernels for real and for complex Krylov vectors, loaded when first applied.
+    kernels: [OnceLock<DeviceOneBodyKernels>; 2],
 }
 
 impl DeviceOneBodyLayout {
@@ -262,18 +273,17 @@ impl DeviceOneBodyLayout {
     }
 }
 
-impl DeviceOneBody {
+impl<T: NOCIScalar> DeviceOneBody<T> {
     /// Upload a one-body factorisation to this rank's GPU. Returns `None` when the factorisation
-    /// cannot run there: complex scalars, or transient pairs without the Wick intermediates on the
-    /// GPU.
+    /// cannot run there, with transient pairs but without the Wick intermediates on the GPU.
     /// # Arguments:
     /// - `one_body`: Host factorisation, with its factor tables built.
     /// - `data`: Shared NOCI data over the determinant space the factorisation was built on.
     /// - `fock`: Fock data the factorisation was built from.
     /// # Returns:
-    /// - `Option<Result<DeviceOneBody, DriverError>>`: The device operator, a driver error, or
+    /// - `Option<Result<DeviceOneBody<T>, DriverError>>`: The device operator, a driver error, or
     ///   `None` when the factorisation stays on the host.
-    pub(super) fn new<T: NOCIScalar>(
+    pub(super) fn new(
         one_body: &OneBodyFactorisation<T>,
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
@@ -284,23 +294,21 @@ impl DeviceOneBody {
             | OneBodyBlock::Contracted(_) => true,
             OneBodyBlock::Transient(_) => data.device.is_some(),
         });
-        // A real scalar keeps only the real part of `i`.
-        let real = T::from_complex(Complex64::i()).im() == 0.0;
-        if !real || !supported {
+        if !supported {
             return None;
         }
 
         Some(Self::upload(one_body, data, fock))
     }
 
-    /// Upload every parent pair and load the kernels.
+    /// Upload every parent pair.
     /// # Arguments:
-    /// - `one_body`: Host factorisation of real pairs in factorised, transient or orthogonal form.
+    /// - `one_body`: Host factorisation.
     /// - `data`: Shared NOCI data over the determinant space the factorisation was built on.
     /// - `fock`: Fock data the factorisation was built from.
     /// # Returns:
-    /// - `Result<DeviceOneBody, DriverError>`: The device operator.
-    fn upload<T: NOCIScalar>(
+    /// - `Result<DeviceOneBody<T>, DriverError>`: The device operator.
+    fn upload(
         one_body: &OneBodyFactorisation<T>,
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
@@ -308,7 +316,6 @@ impl DeviceOneBody {
         let device = Device::new()?;
         let stream = &device.stream;
         let n = data.space.len();
-        let real = |values: &[T]| values.iter().map(|v| v.re()).collect::<Vec<f64>>();
         let index = |values: Vec<usize>| values.into_iter().map(|v| v as u64).collect::<Vec<u64>>();
 
         let mut blocks = Vec::with_capacity(one_body.blocks.len());
@@ -334,10 +341,10 @@ impl DeviceOneBody {
 
                     blocks.push(DeviceOneBodyBlock::Factorised(Box::new(
                         DeviceFactorisedOneBodyBlock {
-                            f1: stream.clone_htod(&real(f1))?,
-                            s1: stream.clone_htod(&real(s1))?,
-                            f2: stream.clone_htod(&real(f2))?,
-                            s2: stream.clone_htod(&real(s2))?,
+                            f1: upload(stream, f1)?,
+                            s1: upload(stream, s1)?,
+                            f2: upload(stream, f2)?,
+                            s2: upload(stream, s2)?,
                             layout,
                         },
                     )));
@@ -444,7 +451,7 @@ impl DeviceOneBody {
                         // The tabulated single-excitation couplings of this row.
                         for &(source, f) in &block.singles[block.starts[k]..block.starts[k + 1]] {
                             single_source.push(source);
-                            single_f.push(f.re());
+                            single_f.push(f);
                         }
                         single_offsets.push(single_source.len());
 
@@ -454,10 +461,8 @@ impl DeviceOneBody {
                         for source in &group.targets {
                             let s = NOCIIndex(source.det);
                             same_source.push(source.det);
-                            same_f.push(
-                                calculate_f_pair_orthogonal(cache, data.space, target, s).re(),
-                            );
-                            same_s.push(calculate_s_pair_orthogonal(data.space, target, s).re());
+                            same_f.push(calculate_f_pair_orthogonal(cache, data.space, target, s));
+                            same_s.push(calculate_s_pair_orthogonal(data.space, target, s));
                         }
                         same_offsets.push(same_source.len());
                     }
@@ -466,11 +471,11 @@ impl DeviceOneBody {
                         DeviceOrthogonalOneBodyBlock {
                             single_offsets: stream.clone_htod(&index(single_offsets))?,
                             single_source: stream.clone_htod(&index(single_source))?,
-                            single_f: stream.clone_htod(&single_f)?,
+                            single_f: upload(stream, &single_f)?,
                             same_offsets: stream.clone_htod(&index(same_offsets))?,
                             same_source: stream.clone_htod(&index(same_source))?,
-                            same_f: stream.clone_htod(&same_f)?,
-                            same_s: stream.clone_htod(&same_s)?,
+                            same_f: upload(stream, &same_f)?,
+                            same_s: upload(stream, &same_s)?,
                             ntarget: targets.len() as u64,
                             targets: stream.clone_htod(&index(targets))?,
                             alphas: stream.clone_htod(&index(alphas))?,
@@ -492,15 +497,10 @@ impl DeviceOneBody {
             }
         }
 
-        let module = device.load(KERNELS)?;
         let grid = (BLOCKS * device.sms).max(1) as u32;
 
         Ok(Self {
-            first: module.load_function("apply_one_body_factorised_first")?,
-            second: module.load_function("apply_one_body_factorised_second")?,
-            orthogonal: module.load_function("apply_one_body_orthogonal")?,
-            factors: module.load_function("build_spin_one_body_factor_rows")?,
-            contracted: DeviceContractedKernels::new(&device)?,
+            kernels: [OnceLock::new(), OnceLock::new()],
             device,
             blocks,
             n,
@@ -513,27 +513,39 @@ impl DeviceOneBody {
         })
     }
 
+    /// The kernels for Krylov scalar `R`, loaded the first time a vector of that scalar is applied.
+    /// # Arguments:
+    /// - `self`: Device operator.
+    /// # Returns:
+    /// - `Result<&DeviceOneBodyKernels, DriverError>`: The kernels compiled for `T` and `R`.
+    fn kernels<R: NOCIScalar>(&self) -> Result<&DeviceOneBodyKernels, DriverError> {
+        let slot = &self.kernels[R::LANES - 1];
+        if let Some(kernels) = slot.get() {
+            return Ok(kernels);
+        }
+
+        let module = self.device.load(KERNELS.select::<T, R>())?;
+        let kernels = DeviceOneBodyKernels {
+            first: module.load_function("apply_one_body_factorised_first")?,
+            second: module.load_function("apply_one_body_factorised_second")?,
+            orthogonal: module.load_function("apply_one_body_orthogonal")?,
+            factors: module.load_function("build_spin_one_body_factor_rows")?,
+            contracted: DeviceContractedKernels::new::<T, R>(&self.device)?,
+        };
+        Ok(slot.get_or_init(|| kernels))
+    }
+
     /// Allocate the work buffers, the counterpart of `OneBodyFactorisation::scratch`.
     /// # Arguments:
     /// - `self`: Device operator.
     /// # Returns:
-    /// - `Result<DeviceOneBodyScratch, DriverError>`: Zeroed buffers.
-    pub(super) fn scratch(&self) -> Result<DeviceOneBodyScratch, DriverError> {
+    /// - `Result<DeviceOneBodyScratch<R>, DriverError>`: Zeroed buffers.
+    pub(super) fn scratch<R: NOCIScalar>(&self) -> Result<DeviceOneBodyScratch<R>, DriverError> {
         let stream = &self.device.stream;
-
-        // `11 L^2 + 2 L` Wick scratch entries for every thread of the factor-row grid, as
-        // `wick_scratch_size` in `elements/nonorthogonalwicks/eval/device.cuh` lays them out.
-        let lmax = self.lmax;
-        let wick = (11 * lmax * lmax + 2 * lmax) * self.grid as usize * THREADS as usize;
 
         Ok(DeviceOneBodyScratch {
             first_f: stream.alloc_zeros(self.nscratch.max(1))?,
             first_s: stream.alloc_zeros(self.nscratch.max(1))?,
-            f1: stream.alloc_zeros(self.ntable1.max(1))?,
-            s1: stream.alloc_zeros(self.ntable1.max(1))?,
-            f2: stream.alloc_zeros(self.ntable2.max(1))?,
-            s2: stream.alloc_zeros(self.ntable2.max(1))?,
-            wick: stream.alloc_zeros(wick)?,
         })
     }
 
@@ -548,25 +560,50 @@ impl DeviceOneBody {
     /// - `scratch`: Work buffers.
     /// - `partition`: Worker index and worker count for target rows.
     /// # Returns:
-    /// - `Result<CudaSlice<f64>, DriverError>`: The partial or complete product `y` on the GPU.
-    pub(crate) fn apply_one_body(
+    /// - `Result<CudaSlice<R::Device>, DriverError>`: The partial or complete product `y` on the
+    ///   GPU.
+    pub(crate) fn apply_one_body<R: NOCIScalar>(
         &self,
-        wicks: Option<&DeviceWicks>,
-        x: &CudaSlice<f64>,
-        lambda: f64,
-        scratch: &mut DeviceOneBodyScratch,
+        wicks: Option<&DeviceWicks<T>>,
+        x: &CudaSlice<R::Device>,
+        lambda: R,
+        scratch: &mut DeviceOneBodyScratch<R>,
         partition: (usize, usize),
-    ) -> Result<CudaSlice<f64>, DriverError> {
-        let mut y = self.device.stream.alloc_zeros(self.n)?;
+    ) -> Result<CudaSlice<R::Device>, DriverError> {
+        let kernels = self.kernels::<R>()?;
+        let stream = &self.device.stream;
+        let mut y = stream.alloc_zeros(self.n)?;
         let (worker, nworker) = partition;
+
+        // The tables of transient pairs, made once for the application when it has any. `11 L^2 +
+        // 2 L` Wick scratch entries for every thread of the factor-row grid, as `wick_scratch_size`
+        // in `elements/nonorthogonalwicks/eval/device.cuh` lays them out.
+        let transient = self
+            .blocks
+            .iter()
+            .any(|block| matches!(block, DeviceOneBodyBlock::Transient(_)));
+        let mut tables = if transient {
+            let lmax = self.lmax;
+            let wick = (11 * lmax * lmax + 2 * lmax) * self.grid as usize * THREADS as usize;
+            Some(DeviceTransientOneBodyTables::<T> {
+                f1: stream.alloc_zeros(self.ntable1.max(1))?,
+                s1: stream.alloc_zeros(self.ntable1.max(1))?,
+                f2: stream.alloc_zeros(self.ntable2.max(1))?,
+                s2: stream.alloc_zeros(self.ntable2.max(1))?,
+                wick: stream.alloc_zeros(wick)?,
+            })
+        } else {
+            None
+        };
 
         // Launches run in order on one stream, so the pairs' additions into `y` never overlap.
         for block in &self.blocks {
             match block {
                 DeviceOneBodyBlock::Factorised(block) => {
-                    let tables = (&block.f1, &block.s1, &block.f2, &block.s2);
+                    let tables = [&block.f1, &block.s1, &block.f2, &block.s2];
                     let first = (&mut scratch.first_f, &mut scratch.first_s);
                     self.apply_one_body_factorised(
+                        kernels,
                         &block.layout,
                         tables,
                         (x, &mut y),
@@ -577,9 +614,14 @@ impl DeviceOneBody {
                 }
                 DeviceOneBodyBlock::Transient(block) => {
                     let wicks = wicks.expect("transient pairs need the Wick intermediates");
+                    let tables = tables
+                        .as_mut()
+                        .expect("tables are made for transient pairs");
                     self.apply_one_body_transient(
+                        kernels,
                         block,
                         wicks,
+                        tables,
                         (x, &mut y),
                         lambda,
                         scratch,
@@ -591,12 +633,11 @@ impl DeviceOneBody {
                     if (block.target_parent * self.nparent + block.source_parent) % nworker
                         == worker =>
                 {
-                    let stream = &self.device.stream;
-                    block.apply_pair(&self.contracted, stream, (x, &mut y), lambda)?
+                    block.apply_pair(&kernels.contracted, stream, (x, &mut y), lambda)?
                 }
                 DeviceOneBodyBlock::Contracted(_) => {}
                 DeviceOneBodyBlock::Orthogonal(block) => {
-                    self.apply_one_body_orthogonal(block, (x, &mut y), lambda, partition)?
+                    self.apply_one_body_orthogonal(kernels, block, (x, &mut y), lambda, partition)?
                 }
             }
         }
@@ -609,6 +650,7 @@ impl DeviceOneBody {
     /// and `T^S = S_1 D`, then the second contraction added into `y`, one warp per target.
     /// # Arguments:
     /// - `self`: Device operator.
+    /// - `kernels`: Kernels of the Krylov scalar.
     /// - `layout`: Determinant layout of the pair.
     /// - `tables`: First-spin Fock and overlap factors, then the second-spin ones.
     /// - `vectors`: Source vector `x` and the product `y` being accumulated.
@@ -617,27 +659,25 @@ impl DeviceOneBody {
     /// - `partition`: Worker index and worker count for target first-spin rows.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds this pair's contribution into `y`.
-    fn apply_one_body_factorised(
+    #[allow(clippy::too_many_arguments)]
+    fn apply_one_body_factorised<R: NOCIScalar>(
         &self,
+        kernels: &DeviceOneBodyKernels,
         layout: &DeviceOneBodyLayout,
-        tables: (
-            &CudaSlice<f64>,
-            &CudaSlice<f64>,
-            &CudaSlice<f64>,
-            &CudaSlice<f64>,
-        ),
-        vectors: (&CudaSlice<f64>, &mut CudaSlice<f64>),
-        lambda: f64,
-        first: (&mut CudaSlice<f64>, &mut CudaSlice<f64>),
+        tables: [&CudaSlice<T::Device>; 4],
+        vectors: (&CudaSlice<R::Device>, &mut CudaSlice<R::Device>),
+        lambda: R,
+        first: (&mut CudaSlice<R::Device>, &mut CudaSlice<R::Device>),
         partition: (usize, usize),
     ) -> Result<(), DriverError> {
-        let (f1, s1, f2, s2) = tables;
+        let [f1, s1, f2, s2] = tables;
         let (x, y) = vectors;
         let (first_f, first_s) = first;
         let (worker, nworker) = (partition.0 as u64, partition.1 as u64);
+        let lambda = lambda.to_device();
         let stream = &self.device.stream;
 
-        let mut launch = stream.launch_builder(&self.first);
+        let mut launch = stream.launch_builder(&kernels.first);
         launch.arg(f1).arg(s1).arg(&layout.n_s1);
         launch
             .arg(&layout.offsets)
@@ -646,10 +686,10 @@ impl DeviceOneBody {
         launch.arg(x).arg(&layout.n_t1).arg(&layout.n_s2);
         launch.arg(&worker).arg(&nworker);
         launch.arg(&mut *first_f).arg(&mut *first_s);
-        let threads = (layout.n_t1 * layout.n_s2).max(1) as u32;
-        unsafe { launch.launch(LaunchConfig::for_num_elems(threads)) }?;
+        let items = (layout.n_t1 * layout.n_s2) as usize;
+        unsafe { launch.launch(threads(items)) }?;
 
-        let mut launch = stream.launch_builder(&self.second);
+        let mut launch = stream.launch_builder(&kernels.second);
         launch.arg(&*first_f).arg(&*first_s);
         launch.arg(f2).arg(s2).arg(&layout.n_s2);
         launch
@@ -659,8 +699,8 @@ impl DeviceOneBody {
             .arg(&layout.ntarget);
         launch.arg(&worker).arg(&nworker);
         launch.arg(&lambda).arg(y);
-        let threads = (WARP * layout.ntarget).max(1) as u32;
-        unsafe { launch.launch(LaunchConfig::for_num_elems(threads)) }?;
+        let items = (WARP * layout.ntarget) as usize;
+        unsafe { launch.launch(threads(items)) }?;
 
         Ok(())
     }
@@ -670,21 +710,26 @@ impl DeviceOneBody {
     /// spins' factor tables from the Wick intermediates, then contract them as a factorised pair.
     /// # Arguments:
     /// - `self`: Device operator.
+    /// - `kernels`: Kernels of the Krylov scalar.
     /// - `block`: Transient parent pair.
     /// - `wicks`: Wick intermediates on the GPU.
+    /// - `tables`: Factor tables and Wick scratch of the application.
     /// - `vectors`: Source vector `x` and the product `y` being accumulated.
     /// - `lambda`: Overlap shift `\lambda`.
     /// - `scratch`: Work buffers.
     /// - `partition`: Worker index and worker count for target first-spin rows.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds this pair's contribution into `y`.
-    fn apply_one_body_transient(
+    #[allow(clippy::too_many_arguments)]
+    fn apply_one_body_transient<R: NOCIScalar>(
         &self,
+        kernels: &DeviceOneBodyKernels,
         block: &DeviceTransientOneBodyBlock,
-        wicks: &DeviceWicks,
-        vectors: (&CudaSlice<f64>, &mut CudaSlice<f64>),
-        lambda: f64,
-        scratch: &mut DeviceOneBodyScratch,
+        wicks: &DeviceWicks<T>,
+        tables: &mut DeviceTransientOneBodyTables<T>,
+        vectors: (&CudaSlice<R::Device>, &mut CudaSlice<R::Device>),
+        lambda: R,
+        scratch: &mut DeviceOneBodyScratch<R>,
         partition: (usize, usize),
     ) -> Result<(), DriverError> {
         let (worker, nworker) = (partition.0 as u64, partition.1 as u64);
@@ -699,7 +744,7 @@ impl DeviceOneBody {
 
         // First-spin table, `n_t1 x n_s1`, in this worker's rows.
         let first = block.spin as i32;
-        let mut launch = stream.launch_builder(&self.factors);
+        let mut launch = stream.launch_builder(&kernels.factors);
         launch
             .arg(&wicks.pairs)
             .arg(&wicks.combinations)
@@ -708,13 +753,13 @@ impl DeviceOneBody {
         launch.arg(&block.targets1).arg(&layout.n_t1);
         launch.arg(&block.sources1).arg(&layout.n_s1);
         launch.arg(&worker).arg(&nworker);
-        launch.arg(&mut scratch.wick).arg(&block.lmax);
-        launch.arg(&mut scratch.s1).arg(&mut scratch.f1);
+        launch.arg(&mut tables.wick).arg(&block.lmax);
+        launch.arg(&mut tables.s1).arg(&mut tables.f1);
         unsafe { launch.launch(config) }?;
 
         // Second-spin table, `n_t2 x n_s2`, in every row.
         let second = 1 - first;
-        let mut launch = stream.launch_builder(&self.factors);
+        let mut launch = stream.launch_builder(&kernels.factors);
         launch
             .arg(&wicks.pairs)
             .arg(&wicks.combinations)
@@ -723,38 +768,41 @@ impl DeviceOneBody {
         launch.arg(&block.targets2).arg(&block.n_t2);
         launch.arg(&block.sources2).arg(&layout.n_s2);
         launch.arg(&0u64).arg(&1u64);
-        launch.arg(&mut scratch.wick).arg(&block.lmax);
-        launch.arg(&mut scratch.s2).arg(&mut scratch.f2);
+        launch.arg(&mut tables.wick).arg(&block.lmax);
+        launch.arg(&mut tables.s2).arg(&mut tables.f2);
         unsafe { launch.launch(config) }?;
 
         // Contract the regenerated tables as a factorised pair.
-        let tables = (&scratch.f1, &scratch.s1, &scratch.f2, &scratch.s2);
+        let factors = [&tables.f1, &tables.s1, &tables.f2, &tables.s2];
         let first = (&mut scratch.first_f, &mut scratch.first_s);
-        self.apply_one_body_factorised(layout, tables, vectors, lambda, first, partition)
+        self.apply_one_body_factorised(kernels, layout, factors, vectors, lambda, first, partition)
     }
 
     /// Apply one same-parent orthogonal pair, the counterpart of
     /// `OneBodyFactorisation::apply_one_body_orthogonal`, one thread per target.
     /// # Arguments:
     /// - `self`: Device operator.
+    /// - `kernels`: Kernels of the Krylov scalar.
     /// - `block`: Same-parent orthogonal pair.
     /// - `vectors`: Source vector `x` and the product `y` being accumulated.
     /// - `lambda`: Overlap shift `\lambda`.
     /// - `partition`: Worker index and worker count for target alpha rows.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds this pair's contribution into `y`.
-    fn apply_one_body_orthogonal(
+    fn apply_one_body_orthogonal<R: NOCIScalar>(
         &self,
-        block: &DeviceOrthogonalOneBodyBlock,
-        vectors: (&CudaSlice<f64>, &mut CudaSlice<f64>),
-        lambda: f64,
+        kernels: &DeviceOneBodyKernels,
+        block: &DeviceOrthogonalOneBodyBlock<T>,
+        vectors: (&CudaSlice<R::Device>, &mut CudaSlice<R::Device>),
+        lambda: R,
         partition: (usize, usize),
     ) -> Result<(), DriverError> {
         let (x, y) = vectors;
         let (worker, nworker) = (partition.0 as u64, partition.1 as u64);
+        let lambda = lambda.to_device();
         let stream = &self.device.stream;
 
-        let mut launch = stream.launch_builder(&self.orthogonal);
+        let mut launch = stream.launch_builder(&kernels.orthogonal);
         launch
             .arg(&block.single_offsets)
             .arg(&block.single_source)
@@ -767,8 +815,8 @@ impl DeviceOneBody {
             .arg(&block.ntarget);
         launch.arg(&worker).arg(&nworker).arg(x);
         launch.arg(&lambda).arg(y);
-        let threads = block.ntarget.max(1) as u32;
-        unsafe { launch.launch(LaunchConfig::for_num_elems(threads)) }?;
+        let items = block.ntarget as usize;
+        unsafe { launch.launch(threads(items)) }?;
 
         Ok(())
     }

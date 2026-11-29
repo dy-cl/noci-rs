@@ -14,6 +14,9 @@
 // of `elements/nonorthogonalwicks/eval/device.cuh`. Same-parent pairs of an orthonormal parent apply
 // tabulated Slater-Condon couplings instead.
 //
+// Factor tables and Slater-Condon couplings are in the chemistry scalar `T`; the vectors, the
+// overlap shift `\lambda` and the first contractions are in the Krylov scalar `R`.
+//
 // Across MPI ranks each worker applies the target rows of its first-spin strings `t_1` with
 // `t_1 mod nworker = worker`, and those of its alpha strings for an orthogonal pair, as the host
 // does; the partial products are summed over ranks afterwards.
@@ -43,19 +46,19 @@
 /// @param first_f Output `T^F`, row-major `n_t1 x n_s2`, written only in this worker's rows.
 /// @param first_s Output `T^S`, row-major `n_t1 x n_s2`, written only in this worker's rows.
 extern "C" __global__ void apply_one_body_factorised_first(
-    const double *f1,
-    const double *s1,
+    const T *f1,
+    const T *s1,
     unsigned long long n_s1,
     const unsigned long long *offsets,
     const unsigned long long *first,
     const unsigned long long *sources,
-    const double *x,
+    const R *x,
     unsigned long long n_t1,
     unsigned long long n_s2,
     unsigned long long worker,
     unsigned long long nworker,
-    double *first_f,
-    double *first_s
+    R *first_f,
+    R *first_s
 ) {
     unsigned long long idx = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (idx >= n_t1 * n_s2) {
@@ -67,14 +70,14 @@ extern "C" __global__ void apply_one_body_factorised_first(
     if (t1 % nworker != worker) {
         return;
     }
-    const double *f1row = f1 + t1 * n_s1;
-    const double *s1row = s1 + t1 * n_s1;
+    const T *f1row = f1 + t1 * n_s1;
+    const T *s1row = s1 + t1 * n_s1;
 
     // Sum the first-spin factors over the sources of second-spin string `s_2`.
-    double af = 0.0;
-    double as = 0.0;
+    R af = 0.0;
+    R as = 0.0;
     for (unsigned long long k = offsets[s2]; k < offsets[s2 + 1]; ++k) {
-        double xe = x[sources[k]];
+        R xe = x[sources[k]];
         af += f1row[first[k]] * xe;
         as += s1row[first[k]] * xe;
     }
@@ -103,10 +106,10 @@ extern "C" __global__ void apply_one_body_factorised_first(
 /// @param lambda Overlap shift `\lambda`.
 /// @param y Target determinant vector to accumulate into.
 extern "C" __global__ void apply_one_body_factorised_second(
-    const double *first_f,
-    const double *first_s,
-    const double *f2,
-    const double *s2,
+    const R *first_f,
+    const R *first_s,
+    const T *f2,
+    const T *s2,
     unsigned long long n_s2,
     const unsigned long long *targets,
     const unsigned long long *t1,
@@ -114,8 +117,8 @@ extern "C" __global__ void apply_one_body_factorised_second(
     unsigned long long ntarget,
     unsigned long long worker,
     unsigned long long nworker,
-    double lambda,
-    double *y
+    R lambda,
+    R *y
 ) {
     unsigned long long warp = (blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x) / WARP;
     unsigned int lane = threadIdx.x % WARP;
@@ -123,20 +126,20 @@ extern "C" __global__ void apply_one_body_factorised_second(
         return;
     }
 
-    const double *first_frow = first_f + t1[warp] * n_s2;
-    const double *first_srow = first_s + t1[warp] * n_s2;
-    const double *f2row = f2 + t2[warp] * n_s2;
-    const double *s2row = s2 + t2[warp] * n_s2;
+    const R *first_frow = first_f + t1[warp] * n_s2;
+    const R *first_srow = first_s + t1[warp] * n_s2;
+    const T *f2row = f2 + t2[warp] * n_s2;
+    const T *s2row = s2 + t2[warp] * n_s2;
 
     // Each lane sums a strided share of the second-spin strings.
-    double value = 0.0;
+    R value = 0.0;
     for (unsigned long long j = lane; j < n_s2; j += WARP) {
         value += first_frow[j] * s2row[j] + first_srow[j] * (f2row[j] + lambda * s2row[j]);
     }
 
     // Reduce the lanes' partial sums into lane zero.
     for (int offset = WARP / 2; offset > 0; offset /= 2) {
-        value += __shfl_down_sync(0xffffffff, value, offset);
+        value += shuffle_down(value, offset);
     }
 
     if (lane == 0) {
@@ -168,19 +171,19 @@ extern "C" __global__ void apply_one_body_factorised_second(
 extern "C" __global__ void apply_one_body_orthogonal(
     const unsigned long long *single_offsets,
     const unsigned long long *single_source,
-    const double *single_f,
+    const T *single_f,
     const unsigned long long *same_offsets,
     const unsigned long long *same_source,
-    const double *same_f,
-    const double *same_s,
+    const T *same_f,
+    const T *same_s,
     const unsigned long long *targets,
     const unsigned long long *alphas,
     unsigned long long ntarget,
     unsigned long long worker,
     unsigned long long nworker,
-    const double *x,
-    double lambda,
-    double *y
+    const R *x,
+    R lambda,
+    R *y
 ) {
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (k >= ntarget || alphas[k] % nworker != worker) {
@@ -188,7 +191,7 @@ extern "C" __global__ void apply_one_body_orthogonal(
     }
 
     // Single-excitation couplings, `F_{ts} x_s`.
-    double value = 0.0;
+    R value = 0.0;
     for (unsigned long long j = single_offsets[k]; j < single_offsets[k + 1]; ++j) {
         value += single_f[j] * x[single_source[j]];
     }
@@ -228,7 +231,7 @@ extern "C" __global__ void apply_one_body_orthogonal(
 extern "C" __global__ void build_spin_one_body_factor_rows(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
-    const double *slab,
+    const T *slab,
     unsigned long long pair,
     int target_left,
     int s,
@@ -238,10 +241,10 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     unsigned long long nsource,
     unsigned long long worker,
     unsigned long long nworker,
-    double *scratch,
+    T *scratch,
     unsigned long long lmax,
-    double *overlap,
-    double *fock
+    T *overlap,
+    T *fock
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
