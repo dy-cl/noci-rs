@@ -8,8 +8,8 @@
 //! Device code is generic over the host's two scalars, the chemistry scalar `T` of the integrals,
 //! intermediates and couplings and the Krylov scalar `R` of the vectors the operators act on, each
 //! `f64` or `Complex64`, each laid out on a GPU as `NOCIScalar::Device`. A kernel source is written
-//! once against the aliases `T` and `R` of `scalar.cuh` and compiled once per pairing the host uses,
-//! `dd`, `dz` and `zz` in the letters of BLAS precisions; `Fatbins` holds the three and
+//! once against the aliases `T` and `R` of `scalar.cuh` and compiled once per pairing the host
+//! uses, `dd`, `dz` and `zz` in the letters of BLAS precisions; `Fatbins` holds the three and
 //! `Fatbins::select` picks the one of a pairing.
 
 mod blas;
@@ -32,6 +32,14 @@ use crate::NOCIScalar;
 // Restricted type re-exports.
 pub(crate) use blas::Blas;
 
+/// Threads per block of the kernels launched one thread per work item. A complex scalar's kernels
+/// take many registers, and 128 threads of the most a thread may take, 255, still fit the 64K
+/// registers of one block.
+const THREADS: u32 = 128;
+
+/// Index of the GPU every `Device` of this process opens, set once by `select`.
+static ORDINAL: OnceLock<usize> = OnceLock::new();
+
 /// A complex number laid out as `cuda::std::complex<double>`, the `complex` of `scalar.cuh`: real
 /// then imaginary part, aligned to sixteen bytes. It is the GPU layout `NOCIScalar::Device` of
 /// `Complex64`.
@@ -44,10 +52,6 @@ pub struct DeviceComplex {
     pub im: f64,
 }
 
-// Plain data with a C layout, so the driver may copy it byte for byte, and zero bits are zero.
-unsafe impl DeviceRepr for DeviceComplex {}
-unsafe impl ValidAsZeroBits for DeviceComplex {}
-
 /// The fatbins `build/build.rs` compiles from one `.cu` file, one per pairing of chemistry scalar
 /// `T` and Krylov scalar `R`.
 pub(crate) struct Fatbins {
@@ -58,6 +62,20 @@ pub(crate) struct Fatbins {
     /// Complex chemistry and complex Krylov vectors.
     pub(crate) zz: &'static [u8],
 }
+
+/// One GPU with the stream on which its work is issued.
+pub(crate) struct Device {
+    /// Context of the GPU.
+    context: Arc<CudaContext>,
+    /// Stream on which every transfer and kernel of this device is issued, in order.
+    pub(crate) stream: Arc<CudaStream>,
+    /// Number of streaming multiprocessors.
+    pub(crate) sms: usize,
+}
+
+// Plain data with a C layout, so the driver may copy it byte for byte, and zero bits are zero.
+unsafe impl DeviceRepr for DeviceComplex {}
+unsafe impl ValidAsZeroBits for DeviceComplex {}
 
 impl Fatbins {
     /// The fatbin of one pairing of scalars. A complex chemistry scalar always comes with a complex
@@ -75,6 +93,53 @@ impl Fatbins {
     }
 }
 
+impl Device {
+    /// Open the GPU chosen for this rank by `select`, or the first without one, and take its
+    /// default stream, on which all work is ordered without event tracking.
+    /// # Arguments:
+    /// - None.
+    /// # Returns:
+    /// - `Result<Device, DriverError>`: The device, or the driver error that prevented opening it.
+    /// # Errors
+    /// - If the driver cannot open the GPU or read its multiprocessor count.
+    pub(crate) fn new() -> Result<Self, DriverError> {
+        // The GPU `select` chose for this rank, or the first.
+        let context = CudaContext::new(ORDINAL.get().copied().unwrap_or(0))?;
+
+        // SAFETY: every transfer and launch runs in order on the default stream, so no buffer is
+        // shared between streams and the events cudarc records on each buffer to order such
+        // sharing are never needed; without them each allocation costs no event creation.
+        unsafe { context.disable_event_tracking() };
+
+        // Default stream and streaming multiprocessor count, which sizes persistent grids.
+        let stream = context.default_stream();
+        let sms =
+            context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
+
+        Ok(Self {
+            context,
+            stream,
+            sms: sms as usize,
+        })
+    }
+
+    /// Load the kernels of one fatbin, from its native code for this GPU or, on a newer GPU, from
+    /// its PTX.
+    /// # Arguments:
+    /// - `self`: Device.
+    /// - `fatbin`: Fatbin compiled by `build/build.rs`.
+    /// # Returns:
+    /// - `Result<Arc<CudaModule>, DriverError>`: Module holding the fatbin's kernels.
+    /// # Errors
+    /// - If the driver cannot load the fatbin.
+    pub(crate) fn load(
+        &self,
+        fatbin: &[u8],
+    ) -> Result<Arc<CudaModule>, DriverError> {
+        self.context.load_module(Ptx::from_binary(fatbin.to_vec()))
+    }
+}
+
 /// The `Fatbins` of the `.cu` file at a path below `src`, given without its extension.
 macro_rules! fatbins {
     ($path:literal) => {
@@ -86,6 +151,25 @@ macro_rules! fatbins {
     };
 }
 pub(crate) use fatbins;
+
+/// Assign this MPI rank one GPU of its node, the `r mod n_{\text{GPU}}`-th for node-local rank `r`,
+/// so ranks sharing a node spread over its GPUs. A process that finds no GPU keeps the first.
+/// # Arguments:
+/// - `world`: MPI communicator.
+/// # Returns:
+/// - `()`: Records the GPU later opened by `Device::new`.
+pub(crate) fn select(world: &impl Communicator) {
+    // `r` is the rank within the communicator of the ranks sharing this node's memory.
+    let node = world.split_shared(world.rank());
+
+    // `r mod n_{\text{GPU}}`, or the first GPU when none is visible.
+    let ordinal = match CudaContext::device_count() {
+        Ok(count) if count > 0 => node.rank() as usize % count as usize,
+        _ => 0,
+    };
+
+    ORDINAL.get_or_init(|| ordinal);
+}
 
 /// Launch configuration with one thread per work item in blocks of `THREADS`.
 /// # Arguments:
@@ -106,11 +190,14 @@ pub(crate) fn threads(items: usize) -> LaunchConfig {
 /// - `values`: Host scalars.
 /// # Returns:
 /// - `Result<CudaSlice<S::Device>, DriverError>`: The scalars on the GPU.
+/// # Errors
+/// - If the copy fails.
 pub(crate) fn upload<S: NOCIScalar>(
     stream: &Arc<CudaStream>,
     values: &[S],
 ) -> Result<CudaSlice<S::Device>, DriverError> {
     let values = values.iter().map(|&v| v.to_device()).collect::<Vec<_>>();
+
     stream.clone_htod(&values)
 }
 
@@ -120,83 +207,13 @@ pub(crate) fn upload<S: NOCIScalar>(
 /// - `values`: Scalars on the GPU.
 /// # Returns:
 /// - `Result<Vec<S>, DriverError>`: The scalars on the host.
+/// # Errors
+/// - If the copy fails.
 pub(crate) fn download<S: NOCIScalar>(
     stream: &Arc<CudaStream>,
     values: &CudaSlice<S::Device>,
 ) -> Result<Vec<S>, DriverError> {
     let values = stream.clone_dtoh(values)?;
+
     Ok(values.into_iter().map(S::from_device).collect())
-}
-
-/// Threads per block of the kernels launched one thread per work item. A complex scalar's kernels
-/// take many registers, and 128 threads of the most a thread may take, 255, still fit the 64K
-/// registers of one block.
-const THREADS: u32 = 128;
-
-/// Index of the GPU every `Device` of this process opens, set once by `select`.
-static ORDINAL: OnceLock<usize> = OnceLock::new();
-
-/// Assign this MPI rank one GPU of its node, the `r mod n_{\text{GPU}}`-th for node-local rank `r`,
-/// so ranks sharing a node spread over its GPUs. A process that finds no GPU keeps the first.
-/// # Arguments:
-/// - `world`: MPI communicator.
-/// # Returns:
-/// - `()`: Records the GPU later opened by `Device::new`.
-pub(crate) fn select(world: &impl Communicator) {
-    let node = world.split_shared(world.rank());
-    let ordinal = match CudaContext::device_count() {
-        Ok(count) if count > 0 => node.rank() as usize % count as usize,
-        _ => 0,
-    };
-    ORDINAL.get_or_init(|| ordinal);
-}
-
-/// One GPU with the stream on which its work is issued.
-pub(crate) struct Device {
-    /// Context of the GPU.
-    context: Arc<CudaContext>,
-    /// Stream on which every transfer and kernel of this device is issued, in order.
-    pub(crate) stream: Arc<CudaStream>,
-    /// Number of streaming multiprocessors.
-    pub(crate) sms: usize,
-}
-
-impl Device {
-    /// Open the GPU chosen for this rank by `select`, or the first without one, and take its
-    /// default stream, on which all work is ordered without event tracking.
-    /// # Arguments:
-    /// - None.
-    /// # Returns:
-    /// - `Result<Device, DriverError>`: The device, or the driver error that prevented opening it.
-    pub(crate) fn new() -> Result<Self, DriverError> {
-        let context = CudaContext::new(ORDINAL.get().copied().unwrap_or(0))?;
-
-        // SAFETY: every transfer and launch runs in order on the default stream, so no buffer is
-        // shared between streams and the events cudarc records on each buffer to order such
-        // sharing are never needed; without them each allocation costs no event creation.
-        unsafe { context.disable_event_tracking() };
-        let stream = context.default_stream();
-        let sms =
-            context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
-
-        Ok(Self {
-            context,
-            stream,
-            sms: sms as usize,
-        })
-    }
-
-    /// Load the kernels of one fatbin, from its native code for this GPU or, on a newer GPU, from
-    /// its PTX.
-    /// # Arguments:
-    /// - `self`: Device.
-    /// - `fatbin`: Fatbin compiled by `build/build.rs`.
-    /// # Returns:
-    /// - `Result<Arc<CudaModule>, DriverError>`: Module holding the fatbin's kernels.
-    pub(crate) fn load(
-        &self,
-        fatbin: &[u8],
-    ) -> Result<Arc<CudaModule>, DriverError> {
-        self.context.load_module(Ptx::from_binary(fatbin.to_vec()))
-    }
 }

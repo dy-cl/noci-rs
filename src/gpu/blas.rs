@@ -1,7 +1,8 @@
 // gpu/blas.rs
 //! `Blas`, a cuBLAS handle bound to one stream with the routines the GPU code uses, each named as
-//! the cuBLAS routine it wraps and generic over the scalar: each calls the `D` routine for `f64` and the `Z` routine for `Complex64`, choosing by
-//! `NOCIScalar::LANES`, and passes its scalars in their GPU layout `NOCIScalar::Device`. Matrices
+//! the cuBLAS routine it wraps and generic over the scalar: each calls the `D` routine for `f64`
+//! and the `Z` routine for `Complex64`, choosing by `NOCIScalar::LANES`, and passes its scalars in
+//! their GPU layout `NOCIScalar::Device`. Matrices
 //! are column-major, as cuBLAS reads them, except in `gemm`, which takes row-major matrices as the
 //! host's products do. Inner products and norms return their result to the host, so those calls
 //! wait for the stream. Every routine panics with the cuBLAS error if cuBLAS fails.
@@ -41,7 +42,8 @@ impl Blas {
         }
     }
 
-    /// Inner product `x^T y`, or `x^\dagger y` when `conjugate` holds, of two vectors of length `n`.
+    /// Inner product `x^T y`, or `x^\dagger y` when `conjugate` holds, of two vectors of length
+    /// `n`.
     /// # Arguments:
     /// - `self`: cuBLAS handle.
     /// - `x`: First vector.
@@ -50,6 +52,8 @@ impl Blas {
     /// - `conjugate`: Whether `x` is conjugated.
     /// # Returns:
     /// - `S`: The inner product.
+    /// # Panics
+    /// - If cuBLAS fails.
     pub(crate) fn dot<S: NOCIScalar>(
         &self,
         x: &impl DevicePtr<S::Device>,
@@ -57,13 +61,18 @@ impl Blas {
         n: usize,
         conjugate: bool,
     ) -> S {
+        // Raw device pointers, held for the call by their guards `_x` and `_y`.
         let handle = *self.blas.handle();
         let (x, _x) = x.device_ptr(&self.stream);
         let (y, _y) = y.device_ptr(&self.stream);
+
+        // Host result in the GPU layout; cuBLAS writes it before returning, waiting for the
+        // stream.
         let n = n as i32;
         let mut result = S::Device::default();
         let out = &mut result as *mut S::Device;
 
+        // `\sum_i x_i y_i` by `ddot` or `zdotu`, `\sum_i x_i^* y_i` by `zdotc`.
         let status = unsafe {
             match (S::LANES, conjugate) {
                 (1, _) => sys::cublasDdot_v2(handle, n, x as _, 1, y as _, 1, out as _),
@@ -74,6 +83,7 @@ impl Blas {
         status
             .result()
             .unwrap_or_else(|e| panic!("cuBLAS inner product failed: {e}"));
+
         S::from_device(result)
     }
 
@@ -84,6 +94,8 @@ impl Blas {
     /// - `n`: Vector length.
     /// # Returns:
     /// - `f64`: The norm.
+    /// # Panics
+    /// - If cuBLAS fails.
     pub(crate) fn nrm2<S: NOCIScalar>(
         &self,
         x: &impl DevicePtr<S::Device>,
@@ -93,6 +105,7 @@ impl Blas {
         let (x, _x) = x.device_ptr(&self.stream);
         let mut result = 0.0;
 
+        // `\lVert x\rVert = (\sum_i |x_i|^2)^{1/2}`, written to the host.
         let status = unsafe {
             if S::LANES == 1 {
                 sys::cublasDnrm2_v2(handle, n as i32, x as _, 1, &mut result)
@@ -103,6 +116,7 @@ impl Blas {
         status
             .result()
             .unwrap_or_else(|e| panic!("cuBLAS norm failed: {e}"));
+
         result
     }
 
@@ -114,6 +128,8 @@ impl Blas {
     /// - `n`: Vector length.
     /// # Returns:
     /// - `()`: Scales `x`.
+    /// # Panics
+    /// - If cuBLAS fails.
     pub(crate) fn scal<S: NOCIScalar>(
         &self,
         a: S,
@@ -122,9 +138,12 @@ impl Blas {
     ) {
         let handle = *self.blas.handle();
         let (x, _x) = x.device_ptr_mut(&self.stream);
+
+        // `a` in the GPU layout, passed by host pointer.
         let a = a.to_device();
         let a = &a as *const S::Device;
 
+        // `x \leftarrow a x`.
         let status = unsafe {
             if S::LANES == 1 {
                 sys::cublasDscal_v2(handle, n as i32, a as _, x as _, 1)
@@ -146,6 +165,8 @@ impl Blas {
     /// - `n`: Vector length.
     /// # Returns:
     /// - `()`: Updates `y`.
+    /// # Panics
+    /// - If cuBLAS fails.
     pub(crate) fn axpy<S: NOCIScalar>(
         &self,
         a: S,
@@ -156,9 +177,12 @@ impl Blas {
         let handle = *self.blas.handle();
         let (x, _x) = x.device_ptr(&self.stream);
         let (y, _y) = y.device_ptr_mut(&self.stream);
+
+        // `a` in the GPU layout, passed by host pointer.
         let a = a.to_device();
         let a = &a as *const S::Device;
 
+        // `y \leftarrow y + a x`.
         let status = unsafe {
             if S::LANES == 1 {
                 sys::cublasDaxpy_v2(handle, n as i32, a as _, x as _, 1, y as _, 1)
@@ -184,6 +208,8 @@ impl Blas {
     /// - `y`: Vector updated.
     /// # Returns:
     /// - `()`: Updates `y`.
+    /// # Panics
+    /// - If cuBLAS fails.
     pub(crate) fn gemv<S: NOCIScalar>(
         &self,
         adjoint: bool,
@@ -193,6 +219,7 @@ impl Blas {
         x: &impl DevicePtr<S::Device>,
         y: &mut impl DevicePtrMut<S::Device>,
     ) {
+        // `A` as stored, or `A^T` for a real and `A^\dagger` for a complex scalar.
         let handle = *self.blas.handle();
         let (m, n) = (dims.0 as i32, dims.1 as i32);
         let op = match (adjoint, S::LANES) {
@@ -200,12 +227,17 @@ impl Blas {
             (true, 1) => cublasOperation_t::CUBLAS_OP_T,
             (true, _) => cublasOperation_t::CUBLAS_OP_C,
         };
+
+        // Raw device pointers, held for the call by their guards.
         let (a, _a) = a.device_ptr(&self.stream);
         let (x, _x) = x.device_ptr(&self.stream);
         let (y, _y) = y.device_ptr_mut(&self.stream);
+
+        // `\alpha` and `\beta` in the GPU layout, passed by host pointer.
         let (alpha, beta) = (scalars.0.to_device(), scalars.1.to_device());
         let (alpha, beta) = (&alpha as *const S::Device, &beta as *const S::Device);
 
+        // `y \leftarrow \alpha\, op(A) x + \beta y` with leading dimension `m`.
         let status = unsafe {
             if S::LANES == 1 {
                 sys::cublasDgemv_v2(
@@ -236,6 +268,8 @@ impl Blas {
     /// - `c`: `C`, updated in place.
     /// # Returns:
     /// - `()`: Writes `C`.
+    /// # Panics
+    /// - If cuBLAS fails.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gemm<S: NOCIScalar>(
         &self,
@@ -247,6 +281,7 @@ impl Blas {
         batch: (usize, [usize; 3]),
         c: &mut impl DevicePtrMut<S::Device>,
     ) {
+        // Unpack the shapes; `op` maps a transpose flag to its cuBLAS operation.
         let handle = *self.blas.handle();
         let ((ta, tb), (m, n, k)) = (trans, dims);
         let (lda, ldb, ldc) = (lds.0 as i32, lds.1 as i32, lds.2 as i32);
@@ -257,18 +292,25 @@ impl Blas {
                 cublasOperation_t::CUBLAS_OP_N
             }
         };
+
+        // Raw device pointers of `A`, `B` and `C`, held for the call by their guards.
         let (a, b) = operands;
         let (count, [sa, sb, sc]) = batch;
         let (a, _a) = a.device_ptr(&self.stream);
         let (b, _b) = b.device_ptr(&self.stream);
         let (c, _c) = c.device_ptr_mut(&self.stream);
+
+        // `\alpha` and `\beta` in the GPU layout, passed by host pointer.
         let (alpha, beta) = (scalars.0.to_device(), scalars.1.to_device());
         let (alpha, beta) = (&alpha as *const S::Device, &beta as *const S::Device);
 
-        // `C^T = op(B)^T op(A)^T`, an `n x m` column-major product.
+        // `C^T = op(B)^T op(A)^T`, an `n x m` column-major product: swap the operands, their
+        // operations, `m` with `n` and the strides of `A` and `B`.
         let (ta, tb) = (op(tb), op(ta));
         let (m, n, k) = (n as i32, m as i32, k as i32);
         let (sa, sb, sc, count) = (sb as i64, sa as i64, sc as i64, count as i32);
+
+        // One product by `gemm`, or `count` of them by `gemmStridedBatched`.
         let status = unsafe {
             match (S::LANES, count) {
                 (1, 1) => sys::cublasDgemm_v2(
@@ -303,6 +345,8 @@ impl Blas {
     /// - `n`: Vector length.
     /// # Returns:
     /// - `()`: Writes `y`.
+    /// # Panics
+    /// - If cuBLAS fails.
     pub(crate) fn dgmm<S: NOCIScalar>(
         &self,
         d: &impl DevicePtr<S::Device>,
@@ -310,6 +354,7 @@ impl Blas {
         y: &mut impl DevicePtrMut<S::Device>,
         n: usize,
     ) {
+        // Raw device pointers, held for the call by their guards.
         let handle = *self.blas.handle();
         let (d, _d) = d.device_ptr(&self.stream);
         let (v, _v) = v.device_ptr(&self.stream);

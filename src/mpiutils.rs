@@ -209,8 +209,11 @@ pub fn broadcast_array1<T>(
             [z.re, z.im]
         })
         .collect::<Vec<f64>>();
+
+    // Every rank receives rank 0's lanes.
     world.process_at_rank(0).broadcast_into(&mut lanes[..]);
 
+    // Rebuild `x = \Re x + i \Im x` from each pair of lanes.
     for (x, lane) in values.iter_mut().zip(lanes.chunks_exact(2)) {
         *x = T::from_real(lane[0]) + T::from_imag(lane[1]);
     }

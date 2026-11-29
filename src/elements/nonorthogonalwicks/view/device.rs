@@ -122,13 +122,6 @@ pub(crate) struct DeviceRdmFundamental {
     n: u64,
 }
 
-// Plain data with a C layout, so the driver may copy them byte for byte.
-unsafe impl DeviceRepr for DeviceRdmFundamental {}
-unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksSpin<S> {}
-unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksMixed<S> {}
-unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksCombination<S> {}
-unsafe impl DeviceRepr for DeviceWicksPair {}
-
 /// Wick intermediates of every ordered reference pair on a GPU.
 pub(crate) struct DeviceWicks<T: NOCIScalar> {
     /// GPU and the stream every transfer is issued on.
@@ -145,15 +138,37 @@ pub(crate) struct DeviceWicks<T: NOCIScalar> {
     pub(crate) slab: CudaSlice<T::Device>,
 }
 
+/// The extended contractions of every combination on a GPU, the counterpart of the
+/// `RdmFundamental` that `xw_rdmk_same_prepared_batched` forms for each determinant pair: the
+/// contractions `extend_rdm_d` gives in the AO basis, formed here once per combination and spin.
+/// Records stand in the order of the combinations of `DeviceWicks`, alpha then beta.
+pub(crate) struct DeviceRdmFundamentals<T: NOCIScalar> {
+    /// Record of each combination and spin.
+    pub(crate) records: CudaSlice<DeviceRdmFundamental>,
+    /// Every extended contraction, located by the records.
+    pub(crate) slab: CudaSlice<T::Device>,
+}
+
+// Plain data with a C layout, so the driver may copy them byte for byte.
+unsafe impl DeviceRepr for DeviceRdmFundamental {}
+unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksSpin<S> {}
+unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksMixed<S> {}
+unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksCombination<S> {}
+unsafe impl DeviceRepr for DeviceWicksPair {}
+
 impl<T: NOCIScalar> DeviceWicks<T> {
     /// Copy the intermediates of every ordered reference pair to this rank's GPU.
     /// # Arguments:
     /// - `view`: Wick intermediates with the current generalised Fock.
     /// # Returns:
     /// - `Result<DeviceWicks, DriverError>`: The intermediates on the GPU.
+    /// # Errors
+    /// - If the GPU cannot be opened or a copy to it fails.
     pub(crate) fn new(view: &WicksView<T>) -> Result<Self, DriverError> {
         let device = Device::new()?;
         let nref = view.nref;
+
+        // Host staging of the slab, the pair locations and the combination records.
         let mut slab: Vec<T::Device> = Vec::new();
         let mut pairs = Vec::with_capacity(nref * nref);
         let mut combinations = Vec::new();
@@ -162,11 +177,13 @@ impl<T: NOCIScalar> DeviceWicks<T> {
         let mut push = |values: &[T]| {
             let offset = slab.len() as u64;
             slab.extend(values.iter().map(|v| v.to_device()));
+
             offset
         };
 
         for x in 0..nref {
             for w in 0..nref {
+                // Pair `(x, w)` holds its `n_\alpha n_\beta` combinations from here on.
                 let idx = x * nref + w;
                 let branches = &view.branches[idx];
                 pairs.push(DeviceWicksPair {
@@ -183,11 +200,15 @@ impl<T: NOCIScalar> DeviceWicks<T> {
 
                         for (record, spin) in combination.spin.iter_mut().zip([&pair.aa, &pair.bb])
                         {
+                            // Dimensions and the phased reduced overlap `{}^{xw}\tilde S`.
                             record.m = spin.m as u64;
                             record.nmo = spin.nmo as u64;
                             record.nocc = spin.nocc as u64;
                             record.pref =
                                 (spin.phase * T::from_real(spin.tilde_s_prod)).to_device();
+
+                            // `X^{(m_i)}`, `Y^{(m_i)}`, `F_0^{(m_i)}`, `\mathcal F^{(m_i,m_j)}`
+                            // and `\mathcal V^{(m_i,m_j,m_k)}` for every endpoint.
                             for mi in 0..2 {
                                 record.x[mi] = push(spin.x_slice(mi));
                                 record.y[mi] = push(spin.y_slice(mi));
@@ -201,21 +222,28 @@ impl<T: NOCIScalar> DeviceWicks<T> {
                                     }
                                 }
                             }
+
+                            // Only the `\mathcal J` slots whose assignments sum to at most `m`.
                             for (slot, &sum) in JSUM.iter().enumerate() {
                                 if sum <= spin.m {
                                     record.j[slot] = push(spin.j_slice(slot));
                                 }
                             }
+
+                            // `\mathcal H` exists only when both spins have `m = 0`.
                             if ma == 0 && mb == 0 {
                                 record.hcol0 = push(spin.hcol0_t_slice());
                             }
+
                             for (v0, value) in record.v0.iter_mut().zip(&spin.v0) {
                                 *v0 = value.to_device();
                             }
                         }
 
+                        // Mixed-spin reference elements and one-column `\mathcal V` blocks.
                         let (ab, mixed) = (&pair.ab, &mut combination.mixed);
                         mixed.nab = ab.n() as u64;
+
                         for m0 in 0..2 {
                             for m1 in 0..2 {
                                 mixed.vab0[m0][m1] = ab.vab0[m0][m1].to_device();
@@ -226,6 +254,9 @@ impl<T: NOCIScalar> DeviceWicks<T> {
                                 }
                             }
                         }
+
+                        // Only the `\mathcal{II}` blocks with `m_{\alpha 0} + m_{\alpha z} \le
+                        // m_\alpha` and `m_{\beta 0} + m_{\beta y} \le m_\beta`.
                         for ma0 in 0..2 {
                             for maz in 0..2 {
                                 for mb0 in 0..2 {
@@ -245,7 +276,9 @@ impl<T: NOCIScalar> DeviceWicks<T> {
             }
         }
 
+        // Copy the staged buffers to the GPU, keeping the records on the host for updates.
         let stream = &device.stream;
+
         Ok(Self {
             nref,
             pairs: stream.clone_htod(&pairs)?,
@@ -264,6 +297,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
     /// - `view`: Host intermediates with the new generalised Fock.
     /// # Returns:
     /// - `Result<(), DriverError>`: Rewrites the device copy in place.
+    /// # Errors
+    /// - If a copy to the GPU fails.
     pub(crate) fn update_wicks_fock(
         &mut self,
         view: &WicksView<T>,
@@ -273,14 +308,19 @@ impl<T: NOCIScalar> DeviceWicks<T> {
 
         // The combinations in the order `new` laid them out.
         let mut k = 0;
+
         for idx in 0..nref * nref {
             let branches = &view.branches[idx];
+
             for ia in 0..branches.na {
                 for ib in 0..branches.nb {
                     let pair = view.combination(idx, ia, ib, false);
                     let record = &mut self.records[k];
+
                     for (s, spin) in [&pair.aa, &pair.bb].into_iter().enumerate() {
                         for mi in 0..2 {
+                            // `F_0^{(m_i)}` in the host record, `\mathcal F^{(m_i,m_j)}` over its
+                            // block of the slab.
                             record.spin[s].f0f[mi] = spin.f0f[mi].to_device();
                             for mj in 0..2 {
                                 let block = spin.ff_t_slice(mi, mj);
@@ -292,24 +332,15 @@ impl<T: NOCIScalar> DeviceWicks<T> {
                             }
                         }
                     }
+
                     k += 1;
                 }
             }
         }
 
+        // Copy the updated reference elements back with every record.
         stream.memcpy_htod(&self.records, &mut self.combinations)
     }
-}
-
-/// The extended contractions of every combination on a GPU, the counterpart of the
-/// `RdmFundamental` that `xw_rdmk_same_prepared_batched` forms for each determinant pair: the
-/// contractions `extend_rdm_d` gives in the AO basis, formed here once per combination and spin.
-/// Records stand in the order of the combinations of `DeviceWicks`, alpha then beta.
-pub(crate) struct DeviceRdmFundamentals<T: NOCIScalar> {
-    /// Record of each combination and spin.
-    pub(crate) records: CudaSlice<DeviceRdmFundamental>,
-    /// Every extended contraction, located by the records.
-    pub(crate) slab: CudaSlice<T::Device>,
 }
 
 impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
@@ -321,12 +352,16 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
     /// - `parents`: Reference determinants, whose orbitals span the AO basis.
     /// # Returns:
     /// - `Result<DeviceRdmFundamentals<T>, DriverError>`: The contractions on the GPU.
+    /// # Errors
+    /// - If a copy to the GPU fails.
     pub(crate) fn new(
         stream: &Arc<CudaStream>,
         view: &WicksView<T>,
         parents: &[ParentDeterminant<T>],
     ) -> Result<Self, DriverError> {
         let nref = view.nref;
+
+        // Host staging of the slab and the records.
         let mut slab: Vec<T::Device> = Vec::new();
         let mut records = Vec::new();
 
@@ -334,6 +369,7 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
         let mut push = |values: Array2<T>| {
             let offset = slab.len() as u64;
             slab.extend(values.iter().map(|v| v.to_device()));
+
             offset
         };
 
@@ -341,14 +377,18 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
             for w in 0..nref {
                 let idx = x * nref + w;
                 let branches = &view.branches[idx];
+
                 for ia in 0..branches.na {
                     for ib in 0..branches.nb {
+                        // Each spin's contractions with that spin's bra and ket coefficients.
                         let pair = view.combination(idx, ia, ib, false);
                         let coefficients = [
                             (&pair.aa, &parents[x].ca, &parents[w].ca),
                             (&pair.bb, &parents[x].cb, &parents[w].cb),
                         ];
+
                         for (spin, bra, ket) in coefficients {
+                            // Record of dimension `n_{\text{mo}} + n_{\text{AO}}`.
                             let nao = bra.nrows();
                             let mut record = DeviceRdmFundamental {
                                 n: (spin.nmo + nao) as u64,
@@ -372,6 +412,7 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
                                     ket,
                                 ));
                             }
+
                             records.push(record);
                         }
                     }
@@ -379,6 +420,7 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
             }
         }
 
+        // Copy the staged buffers to the GPU.
         Ok(Self {
             records: stream.clone_htod(&records)?,
             slab: stream.clone_htod(&slab)?,

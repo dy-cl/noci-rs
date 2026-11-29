@@ -66,13 +66,18 @@ extern "C" __global__ void gather_string_amplitudes(
         return;
     }
 
+    // Value `x_{det_e} \phi` of the entry and its vector `n` in the batch.
     const DeviceStringSlot &slot = slots[id[e]];
     T value = plane(x[det[e]], p) * slot.phase;
     unsigned long long n = batch[e];
+
+    // Holes `i < j` and particles `a < b` of the string.
     unsigned long long i = slot.holes[0];
     unsigned long long j = slot.holes[1];
     unsigned long long a = slot.particles[0];
     unsigned long long b = slot.particles[1];
+
+    // `c_0[n]`, `c_{ina}`, or `c_{pab} = -c_{pba}` of pair `p = j(j-1)/2 + i` by rank.
     if (slot.rank == 0) {
         c0[n] += value;
     } else if (slot.rank == 1) {
@@ -109,12 +114,15 @@ extern "C" __global__ void contraction_traced(
         return;
     }
 
+    // `factor add[n] + \sum_{kb} x[k, n, b] m[k, b]` in fixed order.
     T sum = add != nullptr ? factor * add[n] : 0.0;
+
     for (unsigned long long k = 0; k < o; ++k) {
         for (unsigned long long b = 0; b < v; ++b) {
             sum = multiply_add(x[(k * nb + n) * v + b], m[k * v + b], sum);
         }
     }
+
     out[n] = sum;
 }
 
@@ -143,13 +151,18 @@ extern "C" __global__ void contraction_fold(
         return;
     }
 
+    // `r_0[0] += \frac12 \sum_{kb} z_{kb} \alpha_{kb}`.
     T sum = 0.0;
+
     for (unsigned long long k = 0; k < o; ++k) {
         for (unsigned long long b = 0; b < v; ++b) {
             sum = multiply_add(zy[b * width + k], alpha[k * v + b], sum);
         }
     }
+
     r0[0] += 0.5 * sum;
+
+    // `t_{k0b} += z_{kb}`.
     for (unsigned long long k = 0; k < o; ++k) {
         for (unsigned long long b = 0; b < v; ++b) {
             t1[(k * nb + 0) * v + b] += zy[b * width + k];
@@ -191,10 +204,14 @@ extern "C" __global__ void contraction_sigma(
         return;
     }
 
+    // Element `k = (i, n, a)` of the singles.
     unsigned long long i = k / (nb * v);
     unsigned long long n = (k / v) % nb;
     unsigned long long a = k % v;
+
+    // `s_{ina} = f_{ai} r_0[n] + e_0 r_{ina} + vv_{ina} - oo_{ina} + [n = 0] y_{ia}`.
     T value = fvo[a * o + i] * r0[n] + e0 * r1[k] + vv[k] - oo[k];
+
     if (y != nullptr && n == 0) {
         value += y[i * v + a];
     }
@@ -226,22 +243,28 @@ extern "C" __global__ void contraction_raise(
     T *w1
 ) {
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
+
+    // `w_0[n] += s x_0[n]` on the first `nb` threads.
     if (k < nb) {
         w0[k] += scale * x0[k];
     }
+
     if (k >= o * nb * v) {
         return;
     }
 
+    // `w_{ina} += s (x_{ina} + \beta_{ai} x_0[n])` at element `k = (i, n, a)`.
     unsigned long long i = k / (nb * v);
     unsigned long long n = (k / v) % nb;
     unsigned long long a = k % v;
+
     w1[k] += scale * (x1[k] + beta[a * o + i] * x0[n]);
 }
 
 /// @brief Pass B of `ContractionPoint::apply` at the target strings: the raised doubles of each
 /// target `(k, a, b)` of hole pair `p = (i, j)`,
-/// `w^S = r_{ab} + P(ij)P(ab) r_{ia} \beta_{bj} + r_0 (\beta_{ai}\beta_{bj} - \beta_{aj}\beta_{bi})`
+/// `w^S = r_{ab} + P(ij)P(ab) r_{ia} \beta_{bj}
+///       + r_0 (\beta_{ai}\beta_{bj} - \beta_{aj}\beta_{bi})`
 /// and, for `F c`,
 /// `w^F = qm_{ab} + vv_{ab} - vv_{ba} + P(ij)P(ab) r_{ia} f_{bj} + P(ij)P(ab) s_{ia} \beta_{bj}
 ///       + s_0 (\beta_{ai}\beta_{bj} - \beta_{aj}\beta_{bi})`, added into `d2` weighted by the
@@ -292,12 +315,17 @@ extern "C" __global__ void contraction_doubles(
         return;
     }
 
+    // Hole pair `p = (i, j)` of the target.
     unsigned long long p = pair[t];
     int i = (int)holes[2 * p];
     int j = (int)holes[2 * p + 1];
+
+    // Target string `k` and its particles `(a, b)`.
     unsigned long long k = targets[3 * t];
     int a = (int)targets[3 * t + 1];
     int b = (int)targets[3 * t + 2];
+
+    // Orbital counts as signed strides.
     int io = (int)o;
     int iv = (int)v;
 
@@ -309,14 +337,19 @@ extern "C" __global__ void contraction_doubles(
             - single(x, i, b) * y[a * io + j] + single(x, j, b) * y[a * io + i];
     };
 
+    // `\beta_{ai}\beta_{bj} - \beta_{aj}\beta_{bi}`, shared by `w^S` and `w^F`.
     T pairing = beta[a * io + i] * beta[b * io + j] - beta[a * io + j] * beta[b * io + i];
+
+    // `w^S = r_{ab} + P(ij)P(ab) r_{ia} \beta_{bj} + r_0 pairing`, from tile `r_p` when present.
     const T *rp = r != nullptr ? r + p * v * v : nullptr;
     T ws = (rp != nullptr ? rp[a * iv + b] : 0.0) + outer(r1, beta) + r0[0] * pairing;
     ds[k] += scale * ws;
 
+    // `w^F` for `F c`, from tiles `qm_p` and `vv_p` when present.
     if (df != nullptr) {
         const T *qp = qm != nullptr ? qm + p * v * v : nullptr;
         const T *vp = vv != nullptr ? vv + p * v * v : nullptr;
+
         T wf = (qp != nullptr ? qp[a * iv + b] : 0.0)
             + (vp != nullptr ? vp[a * iv + b] - vp[b * iv + a] : 0.0) + outer(r1, fvo)
             + outer(s1, beta) + s0[0] * pairing;
@@ -347,14 +380,17 @@ extern "C" __global__ void contraction_lowered(
         return;
     }
 
+    // `zy_{aw} = \sum_{pb} t_{pab} e_{pbw}` at element `k = (a, w)`.
     unsigned long long a = k / width;
     unsigned long long w = k % width;
     T sum = 0.0;
+
     for (unsigned long long p = 0; p < npair; ++p) {
         for (unsigned long long b = 0; b < v; ++b) {
             sum = multiply_add(t2[(p * v + a) * v + b], e[(p * v + b) * width + w], sum);
         }
     }
+
     zy[k] = sum;
 }
 
@@ -379,12 +415,15 @@ extern "C" __global__ void weighted_string_amplitudes(
         return;
     }
 
+    // `x_{i0a} = \sum_c c_{ica} w_c` at element `k = (i, a)`.
     unsigned long long i = k / v;
     unsigned long long a = k % v;
     T sum = 0.0;
+
     for (unsigned long long n = 0; n < ncol; ++n) {
         sum = multiply_add(c[(i * ncol + n) * v + a], w[n], sum);
     }
+
     x[k] = sum;
 }
 
@@ -410,6 +449,7 @@ extern "C" __global__ void scatter_reference_row(
         return;
     }
 
+    // `x_{i0a} = pick_c \phi_c` at the column's single `(i, a)`.
     const DeviceStringSlot &slot = slots[id[c]];
     x[slot.holes[0] * v + slot.particles[0]] = pick[c] * slot.phase;
 }
@@ -447,8 +487,10 @@ extern "C" __global__ void read_string_amplitudes(
         return;
     }
 
+    // `c_0[n]`, `c_{ina}` or `d_2` of the string by rank, times its phase.
     const DeviceStringSlot &slot = slots[k];
     T value;
+
     if (slot.rank == 0) {
         value = c0[n];
     } else if (slot.rank == 1) {
@@ -456,6 +498,7 @@ extern "C" __global__ void read_string_amplitudes(
     } else {
         value = d2 != nullptr ? d2[k] : 0.0;
     }
+
     records[k * stride + field] = value * slot.phase;
 }
 
@@ -483,9 +526,11 @@ extern "C" __global__ void read_single_rows(
         return;
     }
 
+    // `m_{nr} = c_{i_r n a_r} \phi_r` at element `k = (n, r)`.
     unsigned long long n = k / nsingle;
     unsigned long long r = k % nsingle;
     const DeviceStringSlot &slot = slots[ids[r]];
+
     m[k] = c[(slot.holes[0] * ncol + n) * v + slot.particles[0]] * slot.phase;
 }
 
@@ -533,19 +578,23 @@ extern "C" __global__ void apply_contracted_targets(
         return;
     }
 
+    // Target determinant and the records of its alpha string `i` and beta string `j`.
     unsigned long long det = targets[3 * t];
     unsigned long long i = targets[3 * t + 1];
     unsigned long long j = targets[3 * t + 2];
     const T *ar = alpha + 7 * i;
     const T *br = beta + 7 * j;
 
-    // Classes 1 and 2.
+    // Classes 1 and 2, `F = F^\alpha_1 S^\beta_0 + S^\alpha_1 F^\beta_0 + F^\alpha_0 S^\beta_2
+    // + S^\alpha_0 F^\beta_2` and `S = S^\alpha_1 S^\beta_0 + S^\alpha_0 S^\beta_2`.
     T f = ar[0] * br[1] + ar[1] * br[0] + ar[2] * br[3] + ar[3] * br[2];
     T s = ar[1] * br[1] + ar[3] * br[3];
 
-    // Class 3 by target class.
+    // Class 3 by target class: weighted alpha applies at a beta reference, reference rows at an
+    // alpha reference, and the single-single products otherwise.
     unsigned long long ra = aslots[i].rank;
     unsigned long long rb = bslots[j].rank;
+
     if (rb == 0) {
         f += ar[4] + ar[6];
         s += ar[5];
@@ -558,5 +607,6 @@ extern "C" __global__ void apply_contracted_targets(
         s += ys[at];
     }
 
+    // `y_{det} += \phi (F + \lambda S)`.
     y[det] += phase * (f + lambda * s);
 }

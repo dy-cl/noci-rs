@@ -89,8 +89,8 @@ pub(crate) struct DeviceNOCIRows<T: NOCIScalar> {
 }
 
 impl<T: NOCIScalar> DeviceNOCIRows<T> {
-    /// Copy the orthogonal integrals, of the current generalised Fock when given, to this rank's GPU
-    /// and load the kernels. Returns `None` when the Wick intermediates have no GPU copy.
+    /// Copy the orthogonal integrals, of the current generalised Fock when given, to this rank's
+    /// GPU and load the kernels. Returns `None` when the Wick intermediates have no GPU copy.
     /// # Arguments:
     /// - `data`: Shared NOCI data with the GPU copy of the Wick intermediates.
     /// - `fock`: Current generalised-Fock data, for the Fock rows.
@@ -101,6 +101,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         data: &NOCIData<'_, T>,
         fock: Option<&FockData<'_, T>>,
     ) -> Option<Result<Self, DriverError>> {
+        // The Wick route needs the GPU copy of the intermediates.
         data.device?;
 
         Some(Self::upload(data, fock))
@@ -118,6 +119,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     ) -> Result<Self, DriverError> {
         let device = Device::new()?;
         let orthogonal = DeviceOrthogonal::new(&device.stream, data, fock)?;
+
+        // Rows keep the chemistry scalar, so the kernels are those of `(T, T)`.
         let module = device.load(KERNELS.select::<T, T>())?;
 
         Ok(Self {
@@ -153,14 +156,19 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         }
 
         let stream = &self.device.stream;
+
+        // The sorted determinants and coefficients, the distinct ket spin strings and the rows.
         let mut batch = DeviceRowBatch::new(&self.device, data, (left, right), Some(c))?;
         let mut rows = DeviceSpinRows::new(&self.device, data, right, &batch)?;
         let mut y = stream.alloc_zeros::<T::Device>(left.len())?;
+
         let wicks = data
             .device
             .expect("GPU rows need the GPU copy of the Wick intermediates");
         let nref = wicks.nref as u64;
 
+        // `y_l = \sum_r (F_{lr} - shift S_{lr}) c_r` over the sorted bras, the spin-string
+        // factors of each bra held one row per block.
         let mut launch = stream.launch_builder(&self.contract_fock);
         launch.arg(&wicks.pairs).arg(&wicks.combinations);
         launch.arg(&nref).arg(&wicks.slab);
@@ -182,6 +190,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         launch.arg(&shift).arg(&mut y);
         unsafe { launch.launch(batch.config) }?;
 
+        // Return the rows to the caller's order.
         Ok(batch.unsort(download(stream, &y)?))
     }
 
@@ -209,15 +218,20 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         }
 
         let stream = &self.device.stream;
+
+        // The sorted determinants and coefficients, and both rows.
         let mut batch = DeviceRowBatch::new(&self.device, data, (left, right), Some(c))?;
         let mut v = stream.alloc_zeros::<T::Device>(left.len())?;
         let mut s = stream.alloc_zeros::<T::Device>(left.len())?;
+
         let wicks = data
             .device
             .expect("GPU rows need the GPU copy of the Wick intermediates");
         let nref = wicks.nref as u64;
         let enuc = data.ao.enuc;
 
+        // `v_l = \sum_r H_{lr} c_r` and `s_l = \sum_r S_{lr} c_r` over the sorted bras, with the
+        // nuclear repulsion in `H_{lr}`.
         let mut launch = stream.launch_builder(&self.contract_hamiltonian);
         launch.arg(&wicks.pairs).arg(&wicks.combinations);
         launch.arg(&nref).arg(&wicks.slab);
@@ -234,6 +248,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         launch.arg(&enuc).arg(&mut v).arg(&mut s);
         unsafe { launch.launch(batch.config) }?;
 
+        // Return both rows to the caller's order.
         Ok((
             batch.unsort(download(stream, &v)?),
             batch.unsort(download(stream, &s)?),
@@ -259,6 +274,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         right: &[NOCIIndex],
         symmetric: bool,
     ) -> Result<(Array2<T>, Array2<T>), DriverError> {
+        // An empty block has nothing to evaluate.
         let (nl, nr) = (left.len(), right.len());
         if nl == 0 || nr == 0 {
             let zero = T::from_real(0.0);
@@ -270,6 +286,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
 
         let stream = &self.device.stream;
         let mut batch = DeviceRowBatch::new(&self.device, data, (left, right), None)?;
+
         let wicks = data
             .device
             .expect("GPU blocks need the GPU copy of the Wick intermediates");
@@ -281,6 +298,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         let position = |order: &[usize]| order.iter().map(|&k| k as u64).collect::<Vec<u64>>();
         let rows = stream.clone_htod(&position(&batch.rows))?;
         let columns = stream.clone_htod(&position(&batch.columns))?;
+
+        // Row-major blocks `H_{lr}` and `S_{lr}` in the caller's order.
         let mut h = stream.alloc_zeros::<T::Device>(nl * nr)?;
         let mut s = stream.alloc_zeros::<T::Device>(nl * nr)?;
 
@@ -289,6 +308,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
             grid_dim: ((BLOCKS * self.device.sms) as u32, 1, 1),
             ..batch.config
         };
+
+        // Grow the scratch to `11 L^2 + 2 L` entries for every thread of the larger grid.
         let size = (11 * batch.lmax * batch.lmax + 2 * batch.lmax) as usize
             * config.grid_dim.0 as usize
             * THREADS as usize;
@@ -296,6 +317,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
             batch.scratch = stream.alloc_zeros(size)?;
         }
 
+        // `H_{lr}` and `S_{lr}` of every pair, or of those on and above the diagonal for a
+        // symmetric block, written at the caller's positions.
         let mut launch = stream.launch_builder(&self.build_hamiltonian);
         launch.arg(&wicks.pairs).arg(&wicks.combinations);
         launch.arg(&nref).arg(&wicks.slab);
@@ -308,10 +331,12 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         launch.arg(&symmetric).arg(&enuc).arg(&mut h).arg(&mut s);
         unsafe { launch.launch(config) }?;
 
+        // Download both blocks.
         let h = Array2::from_shape_vec((nl, nr), download(stream, &h)?)
             .expect("block has one element per pair");
         let s = Array2::from_shape_vec((nl, nr), download(stream, &s)?)
             .expect("block has one element per pair");
+
         Ok((h, s))
     }
 }
@@ -346,6 +371,7 @@ impl<T: NOCIScalar> DeviceRowBatch<T> {
                 usize::from(beta.cache.rank),
             )
         };
+
         let sorted = |indices: &[NOCIIndex]| {
             let mut order = (0..indices.len()).collect::<Vec<usize>>();
             order.sort_by_key(|&k| key(indices[k]));
@@ -366,6 +392,7 @@ impl<T: NOCIScalar> DeviceRowBatch<T> {
         };
         let lmax = (rank(left) + rank(right)).max(1);
 
+        // Bras, kets and ket coefficients in sorted order.
         let bras = rows
             .iter()
             .map(|&k| DeviceDeterminant::new(data.space, left[k]))
@@ -376,7 +403,7 @@ impl<T: NOCIScalar> DeviceRowBatch<T> {
             .collect::<Vec<_>>();
         let coefficients = c.map(|c| columns.iter().map(|&k| c[k]).collect::<Vec<T>>());
 
-        // `11 L^2 + 2 L` entries for every thread of the grid, as `wick_scratch_size` in
+        // `11 L^2 + 2 L` entries for every thread of the grid, as `wick_scratch` in
         // `elements/nonorthogonalwicks/eval/device.cuh` lays them out.
         let blocks = left.len().min(BLOCKS * device.sms).max(1);
         let size = (11 * lmax * lmax + 2 * lmax) * blocks * THREADS as usize;
@@ -411,17 +438,19 @@ impl<T: NOCIScalar> DeviceRowBatch<T> {
         &self,
         sorted: Vec<T>,
     ) -> Vec<T> {
+        // Scatter each sorted value to its bra's caller position.
         let mut values = vec![T::from_real(0.0); sorted.len()];
         for (&row, value) in self.rows.iter().zip(sorted) {
             values[row] = value;
         }
+
         values
     }
 }
 
 impl<T: NOCIScalar> DeviceSpinRows<T> {
     /// Collect the distinct ket spin strings of one call, the alpha ones first, and each sorted
-    /// ket's positions among them.
+    /// ket's positions among them, with a zeroed overlap and Fock factor row per block.
     /// # Arguments:
     /// - `device`: GPU of the call.
     /// - `data`: Shared NOCI data holding the determinant space.
@@ -442,6 +471,7 @@ impl<T: NOCIScalar> DeviceSpinRows<T> {
         let mut strings = [Vec::new(), Vec::new()];
         let mut seen: [FastMap<(usize, Bits), u64>; 2] = Default::default();
         let mut slots = Vec::with_capacity(2 * right.len());
+
         for &k in &batch.columns {
             let index = right[k];
             let parent = data.space.parent(index);
@@ -468,9 +498,13 @@ impl<T: NOCIScalar> DeviceSpinRows<T> {
         for slot in slots.iter_mut().skip(1).step_by(2) {
             *slot += nalpha;
         }
+
+        // Alpha strings then beta strings in one array.
         let [alpha, beta] = strings;
         let strings = [alpha, beta].concat();
         let nstring = strings.len() as u64;
+
+        // One factor row of `S` and `F` per string for every block of the grid.
         let blocks = batch.config.grid_dim.0 as usize;
 
         Ok(Self {

@@ -496,36 +496,43 @@ fn generate_eval() {
         .unwrap_or_else(|e| panic!("failed to write generated dispatch.rs: {e}"));
 }
 
-/// Compile every CUDA source under `src/` to fatbins for the `gpu` feature, written under `OUT_DIR`
-/// at the source's path, one per pairing of chemistry and Krylov scalar named by its BLAS letters,
-/// so `src/x/device.cu` becomes `OUT_DIR/x/device.dd.fatbin`, `device.dz.fatbin` and
-/// `device.zz.fatbin`, and the host module beside it includes them by the same path through
-/// `fatbins!` in `gpu/mod.rs`. Each fatbin holds native code for the compute capabilities
-/// `CUDA_ARCHS` lists, by default 8.6 (RTX 30 series) and 9.0 (H100/H200), so no kernel is compiled
-/// at run time on those GPUs, and PTX of the newest that the driver compiles for any newer GPU.
-/// Each existing source and header is watched, so a new `.cu` file is first compiled when this
-/// script next runs; touch `build/build.rs` after adding one. Sources include `.cuh` headers by
-/// their path below `src/`, see the build-time excitation ceiling as `MAXEXCIT` and the bitstring
-/// width as `WORDS`, and see the scalars through `gpu/scalar.cuh`. `NVCC` overrides the compiler.
-/// Each fatbin carries a line table, which costs nothing at run time and lets Nsight Compute
-/// attribute its counters to source lines.
+/// Compile every CUDA source under `src/` to fatbins for the `gpu` feature, written under
+/// `OUT_DIR` at the source's path, one per pairing of chemistry and Krylov scalar named by its
+/// BLAS letters, so `src/x/device.cu` becomes `OUT_DIR/x/device.dd.fatbin`, `device.dz.fatbin`
+/// and `device.zz.fatbin`, and the host module beside it includes them by the same path through
+/// `fatbins!` in `gpu/mod.rs`.
+///
+/// Each fatbin holds native code for the compute capabilities `CUDA_ARCHS` lists, by default 8.6
+/// (RTX 30 series) and 9.0 (H100/H200), so no kernel is compiled at run time on those GPUs, and
+/// PTX of the newest that the driver compiles for any newer GPU. Each fatbin carries a line
+/// table, which costs nothing at run time and lets Nsight Compute attribute its counters to
+/// source lines.
+///
+/// Sources include `.cuh` headers by their path below `src/`, see the build-time excitation
+/// ceiling as `MAXEXCIT` and the bitstring width as `WORDS`, and see the scalars through
+/// `gpu/scalar.cuh`. `NVCC` overrides the compiler. Each existing source and header is watched,
+/// so a new `.cu` file is first compiled when this script next runs; touch `build/build.rs` after
+/// adding one.
 /// # Arguments:
 /// - None.
 /// # Returns:
 /// - `()`: Writes three fatbins per CUDA source under `OUT_DIR`.
+/// # Panics
+/// - If `CUDA_ARCHS` is malformed, the source tree cannot be read, or `nvcc` cannot run or fails.
 #[cfg(feature = "gpu")]
 fn compile_gpu_kernels() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=CUDA_ARCHS");
 
+    // Excitation ceiling, and words per occupation bitstring, `WORDS` in `determinant/bits.rs`.
     let maxexcit = maxexcit();
-    // Words per occupation bitstring, `WORDS` in `determinant/bits.rs`.
     let words = if env::var_os("CARGO_FEATURE_WIDE").is_some() {
         4
     } else {
         2
     };
 
+    // Output root and compiler.
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
     let nvcc = env::var("NVCC").unwrap_or_else(|_| "nvcc".to_string());
 
@@ -541,6 +548,8 @@ fn compile_gpu_kernels() {
         })
         .collect::<Vec<u32>>();
     archs.sort_unstable();
+
+    // `-gencode` targets: `sm_{arch}` for each, then `compute_{newest}` PTX.
     let mut gencode = archs
         .iter()
         .map(|arch| format!("arch=compute_{arch},code=sm_{arch}"))
@@ -554,6 +563,7 @@ fn compile_gpu_kernels() {
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(&dir).expect("cannot read the source tree") {
             let path = entry.expect("cannot read a source entry").path();
+
             if path.is_dir() {
                 pending.push(path);
             } else if path.extension().is_some_and(|ext| ext == "cuh") {
@@ -576,12 +586,14 @@ fn compile_gpu_kernels() {
         println!("cargo:rerun-if-changed={}", source.display());
 
         for (pairing, defines) in pairings {
+            // `OUT_DIR/<path>.<pairing>.fatbin`, its directory created first.
             let fatbin = out
                 .join(source.strip_prefix("src").expect("CUDA source outside src"))
                 .with_extension(format!("{pairing}.fatbin"));
             fs::create_dir_all(fatbin.parent().expect("fatbin has no directory"))
                 .expect("cannot create the fatbin directory");
 
+            // `nvcc --fatbin` with the targets, build-time constants and scalar defines.
             let status = Command::new(&nvcc)
                 .args(["--fatbin", "-O3", "-std=c++17", "-lineinfo", "-Isrc"])
                 .args(gencode.iter().flat_map(|code| ["-gencode", code.as_str()]))

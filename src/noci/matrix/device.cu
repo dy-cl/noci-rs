@@ -25,19 +25,23 @@
 /// Threads per warp.
 #define WARP 32
 
-/// @brief Sum one value per thread of the block in a fixed order.
+/// @brief Sum one value per thread of the block in a fixed tree, `\sum_{i < THREADS} v_i`.
+///
 /// @param value This thread's value.
 /// @param shared Block-shared buffer of `THREADS` entries.
 /// @return The block sum, in thread zero.
 __device__ T reduce(T value, T *shared) {
     shared[threadIdx.x] = value;
     __syncthreads();
+
+    // Halve the active threads each step, every thread waiting for the step to finish.
     for (int stride = THREADS / 2; stride > 0; stride /= 2) {
         if (threadIdx.x < stride) {
             shared[threadIdx.x] += shared[threadIdx.x + stride];
         }
         __syncthreads();
     }
+
     return shared[0];
 }
 
@@ -45,6 +49,7 @@ __device__ T reduce(T value, T *shared) {
 /// GPU-evaluated reference pairs. As `calculate_fs_pairs_wicks` does, each block first evaluates
 /// the bra's factor row over the distinct ket spin strings once, then combines every Wick-routed
 /// ket from its alpha and beta factors; kets that `route` sends to the orthogonal rules use those.
+///
 /// @param pairs Location of each ordered reference pair's combinations, `nref x nref`.
 /// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
@@ -90,11 +95,16 @@ extern "C" __global__ void contract_fock_rows(
     // Shared memory holds no type with a constructor, so the buffer is raw storage for `T`.
     __shared__ alignas(T) unsigned char storage[THREADS * sizeof(T)];
     T *shared = reinterpret_cast<T *>(storage);
+
+    // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
     WickScratch w = wick_scratch(
         scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
+
+    // This block's factor row, `(S_\sigma, F_\sigma)` of every distinct ket spin string.
     T *row = factors + blockIdx.x * 2 * nstring;
 
+    // Each block takes bra rows `l` in a fixed stride of the grid.
     for (unsigned long long l = blockIdx.x; l < nleft; l += gridDim.x) {
         const DeviceDeterminant bra = left[l];
 
@@ -103,11 +113,14 @@ extern "C" __global__ void contract_fock_rows(
         // orthogonal rules instead.
         bool orthonormal = parents[bra.parent].fock;
         const DeviceSpinString bras[2] = {spin_string(bra, 0), spin_string(bra, 1)};
+
         for (unsigned long long j = threadIdx.x; j < nstring; j += THREADS) {
             const DeviceSpinString &string = strings[j];
             if (string.parent == bra.parent && orthonormal) {
                 continue;
             }
+
+            // Alpha strings come first, then beta.
             const DeviceWicksPair &pair = pairs[bra.parent * nref + string.parent];
             int s = j < nalpha ? 0 : 1;
             xw_spin_factor(
@@ -119,6 +132,8 @@ extern "C" __global__ void contract_fock_rows(
         T sum = 0.0;
         for (unsigned long long r = threadIdx.x; r < nright; r += THREADS) {
             const DeviceDeterminant ket = right[r];
+
+            // `F_{lr}` and `S_{lr}` by the engine `route` chooses.
             T f, s;
             switch (route(bra, ket, 1, orthonormal)) {
                 case RouteZero:
@@ -135,13 +150,18 @@ extern "C" __global__ void contract_fock_rows(
                     break;
                 }
             }
+
+            // `(F_{lr} - shift S_{lr}) c_r`.
             sum = multiply_add(f - shift * s, c[r], sum);
         }
 
+        // `y_l` as the block sum of the threads' shares, written by thread zero.
         T total = reduce(sum, shared);
         if (threadIdx.x == 0) {
             y[l] = total;
         }
+
+        // Every thread is done with this bra's factor row and `shared` before the next bra.
         __syncthreads();
     }
 }
@@ -149,6 +169,7 @@ extern "C" __global__ void contract_fock_rows(
 /// @brief Contract Hamiltonian and overlap rows, `v_l = \sum_r H_{lr} c_r` and
 /// `s_l = \sum_r S_{lr} c_r`, over the GPU-evaluated reference pairs. Each warp contracts bra rows
 /// in a fixed stride of the grid, its lanes taking the kets in a fixed stride.
+///
 /// @param pairs Location of each ordered reference pair's combinations, `nref x nref`.
 /// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
@@ -183,10 +204,12 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
     T *v,
     T *s
 ) {
+    // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
     WickScratch w = wick_scratch(
         scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
+    // Each warp takes bra rows `l` in a fixed stride of the grid.
     unsigned long long warp = thread / WARP;
     unsigned long long nwarp = (unsigned long long)gridDim.x * THREADS / WARP;
     unsigned int lane = threadIdx.x % WARP;
@@ -200,6 +223,8 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
         T ssum = 0.0;
         for (unsigned long long r = lane; r < nright; r += WARP) {
             const DeviceDeterminant ket = right[r];
+
+            // `H_{lr}` and `S_{lr}` by the engine `route` chooses.
             T h, o;
             switch (route(bra, ket, 2, orthonormal)) {
                 case RouteZero:
@@ -214,6 +239,8 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
                     break;
                 }
             }
+
+            // `H_{lr} c_r` and `S_{lr} c_r`.
             hsum = multiply_add(h, c[r], hsum);
             ssum = multiply_add(o, c[r], ssum);
         }
@@ -223,6 +250,8 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
             hsum += shuffle_down(hsum, offset);
             ssum += shuffle_down(ssum, offset);
         }
+
+        // Lane zero writes `v_l` and `s_l`.
         if (lane == 0) {
             v[l] = hsum;
             s[l] = ssum;
@@ -237,11 +266,11 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
 /// caller's order, where its elements are written and which decides the diagonal. Each pair takes
 /// the engine `route` chooses. Threads take pairs in a fixed stride of the grid, each with its own
 /// scratch slice.
-/// @param pairs Location of each ordered reference pair's combinations, or null without the Wick
-/// intermediates on the GPU.
-/// @param combinations Wick intermediates of every combination, or null.
+///
+/// @param pairs Location of each ordered reference pair's combinations, `nref x nref`.
+/// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
-/// @param slab Device slab of `DeviceWicks`, or null.
+/// @param slab Device slab of `DeviceWicks`.
 /// @param parents Orthogonal integrals record of each parent.
 /// @param integrals Device array of `DeviceOrthogonal`.
 /// @param scratch Scratch of every thread of the grid.
@@ -278,9 +307,13 @@ extern "C" __global__ void build_hamiltonian_overlap_block(
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
-    WickScratch w = wick_scratch(
-        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
+    // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
+    WickScratch w = wick_scratch(
+        scratch, thread, nthread, (int)lmax);
+
+    // Grid-stride loop over pairs `k = l \cdot nright + r`, written at the caller's position and
+    // skipping those below the diagonal of a symmetric block.
     for (unsigned long long k = thread; k < nleft * nright; k += nthread) {
         unsigned long long l = k / nright;
         unsigned long long r = k % nright;
@@ -291,6 +324,8 @@ extern "C" __global__ void build_hamiltonian_overlap_block(
 
         const DeviceDeterminant bra = left[l];
         const DeviceDeterminant ket = right[r];
+
+        // `H_{lr}` and `S_{lr}` by the engine `route` chooses, zero when it rules the pair out.
         T hk = 0.0;
         T sk = 0.0;
         switch (route(bra, ket, 2, parents[bra.parent].hamiltonian)) {
@@ -305,6 +340,7 @@ extern "C" __global__ void build_hamiltonian_overlap_block(
                 break;
             }
         }
+
         h[at] = hk;
         s[at] = sk;
     }

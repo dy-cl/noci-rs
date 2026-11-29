@@ -132,6 +132,8 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
             }
             None => None,
         };
+
+        // Fock rows `\sum_j F_{ij} c_j` for every `i` in `left`.
         let fock_rows = |left: &[NOCIIndex]| -> Vec<T> {
             #[cfg(feature = "gpu")]
             if let Some(device) = device.as_ref() {
@@ -139,6 +141,7 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
                     .contract_fock_rows(data, left, selected_space, coeffs, op.shift)
                     .expect("GPU Fock rows failed");
             }
+
             contract_noci_rows(data, &op, left, selected_space, coeffs, fock_row)
         };
 
@@ -161,6 +164,7 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
                     .expect("GPU Hamiltonian rows failed");
                 return v.into_iter().zip(s).collect();
             }
+
             contract_noci_rows(
                 data,
                 &HamiltonianOverlap,

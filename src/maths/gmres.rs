@@ -259,145 +259,6 @@ pub enum GMRESPrint {
     Hylleraas,
 }
 
-/// Print the GMRES iteration table header.
-/// # Arguments:
-/// - `print`: Table layout.
-/// # Returns:
-/// - `()`: Prints the GMRES iteration header to standard output.
-fn print_gmres_header(print: GMRESPrint) {
-    println!();
-    println!("  GMRES solve");
-    if print == GMRESPrint::Hylleraas {
-        println!("  {}", "-".repeat(148));
-        println!(
-            "  {:>8} {:>8} {:>16} {:>16} {:>18} {:>18} {:>16} {:>16}",
-            "restart",
-            "iter",
-            "Res (est.)",
-            "Res (true)",
-            "E2 (Hyl)",
-            "dE (Hyl-Proj)",
-            "Apply / s",
-            "Elapsed / s"
-        );
-    } else {
-        println!("  {}", "-".repeat(110));
-        println!(
-            "  {:>8} {:>8} {:>16} {:>16} {:>16} {:>16}",
-            "restart", "iter", "Res (est.)", "Res (true)", "Apply / s", "Elapsed / s"
-        );
-    }
-}
-
-/// Print a single GMRES iteration summary line.
-/// # Arguments:
-/// - `print`: Table layout.
-/// - `restart_id`: GMRES restart cycle index.
-/// - `iter`: Total GMRES iteration index.
-/// - `residual_est`: Arnoldi/Givens residual estimate for the current Krylov solve.
-/// - `apply_secs`: Time spent applying the matrix-free operator on this iteration.
-/// - `elapsed_secs`: Total elapsed GMRES wall time.
-/// # Returns:
-/// - `()`: Prints the GMRES iteration summary to standard output.
-fn print_gmres_iteration(
-    print: GMRESPrint,
-    restart_id: usize,
-    iter: usize,
-    residual_est: f64,
-    apply_secs: f64,
-    elapsed_secs: f64,
-) {
-    if print == GMRESPrint::Hylleraas {
-        println!(
-            "  {:>8} {:>8} {:>16.8e} {:>16} {:>18} {:>18} {:>16.6} {:>16.6}",
-            restart_id, iter, residual_est, "-", "-", "-", apply_secs, elapsed_secs
-        );
-    } else {
-        println!(
-            "  {:>8} {:>8} {:>16.8e} {:>16} {:>16.6} {:>16.6}",
-            restart_id, iter, residual_est, "-", apply_secs, elapsed_secs
-        );
-    }
-}
-
-/// Print a single GMRES restart summary line using the true residual, with the Hylleraas
-/// functional of the solution in the `Hylleraas` layout.
-/// # Arguments:
-/// - `space`: Vector space of the solve.
-/// - `print`: Table layout.
-/// - `restart_id`: GMRES restart cycle index.
-/// - `iter`: Total GMRES iteration index after the restart.
-/// - `system`: Right-hand side `b`, solution `x` and its true residual `r = b - A x`.
-/// - `rms`: Square-root of the vector length.
-/// - `elapsed_secs`: Total elapsed GMRES wall time.
-/// # Returns:
-/// - `()`: Prints the GMRES restart summary to standard output.
-fn print_gmres_restart_summary<S, T>(
-    space: &S,
-    print: GMRESPrint,
-    restart_id: usize,
-    iter: usize,
-    system: (&S::Vector, &S::Vector, &S::Vector),
-    rms: f64,
-    elapsed_secs: f64,
-) where
-    S: KrylovSpace<T>,
-    T: NOCIScalar + Into<Complex64>,
-{
-    let (b, x, r) = system;
-    let residual_true = space.vector_norm(r) / rms;
-    match print {
-        GMRESPrint::Silent => {}
-        GMRESPrint::Residual => println!(
-            "  {:>8} {:>8} {:>16} {:>16.8e} {:>16} {:>16.6}",
-            restart_id, iter, "-", residual_true, "-", elapsed_secs
-        ),
-        GMRESPrint::Hylleraas => {
-            // `E_{2,\text{Hyl}} = -\Re(b^\dagger x) - \Re(x^\dagger r)`; the residual term is the
-            // difference from the projected second-order energy.
-            let b_dot_x: Complex64 = space.inner_product(b, x).into();
-            let x_dot_r: Complex64 = space.inner_product(x, r).into();
-            let delta_hyl_proj = -x_dot_r.re;
-            println!(
-                "  {:>8} {:>8} {:>16} {:>16.8e} {:>18.10e} {:>18.10e} {:>16} {:>16.6}",
-                restart_id,
-                iter,
-                "-",
-                residual_true,
-                -b_dot_x.re + delta_hyl_proj,
-                delta_hyl_proj,
-                "-",
-                elapsed_secs
-            );
-        }
-    }
-}
-
-/// Build the true residual `b - A x`.
-/// # Arguments:
-/// - `space`: Vector space of the solve.
-/// - `apply`: Matrix-vector product callback.
-/// - `b`: Right-hand side vector.
-/// - `x`: Current solution vector.
-/// # Returns:
-/// - `S::Vector`: True residual vector.
-fn true_residual<S, F, T>(
-    space: &S,
-    apply: &mut F,
-    b: &S::Vector,
-    x: &S::Vector,
-) -> S::Vector
-where
-    S: KrylovSpace<T>,
-    F: FnMut(&S::Vector) -> S::Vector,
-    T: NOCIScalar,
-{
-    let mut r = apply(x);
-    space.scale(T::from_real(-1.0), &mut r);
-    space.scaled_add(T::from_real(1.0), b, &mut r);
-    r
-}
-
 impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
     type Vector = Array1<T>;
     type Basis = Vec<Array1<T>>;
@@ -441,7 +302,8 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
         v.clone()
     }
 
-    /// Conjugated inner product `x^\dagger y`, summing fixed chunks in parallel and the chunk sums in order.
+    /// Conjugated inner product `x^\dagger y`, summing fixed chunks in parallel and the chunk
+    /// sums in order.
     /// # Arguments:
     /// - `self`: Vector space.
     /// - `x`: Left vector.
@@ -544,17 +406,19 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
     ) -> Vec<Array1<T>> {
         let mut q = Vec::with_capacity(capacity);
         q.push(r.mapv(|ri| ri / T::from_real(beta)));
+
         q
     }
 
-    /// Normalise an orthogonalised Arnoldi vector and append it to the basis.
+    /// Normalise an orthogonalised Arnoldi vector and append it to the basis,
+    /// `q_{k+1} = w / \lVert w\rVert`.
     /// # Arguments:
     /// - `self`: Vector space.
     /// - `q`: Arnoldi basis.
     /// - `w`: Orthogonalised Arnoldi vector.
     /// - `norm`: Norm of `w`.
     /// # Returns:
-    /// - `()`: Appends `w / norm` to `q`.
+    /// - `()`: Appends `q_{k+1}` to `q`.
     fn extend(
         &self,
         q: &mut Vec<Array1<T>>,
@@ -585,7 +449,9 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
         precondition(&q[k])
     }
 
-    /// Orthogonalise an Arnoldi vector against the first `k + 1` basis vectors by classical Gram-Schmidt applied twice; each pass is one sweep for every product and one for the update.
+    /// Orthogonalise an Arnoldi vector against the first `k + 1` basis vectors by classical
+    /// Gram-Schmidt applied twice, `h = Q^\dagger w`, `w \leftarrow w - Q h`; each pass is one
+    /// sweep for every product and one for the update.
     /// # Arguments:
     /// - `self`: Vector space.
     /// - `q`: Arnoldi basis.
@@ -638,6 +504,7 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
                     }
                 });
 
+            // Accumulate this pass into the Hessenberg column, `h \leftarrow h + h^{\text{pass}}`.
             for (hj, &pass) in h.iter_mut().zip(&hk) {
                 *hj += pass;
             }
@@ -646,7 +513,8 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
         h
     }
 
-    /// Combine basis vectors, `u = \sum_j y_j q_j`; each fixed chunk of `u` accumulates the same chunk of every basis vector.
+    /// Combine basis vectors, `u = \sum_j y_j q_j`; each fixed chunk of `u` accumulates the same
+    /// chunk of every basis vector.
     /// # Arguments:
     /// - `self`: Vector space.
     /// - `q`: Arnoldi basis.
@@ -660,6 +528,7 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
         y: &[T],
         n: usize,
     ) -> Array1<T> {
+        // `u_c = \sum_j y_j q_{j,c}` for every fixed chunk `c`, chunks in parallel.
         let mut u = Array1::from_elem(n, T::from_real(0.0));
         u.axis_chunks_iter_mut(Axis(0), CHUNK)
             .into_par_iter()
@@ -670,8 +539,151 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
                     uc.scaled_add(yj, &qj.slice(s![start..start + uc.len()]));
                 }
             });
+
         u
     }
+}
+
+/// Print the GMRES iteration table header.
+/// # Arguments:
+/// - `print`: Table layout.
+/// # Returns:
+/// - `()`: Prints the GMRES iteration header to standard output.
+fn print_gmres_header(print: GMRESPrint) {
+    println!();
+    println!("  GMRES solve");
+    if print == GMRESPrint::Hylleraas {
+        println!("  {}", "-".repeat(148));
+        println!(
+            "  {:>8} {:>8} {:>16} {:>16} {:>18} {:>18} {:>16} {:>16}",
+            "restart",
+            "iter",
+            "Res (est.)",
+            "Res (true)",
+            "E2 (Hyl)",
+            "dE (Hyl-Proj)",
+            "Apply / s",
+            "Elapsed / s"
+        );
+    } else {
+        println!("  {}", "-".repeat(110));
+        println!(
+            "  {:>8} {:>8} {:>16} {:>16} {:>16} {:>16}",
+            "restart", "iter", "Res (est.)", "Res (true)", "Apply / s", "Elapsed / s"
+        );
+    }
+}
+
+/// Print a single GMRES iteration summary line.
+/// # Arguments:
+/// - `print`: Table layout.
+/// - `restart_id`: GMRES restart cycle index.
+/// - `iter`: Total GMRES iteration index.
+/// - `residual_est`: Arnoldi/Givens residual estimate for the current Krylov solve.
+/// - `apply_secs`: Time spent applying the matrix-free operator on this iteration.
+/// - `elapsed_secs`: Total elapsed GMRES wall time.
+/// # Returns:
+/// - `()`: Prints the GMRES iteration summary to standard output.
+fn print_gmres_iteration(
+    print: GMRESPrint,
+    restart_id: usize,
+    iter: usize,
+    residual_est: f64,
+    apply_secs: f64,
+    elapsed_secs: f64,
+) {
+    if print == GMRESPrint::Hylleraas {
+        println!(
+            "  {:>8} {:>8} {:>16.8e} {:>16} {:>18} {:>18} {:>16.6} {:>16.6}",
+            restart_id, iter, residual_est, "-", "-", "-", apply_secs, elapsed_secs
+        );
+    } else {
+        println!(
+            "  {:>8} {:>8} {:>16.8e} {:>16} {:>16.6} {:>16.6}",
+            restart_id, iter, residual_est, "-", apply_secs, elapsed_secs
+        );
+    }
+}
+
+/// Print a single GMRES restart summary line using the true residual, with the Hylleraas
+/// functional of the solution in the `Hylleraas` layout.
+/// # Arguments:
+/// - `space`: Vector space of the solve.
+/// - `print`: Table layout.
+/// - `restart_id`: GMRES restart cycle index.
+/// - `iter`: Total GMRES iteration index after the restart.
+/// - `system`: Right-hand side `b`, solution `x` and its true residual `r = b - A x`.
+/// - `rms`: Square-root of the vector length.
+/// - `elapsed_secs`: Total elapsed GMRES wall time.
+/// # Returns:
+/// - `()`: Prints the GMRES restart summary to standard output.
+fn print_gmres_restart_summary<S, T>(
+    space: &S,
+    print: GMRESPrint,
+    restart_id: usize,
+    iter: usize,
+    system: (&S::Vector, &S::Vector, &S::Vector),
+    rms: f64,
+    elapsed_secs: f64,
+) where
+    S: KrylovSpace<T>,
+    T: NOCIScalar + Into<Complex64>,
+{
+    let (b, x, r) = system;
+    let residual_true = space.vector_norm(r) / rms;
+
+    match print {
+        GMRESPrint::Silent => {}
+        GMRESPrint::Residual => println!(
+            "  {:>8} {:>8} {:>16} {:>16.8e} {:>16} {:>16.6}",
+            restart_id, iter, "-", residual_true, "-", elapsed_secs
+        ),
+        GMRESPrint::Hylleraas => {
+            // `E_{2,\text{Hyl}} = -\Re(b^\dagger x) - \Re(x^\dagger r)`; the residual term is the
+            // difference from the projected second-order energy.
+            let b_dot_x: Complex64 = space.inner_product(b, x).into();
+            let x_dot_r: Complex64 = space.inner_product(x, r).into();
+            let delta_hyl_proj = -x_dot_r.re;
+            println!(
+                "  {:>8} {:>8} {:>16} {:>16.8e} {:>18.10e} {:>18.10e} {:>16} {:>16.6}",
+                restart_id,
+                iter,
+                "-",
+                residual_true,
+                -b_dot_x.re + delta_hyl_proj,
+                delta_hyl_proj,
+                "-",
+                elapsed_secs
+            );
+        }
+    }
+}
+
+/// Build the true residual `b - A x`.
+/// # Arguments:
+/// - `space`: Vector space of the solve.
+/// - `apply`: Matrix-vector product callback.
+/// - `b`: Right-hand side vector.
+/// - `x`: Current solution vector.
+/// # Returns:
+/// - `S::Vector`: True residual vector.
+fn true_residual<S, F, T>(
+    space: &S,
+    apply: &mut F,
+    b: &S::Vector,
+    x: &S::Vector,
+) -> S::Vector
+where
+    S: KrylovSpace<T>,
+    F: FnMut(&S::Vector) -> S::Vector,
+    T: NOCIScalar,
+{
+    // `r = b - A x`, formed in place as `r = -(A x) + b`.
+    let mut r = apply(x);
+    space.scale(T::from_real(-1.0), &mut r);
+    space.scaled_add(T::from_real(1.0), b, &mut r);
+
+    r
 }
 
 /// Apply all previous Givens rotations to the current Hessenberg column.
@@ -758,7 +770,8 @@ fn apply_current_givens<T: NOCIScalar>(
 /// - `tol`: Residual RMS tolerance.
 /// - `print`: Table layout of each printed Arnoldi iteration.
 /// # Returns:
-/// - `ArnoldiCycle`: Krylov basis, Hessenberg matrix, rotated residual vector, and final inner iteration count.
+/// - `ArnoldiCycle`: Krylov basis, Hessenberg matrix, rotated residual vector, and final inner
+///   iteration count.
 fn run_arnoldi_cycle<S, F, P, T>(
     space: &S,
     apply: &mut F,
@@ -774,9 +787,11 @@ where
     P: Fn(&S::Vector) -> S::Vector,
     T: NOCIScalar + Into<Complex64>,
 {
+    // Start the basis with `q_0 = r / \beta`, `\beta = \lVert r\rVert`.
     let beta = space.vector_norm(rtrue);
     let mut q = space.basis(rtrue, beta, params.inner_max + 1);
 
+    // Rotated Hessenberg matrix, Givens rotations and rotated right-hand side `g = \beta e_1`.
     let mut h_rot =
         Array2::<T>::from_elem((params.inner_max + 1, params.inner_max), T::from_real(0.0));
     let mut cs = vec![0.0; params.inner_max];
@@ -835,6 +850,7 @@ where
             break;
         }
     }
+
     ArnoldiCycle {
         q,
         h: h_rot,
@@ -870,6 +886,7 @@ fn update_solution<S, P, T>(
         return;
     }
 
+    // `x \leftarrow x + M^{-1} u` with `u = \sum_j y_j q_j`, preconditioning once by linearity.
     let u = space.combine(q, y.as_slice().expect("coefficients are contiguous"), n);
     let correction = precondition(&u);
     space.scaled_add(T::from_real(1.0), &correction, x);
@@ -943,6 +960,8 @@ where
     let gmres_start = Instant::now();
     let (b, x0) = system;
     let n = space.length(b);
+
+    // Start from the guess, or from zero without one.
     let mut x = match x0 {
         Some(x0) => space.copy(x0),
         None => space.zeros(n),

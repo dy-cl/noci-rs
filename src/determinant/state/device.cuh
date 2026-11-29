@@ -33,12 +33,16 @@ struct DeviceSpinString {
 /// @param s `0` for alpha, `1` for beta.
 /// @return The spin string with its parent and excitation phase.
 __device__ DeviceSpinString spin_string(const DeviceDeterminant &determinant, int s) {
+    // Copy spin `s`'s occupation words.
     DeviceSpinString string;
     for (int k = 0; k < WORDS; ++k) {
         string.occupation[k] = determinant.occupation[s][k];
     }
+
+    // The parent is shared by both spins; the phase is spin `s`'s own.
     string.parent = determinant.parent;
     string.phase = determinant.phase[s];
+
     return string;
 }
 
@@ -47,14 +51,18 @@ __device__ DeviceSpinString spin_string(const DeviceDeterminant &determinant, in
 /// @param p Orbital.
 /// @return The number of set orbitals `q < p`.
 __device__ int count_below(const unsigned long long *bits, int p) {
+    // Count every set bit of the words wholly below `p`.
     int full = p >> 6;
     int count = 0;
     for (int k = 0; k < full; ++k) {
         count += __popcll(bits[k]);
     }
+
+    // Add the set bits of `p`'s own word below bit `p % 64`.
     if ((p & 63) != 0) {
         count += __popcll(bits[full] & ((1ULL << (p & 63)) - 1));
     }
+
     return count;
 }
 
@@ -64,6 +72,7 @@ __device__ int count_below(const unsigned long long *bits, int p) {
 /// @param max Largest number of orbitals to write.
 /// @return The number of set orbitals, which may exceed `max`.
 __device__ int ones(const unsigned long long *bits, int *out, int max) {
+    // Peel the lowest set bit of each word in turn; keep counting past `max`.
     int count = 0;
     for (int k = 0; k < WORDS; ++k) {
         unsigned long long word = bits[k];
@@ -75,6 +84,7 @@ __device__ int ones(const unsigned long long *bits, int *out, int max) {
             word &= word - 1;
         }
     }
+
     return count;
 }
 
@@ -94,17 +104,21 @@ __device__ double excitation_phase_bits(
     const int *particles,
     int nparticle
 ) {
+    // Work on a copy of the occupation that is updated as operators act.
     unsigned long long occ[WORDS];
     for (int k = 0; k < WORDS; ++k) {
         occ[k] = occupation[k];
     }
 
+    // Annihilate holes from the highest down: each passes the occupied orbitals below it.
     int odd = 0;
     for (int h = nhole - 1; h >= 0; --h) {
         int i = holes[h];
         odd ^= count_below(occ, i) & 1;
         occ[i >> 6] &= ~(1ULL << (i & 63));
     }
+
+    // Create particles from the lowest up, each passing the occupied orbitals below it.
     for (int k = 0; k < nparticle; ++k) {
         int a = particles[k];
         odd ^= count_below(occ, a) & 1;

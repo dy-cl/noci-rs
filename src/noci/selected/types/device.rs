@@ -1,5 +1,6 @@
 // noci/selected/types/device.rs
-//! GPU counterparts of `PT2Projection` and `Preconditioner` in `types.rs`, in the Krylov scalar `R`.
+//! GPU counterparts of `PT2Projection` and `Preconditioner` in `types.rs`, in the Krylov scalar
+//! `R`.
 
 // External crate imports.
 use cudarc::driver::CudaSlice;
@@ -57,6 +58,8 @@ impl<R: NOCIScalar> DevicePT2Projection<R> {
     /// - `p`: Projection contractions in the Krylov scalar.
     /// # Returns:
     /// - `DevicePT2Projection<R>`: The contractions on the GPU.
+    /// # Panics
+    /// - If a contraction is not contiguous or the copy to the GPU fails.
     pub(in crate::noci::selected) fn new(
         space: &DeviceKrylov<R>,
         p: &PT2Projection<R>,
@@ -78,10 +81,13 @@ impl<R: NOCIScalar> DevicePreconditioner<R> {
     /// - `p`: Preconditioner in the Krylov scalar.
     /// # Returns:
     /// - `DevicePreconditioner<R>`: The preconditioner on the GPU.
+    /// # Panics
+    /// - If a vector is not contiguous or the copy to the GPU fails.
     pub(in crate::noci::selected) fn new(
         space: &DeviceKrylov<R>,
         p: &Preconditioner<R>,
     ) -> Self {
+        // Copy each vector to the GPU; the core elements stay on the host.
         let upload = |v: &Array1<R>| space.upload(v.as_slice().expect("contiguous preconditioner"));
 
         Self {
@@ -105,12 +111,13 @@ impl<R: NOCIScalar> DevicePreconditioner<R> {
     /// - `space`: GPU vector space.
     /// - `v`: Vector to precondition.
     /// # Returns:
-    /// - `CudaSlice<R::Device>`: Approximate action of `(M^Omega)^{-1} v`.
+    /// - `CudaSlice<R::Device>`: Approximate action of `(M^\Omega)^{-1} v`.
     pub(in crate::noci::selected) fn apply(
         &self,
         space: &DeviceKrylov<R>,
         v: &CudaSlice<R::Device>,
     ) -> CudaSlice<R::Device> {
+        // Diagonal part `y = D^{-1} v`, all of it when the correction is unsafe.
         let mut y = space.multiply(&self.dinv, v);
 
         if !self.active {
@@ -118,14 +125,18 @@ impl<R: NOCIScalar> DevicePreconditioner<R> {
         }
 
         // `(D + U V^T)^{-1}v = D^{-1}v - D^{-1}U C^{-1}V^T D^{-1}v`.
+        // `t = V^T y` with `y = D^{-1} v`.
         let t0 = space.dot(&self.v0, &y);
         let t1 = space.dot(&self.v1, &y);
 
+        // `c = C^{-1} t` with the inverse Woodbury core `W = C^{-1}`.
         let c0 = self.w00 * t0 + self.w01 * t1;
         let c1 = self.w10 * t0 + self.w11 * t1;
 
+        // `y \leftarrow y - Z c` with `Z = D^{-1} U`.
         space.scaled_add(-c0, &self.z0, &mut y);
         space.scaled_add(-c1, &self.z1, &mut y);
+
         y
     }
 }

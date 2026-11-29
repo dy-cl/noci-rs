@@ -1,7 +1,8 @@
 // noci/factorise/onebody/device.cu
 // CUDA kernels of `DeviceOneBody` in `device.rs`, the GPU counterpart of `OneBodyFactorisation` in
-// `onebody.rs`. `build/build.rs` compiles this file to a fatbin, and every kernel has C linkage so the
-// host looks it up by name. Parameters carry the names of the `device.rs` fields passed to them.
+// `onebody.rs`. `build/build.rs` compiles this file to a fatbin, and every kernel has C linkage so
+// the host looks it up by name. Parameters carry the names of the `device.rs` fields passed to
+// them.
 //
 // The spin-factorised one-body operator acts on a determinant vector parent pair by parent pair.
 // For a factorised pair, with the first spin's tables `F_1`, `S_1` and the second spin's `F_2`,
@@ -11,9 +12,9 @@
 //                       + T^S_{t_1 s_2} (F_{2, t_2 s_2} + \lambda S_{2, t_2 s_2}),
 // where `D` holds the source amplitudes at their spin strings. A transient pair regenerates its
 // tables on every application with `build_spin_one_body_factor_rows`, from the Wick intermediates
-// of `elements/nonorthogonalwicks/eval/device.cuh`. Same-parent pairs of an orthonormal parent apply
-// tabulated Slater-Condon couplings instead. `one_body_diagonals` evaluates the diagonal pairs
-// `(I, I)` by the general pair dispatch, as the host's `one_body_diagonals` does.
+// of `elements/nonorthogonalwicks/eval/device.cuh`. Same-parent pairs of an orthonormal parent
+// apply tabulated Slater-Condon couplings instead. `one_body_diagonals` evaluates the diagonal
+// pairs `(I, I)` by the general pair dispatch, as the host's `one_body_diagonals` does.
 //
 // Factor tables and Slater-Condon couplings are in the chemistry scalar `T`; the vectors, the
 // overlap shift `\lambda` and the first contractions are in the Krylov scalar `R`.
@@ -63,20 +64,25 @@ extern "C" __global__ void apply_one_body_factorised_first(
     R *first_f,
     R *first_s
 ) {
+    // One thread per element `(t_1, s_2)` of `T^F` and `T^S`.
     unsigned long long idx = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (idx >= n_t1 * n_s2) {
         return;
     }
 
+    // Only this worker's rows `t_1 mod nworker = worker` are formed.
     unsigned long long t1 = idx / n_s2;
     unsigned long long s2 = idx % n_s2;
     if (t1 % nworker != worker) {
         return;
     }
+
+    // Rows `F_{1, t_1 \cdot}` and `S_{1, t_1 \cdot}` of the first-spin tables.
     const T *f1row = f1 + t1 * n_s1;
     const T *s1row = s1 + t1 * n_s1;
 
-    // Sum the first-spin factors over the sources of second-spin string `s_2`.
+    // `T^F_{t_1 s_2} = \sum_{s_1} F_{1, t_1 s_1} D_{s_1 s_2}` and likewise `T^S`, summed over the
+    // sources of second-spin string `s_2`.
     R af = 0.0;
     R as = 0.0;
     for (unsigned long long k = offsets[s2]; k < offsets[s2 + 1]; ++k) {
@@ -85,6 +91,7 @@ extern "C" __global__ void apply_one_body_factorised_first(
         as += s1row[first[k]] * xe;
     }
 
+    // Write the elements of `T^F` and `T^S`.
     first_f[idx] = af;
     first_s[idx] = as;
 }
@@ -92,7 +99,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
 /// @brief Second contraction of a factorised parent pair, accumulated into the target vector.
 ///
 /// One warp forms one target determinant `(t_1, t_2)` of this worker's rows:
-/// `y += \sum_{s_2} T^F_{t_1 s_2} S_{2, t_2 s_2} + T^S_{t_1 s_2} (F_{2, t_2 s_2} + \lambda S_{2, t_2 s_2})`.
+/// `y_{(t_1, t_2)} += \sum_{s_2} T^F_{t_1 s_2} S_{2, t_2 s_2}
+///     + T^S_{t_1 s_2} (F_{2, t_2 s_2} + \lambda S_{2, t_2 s_2})`.
 /// Each target appears once per pair, so no two warps write the same element.
 ///
 /// @param first_f First contraction `T^F`, row-major `n_t1 x n_s2`.
@@ -123,12 +131,14 @@ extern "C" __global__ void apply_one_body_factorised_second(
     R lambda,
     R *y
 ) {
+    // One warp per target, skipping targets outside this worker's rows.
     unsigned long long warp = (blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x) / WARP;
     unsigned int lane = threadIdx.x % WARP;
     if (warp >= ntarget || t1[warp] % nworker != worker) {
         return;
     }
 
+    // Rows `T^F_{t_1 \cdot}`, `T^S_{t_1 \cdot}`, `F_{2, t_2 \cdot}` and `S_{2, t_2 \cdot}`.
     const R *first_frow = first_f + t1[warp] * n_s2;
     const R *first_srow = first_s + t1[warp] * n_s2;
     const T *f2row = f2 + t2[warp] * n_s2;
@@ -145,6 +155,7 @@ extern "C" __global__ void apply_one_body_factorised_second(
         value += shuffle_down(value, offset);
     }
 
+    // Lane zero adds the target's element; each target appears once per pair.
     if (lane == 0) {
         y[targets[warp]] += value;
     }
@@ -188,6 +199,7 @@ extern "C" __global__ void apply_one_body_orthogonal(
     R lambda,
     R *y
 ) {
+    // One thread per target row `k`, skipping rows outside this worker's alpha strings.
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (k >= ntarget || alphas[k] % nworker != worker) {
         return;
@@ -204,6 +216,7 @@ extern "C" __global__ void apply_one_body_orthogonal(
         value += (same_f[j] + lambda * same_s[j]) * x[same_source[j]];
     }
 
+    // Each target appears once per pair, so the addition is race-free.
     y[targets[k]] += value;
 }
 
@@ -215,6 +228,7 @@ extern "C" __global__ void apply_one_body_orthogonal(
 /// `target_left` holds and the source otherwise; real factors are the same either way round.
 /// Threads take table entries in a fixed stride of the grid, each with its own scratch slice, and
 /// fill only the rows `t` with `t mod nworker = worker`.
+///
 /// @param pairs Location of each ordered reference pair's combinations.
 /// @param combinations Wick intermediates of every combination.
 /// @param slab Device slab of `DeviceWicks`.
@@ -251,9 +265,12 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
-    WickScratch w = wick_scratch(
-        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
+    // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
+    WickScratch w = wick_scratch(
+        scratch, thread, nthread, (int)lmax);
+
+    // Grid-stride loop over table entries `k = t \cdot nsource + s` of this worker's rows.
     for (unsigned long long k = thread; k < ntarget * nsource; k += nthread) {
         if ((k / nsource) % nworker != worker) {
             continue;
@@ -261,6 +278,8 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
 
         const DeviceSpinString &target = targets[k / nsource];
         const DeviceSpinString &source = sources[k % nsource];
+
+        // `S_{ts}` and `F_{ts}` with the bra of the ordered reference pair first.
         if (target_left) {
             xw_spin_factor(
                 pairs[pair], combinations, slab, target, source, s, w, &overlap[k], &fock[k]);
@@ -277,6 +296,7 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
 /// otherwise the Wick spin factors, `S = S_\alpha S_\beta` and `F = F_\alpha S_\beta + S_\alpha
 /// F_\beta`. Threads take determinants in a fixed stride of the grid, each with its own scratch
 /// slice.
+///
 /// @param pairs Location of each ordered reference pair's combinations, or null without the Wick
 /// intermediates on the GPU.
 /// @param combinations Wick intermediates of every combination, or null.
@@ -308,13 +328,18 @@ extern "C" __global__ void one_body_diagonals(
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
-    WickScratch w = wick_scratch(
-        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
+    // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
+    WickScratch w = wick_scratch(
+        scratch, thread, nthread, (int)lmax);
+
+    // Grid-stride loop over determinants `I`.
     for (unsigned long long k = thread; k < ndet; k += nthread) {
         const DeviceDeterminant det = dets[k];
         T f = 0.0;
         T s = 0.0;
+
+        // `F_{II}` and `S_{II}` by the engine the pair dispatch routes `(I, I)` to.
         switch (route(det, det, 1, parents[det.parent].fock)) {
             case RouteZero:
                 break;
@@ -322,6 +347,8 @@ extern "C" __global__ void one_body_diagonals(
                 xw_fock_orthogonal(parents[det.parent], integrals, det, det, &f, &s);
                 break;
             case RouteWicks: {
+                // Spin factors `S_\sigma` and `F_\sigma` of each spin, from the diagonal
+                // reference pair.
                 const DeviceWicksPair &pair = pairs[det.parent * nref + det.parent];
                 T factors[2][2];
                 for (int spin = 0; spin < 2; ++spin) {
@@ -330,11 +357,15 @@ extern "C" __global__ void one_body_diagonals(
                         pair, combinations, slab, string, string, spin, w, &factors[spin][0],
                         &factors[spin][1]);
                 }
+
+                // `S = S_\alpha S_\beta` and `F = F_\alpha S_\beta + S_\alpha F_\beta`.
                 s = factors[0][0] * factors[1][0];
                 f = factors[0][1] * factors[1][0] + factors[0][0] * factors[1][1];
                 break;
             }
         }
+
+        // `M_{II} = F_{II} + \lambda S_{II}`.
         m_diag[k] = f + lambda * s;
         s_diag[k] = s;
     }

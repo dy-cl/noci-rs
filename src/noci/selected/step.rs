@@ -323,6 +323,7 @@ where
         let data = NOCIData::new(post.ao, space, input, post.tol, wview);
         #[cfg(feature = "gpu")]
         let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
+
         noci_density(&data, selected_space, coeffs)
     };
     let (fa, fb) = time_call!(crate::timers::selected::add_build_generalised_fock, {
@@ -344,6 +345,7 @@ where
     let data = NOCIData::new(post.ao, space, input, post.tol, wview).withmocache(post.mocache);
     #[cfg(feature = "gpu")]
     let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
+
     let fock = FockData::new(&fock_mocache, &fa, &fb);
     let (mut projection, mut v_omega) =
         build_snoci_couplings(&data, &fock, selected_space, candidates, coeffs, e_noci);
@@ -477,6 +479,7 @@ where
         .map(|one_body| {
             let space = DeviceKrylov::<R>::new(&one_body.device);
             let projection = DevicePT2Projection::new(&space, &krylov_projection);
+
             (space, projection, one_body)
         });
 
@@ -493,8 +496,6 @@ where
             )
         });
 
-        // The GPU solve leaves the block early with its amplitudes.
-        #[cfg_attr(not(feature = "gpu"), allow(unused_labels))]
         // Start from the previous iteration's or geometry's amplitudes of this state and shift.
         let x0 = previous.continue_to(candidate_basis, slot, imag_shift, &rhs);
         let g = &opts.gmres;
@@ -507,11 +508,15 @@ where
         // The GPU solves the amplitude equation whenever it holds the operator.
         #[cfg(feature = "gpu")]
         let solved = device.as_ref().map(|(space, projection, one_body)| {
+            // The right-hand side, the initial guess and the preconditioner on the GPU.
             let b = space.upload(&rhs.to_vec());
             let x0 = x0.as_ref().map(|x0| space.upload(&x0.to_vec()));
             let prec = prec
                 .as_ref()
                 .map(|prec| DevicePreconditioner::new(space, prec));
+
+            // `M^\Omega(\epsilon) x` on this rank's GPU, summed over the ranks when there are
+            // several.
             let scratch = one_body_scratch
                 .as_mut()
                 .and_then(|scratch| scratch.device.as_mut())
@@ -541,6 +546,7 @@ where
                 }
             };
 
+            // GMRES on GPU vectors, with the Woodbury preconditioner or none.
             let result = time_call!(crate::timers::selected::add_gmres, {
                 if let Some(prec) = prec.as_ref() {
                     gmres(
@@ -567,6 +573,7 @@ where
                 }
             });
 
+            // The amplitudes return to the host for the energies and scores.
             GMRESResult {
                 x: Array1::from(space.download(&result.x)),
                 residual_rms: result.residual_rms,
@@ -577,9 +584,12 @@ where
         #[cfg(not(feature = "gpu"))]
         let solved = None;
 
+        // Otherwise GMRES runs on host vectors.
         let a = match solved {
             Some(a) => a,
             None => {
+                // `M^\Omega(\epsilon) x`, factorised or explicit, summed over the ranks when there
+                // are several.
                 let mut apply = |x: &Array1<R>| {
                     if let (Some(one_body), Some(scratch)) =
                         (one_body.as_ref(), one_body_scratch.as_mut())
@@ -618,6 +628,7 @@ where
                     }
                 };
 
+                // GMRES on host vectors, with the chosen preconditioner or none.
                 time_call!(crate::timers::selected::add_gmres, {
                     if let Some(prec) = prec.as_ref() {
                         gmres(
@@ -789,6 +800,7 @@ where
                 NOCIData::new(post.ao, &space, input, post.tol, wview).withmocache(post.mocache);
             #[cfg(feature = "gpu")]
             let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
+
             SNOCIBlocks::new(&data, &selected_space)
         };
 

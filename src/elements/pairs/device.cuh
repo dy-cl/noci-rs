@@ -28,16 +28,20 @@ enum Route {
 __device__ Route route(
     const DeviceDeterminant &bra, const DeviceDeterminant &ket, int rank, bool orthonormal
 ) {
+    // Determinants of different parents share no orthonormal frame.
     if (bra.parent != ket.parent) {
         return RouteWicks;
     }
 
+    // Count the occupation bits in which bra and ket differ, over both spins.
     int differing = 0;
     for (int s = 0; s < 2; ++s) {
         for (int k = 0; k < WORDS; ++k) {
             differing += __popcll(bra.occupation[s][k] ^ ket.occupation[s][k]);
         }
     }
+
+    // More than `2R` differing bits is beyond the reach of a rank-`R` operator.
     if (differing > 2 * rank) {
         return RouteZero;
     }

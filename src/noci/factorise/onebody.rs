@@ -149,8 +149,9 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Build `F^{QP}_{\bar a\bar b,ab}` spin factors for the current generalised Fock operator.
     /// Pairs in contraction form, same-parent or not, and the remaining same-parent orthonormal
     /// pairs need no Wick intermediates; every other pair uses Wick factor rows. With the `gpu`
-    /// feature, the factorisation is also uploaded to this rank's GPU, unless it has transient pairs
-    /// without the Wick intermediates there, falling back to the host when no GPU can take it.
+    /// feature, the factorisation is also uploaded to this rank's GPU, unless it has transient
+    /// pairs without the Wick intermediates there, falling back to the host when no GPU can take
+    /// it.
     /// # Arguments:
     /// - `data`: Shared NOCI data, with Wick intermediates when a pair needs factor rows.
     /// - `fock`: Current generalised-Fock data, already reflected in Wick intermediates.
@@ -249,6 +250,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                 }
                 None => None,
             };
+
             Self { device, ..one_body }
         };
 
@@ -260,6 +262,8 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `self`: Cached one-body factorisation.
     /// # Returns:
     /// - `OneBodyScratch<R>`: Empty reusable contraction buffers.
+    /// # Panics
+    /// - If the GPU buffers cannot be allocated.
     pub(crate) fn scratch<R: NOCIScalar>(&self) -> OneBodyScratch<R> {
         OneBodyScratch {
             first_f: Vec::new(),
@@ -343,6 +347,8 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `partition`: Worker index and worker count for first-stage target rows.
     /// # Returns:
     /// - `Array1<R>`: Partial or complete determinant-space result vector.
+    /// # Panics
+    /// - If `x` is not contiguous, or a GPU copy or product fails.
     pub(crate) fn apply_one_body<R>(
         &self,
         x: &Array1<R>,
@@ -357,13 +363,17 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     {
         #[cfg(feature = "gpu")]
         if let (Some(device), Some(scratch)) = (self.device.as_ref(), scratch.device.as_mut()) {
+            // Copy `x` to the GPU that holds the factorisation.
             let stream = &device.device.stream;
             let x = x.as_slice().expect("NOCI-PT2 vector must be contiguous.");
             let x = upload(stream, x).expect("failed to copy a vector to the GPU");
+
+            // `y = (F + \lambda S) x` there, copied back to the host.
             let y = device
                 .apply_one_body(data.device, &x, lambda, scratch, partition)
                 .expect("GPU one-body product failed");
             let y = download(stream, &y).expect("failed to copy a vector from the GPU");
+
             return Array1::from_vec(y);
         }
 
@@ -507,6 +517,8 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `lambda`: Scalar overlap shift in `F + \lambda S`.
     /// # Returns
     /// - `(Array1<T>, Array1<T>)`: Diagonal of `F + \lambda S` and diagonal of `S`.
+    /// # Panics
+    /// - If the GPU evaluation fails.
     pub(crate) fn one_body_diagonals(
         &self,
         data: &NOCIData<'_, T>,
@@ -526,6 +538,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             let (m_diag, s_diag) = device
                 .one_body_diagonals(data, lambda)
                 .expect("GPU one-body diagonals failed");
+
             return (Array1::from_vec(m_diag), Array1::from_vec(s_diag));
         }
 

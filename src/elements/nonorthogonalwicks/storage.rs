@@ -73,12 +73,15 @@ impl<T: NOCIScalar> WicksShared<T> {
     /// - `()`: Makes or refreshes the device copy.
     #[cfg(feature = "gpu")]
     pub(crate) fn update_device(&mut self) {
+        // Refresh an existing copy, or make the first.
         let result = match self.device.as_mut() {
             Some(device) => device.update_wicks_fock(&self.view),
             None => DeviceWicks::new(&self.view).map(|device| {
                 self.device = Some(device);
             }),
         };
+
+        // Any driver error drops the copy so every later step stays on the host.
         if let Err(e) = result {
             println!("  GPU unavailable for the Wick intermediates ({e}); using the host.");
             self.device = None;

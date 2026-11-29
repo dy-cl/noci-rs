@@ -70,9 +70,11 @@ __device__ int connection_data(
     int ranks[2],
     double *phase
 ) {
+    // Accumulate the total rank and phase over the two spins.
     int total = 0;
     *phase = 1.0;
     for (int spin = 0; spin < 2; ++spin) {
+        // Holes are occupied in the ket only, particles in the bra only.
         unsigned long long hole[WORDS];
         unsigned long long particle[WORDS];
         for (int k = 0; k < WORDS; ++k) {
@@ -80,17 +82,21 @@ __device__ int connection_data(
             particle[k] = bra.occupation[spin][k] & ~ket.occupation[spin][k];
         }
 
+        // List them; unequal counts or too high a total rank cannot couple.
         int nhole = ones(hole, holes[spin], 2);
         int nparticle = ones(particle, particles[spin], 2);
         total += nhole;
+
         if (nhole != nparticle || total > rank) {
             return -1;
         }
 
+        // Record this spin's rank and its phase `a^\dagger_{parts} a_{holes}` on the ket.
         ranks[spin] = nhole;
         *phase *= excitation_phase_bits(
             ket.occupation[spin], holes[spin], nhole, particles[spin], nparticle);
     }
+
     return total;
 }
 
@@ -111,15 +117,18 @@ __device__ void xw_fock_orthogonal(
     T *f,
     T *s
 ) {
+    // Excitation of the bra from the ket; pairs beyond a single have zero elements.
     int holes[2][2], particles[2][2], ranks[2];
     double phase;
     int total = connection_data(bra, ket, 1, holes, particles, ranks, &phase);
     *f = 0.0;
     *s = 0.0;
+
     if (total < 0) {
         return;
     }
 
+    // Alpha and beta Fock matrices `F^\sigma` of the parent.
     unsigned long long n = parent.n;
     const T *fock[2] = {integrals + parent.fa, integrals + parent.fb};
 
@@ -157,27 +166,34 @@ __device__ void xw_hamiltonian_orthogonal(
     T *h,
     T *s
 ) {
+    // Excitation of the bra from the ket; pairs beyond a double have zero elements.
     int holes[2][2], particles[2][2], ranks[2];
     double phase;
     int total = connection_data(bra, ket, 2, holes, particles, ranks, &phase);
     *h = 0.0;
     *s = 0.0;
+
     if (total < 0) {
         return;
     }
 
+    // One-electron `h^\sigma`, same-spin `\langle pq||rs\rangle` and alpha-beta `(pq|rs)`.
     unsigned long long n = parent.n;
     const T *one[2] = {integrals + parent.ha, integrals + parent.hb};
     const T *same[2] = {integrals + parent.aa, integrals + parent.bb};
     const T *ab = integrals + parent.ab;
 
     if (total == 0) {
-        // `H_xx = E_nuc + \sum_{i\sigma} h^\sigma_{ii} + \frac12 \sum_{ij\sigma} \langle ii||jj\rangle
+        // `H_xx = E_nuc + \sum_{i\sigma} h^\sigma_{ii}
+        //        + \frac12 \sum_{ij\sigma} \langle ii||jj\rangle
         //        + \sum_{i \in O_\alpha, j \in O_\beta} (ii|jj)`.
+        // Start from the nuclear repulsion and one-electron part.
         T value = enuc;
         for (int spin = 0; spin < 2; ++spin) {
             for_each_orbital(ket.occupation[spin], [&](int i) { value += one[spin][i * n + i]; });
         }
+
+        // Same-spin part `\frac12 \sum_{ij\sigma} \langle ii||jj\rangle`.
         for (int spin = 0; spin < 2; ++spin) {
             for_each_orbital(ket.occupation[spin], [&](int i) {
                 for_each_orbital(ket.occupation[spin], [&](int j) {
@@ -185,9 +201,12 @@ __device__ void xw_hamiltonian_orthogonal(
                 });
             });
         }
+
+        // Alpha-beta part `\sum_{i \in O_\alpha, j \in O_\beta} (ii|jj)`.
         for_each_orbital(ket.occupation[0], [&](int i) {
             for_each_orbital(ket.occupation[1], [&](int j) { value += ab[idx4(n, i, i, j, j)]; });
         });
+
         *h = value;
         *s = 1.0;
         return;
@@ -201,15 +220,20 @@ __device__ void xw_hamiltonian_orthogonal(
         int other = 1 - spin;
         int i = holes[spin][0];
         int a = particles[spin][0];
+
+        // One-electron term and the same-spin sum over `j \neq i`.
         T value = one[spin][a * n + i];
         for_each_orbital(ket.occupation[spin], [&](int j) {
             if (j != i) {
                 value += same[spin][idx4(n, a, i, j, j)];
             }
         });
+
+        // Opposite-spin sum, with the alpha index pair first in `(pq|rs)`.
         for_each_orbital(ket.occupation[other], [&](int j) {
             value += spin == 0 ? ab[idx4(n, a, i, j, j)] : ab[idx4(n, j, j, i, a)];
         });
+
         *h = phase * value;
         return;
     }
@@ -221,6 +245,7 @@ __device__ void xw_hamiltonian_orthogonal(
         int j = holes[spin][1];
         int a = particles[spin][0];
         int b = particles[spin][1];
+
         *h = phase * same[spin][idx4(n, a, i, j, b)];
     } else {
         *h = phase * ab[idx4(n, particles[0][0], holes[0][0], holes[1][0], particles[1][0])];

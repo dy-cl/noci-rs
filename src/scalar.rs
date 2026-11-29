@@ -197,6 +197,7 @@ impl NOCIScalar for f64 {
     type Packed4 = F64x4;
     #[cfg(target_arch = "x86_64")]
     type Packed8 = F64x8;
+
     #[cfg(feature = "gpu")]
     type Device = f64;
     #[cfg(feature = "gpu")]
@@ -315,6 +316,7 @@ impl NOCIScalar for Complex64 {
     type Packed4 = C64x4;
     #[cfg(target_arch = "x86_64")]
     type Packed8 = C64x8;
+
     #[cfg(feature = "gpu")]
     type Device = DeviceComplex;
     #[cfg(feature = "gpu")]

@@ -29,8 +29,9 @@ struct DeviceLoweredOrbitals {
 /// determinants of one parent, the counterpart of one spin of
 /// `calculate_spin_transition_pair_orthogonal`. With the bra measured from the ket, identical
 /// strings give `\sum_i \tilde C_{\mu i}\tilde C^*_{\nu i}` over the ket's occupied orbitals, a
-/// single replacement of the ket's `q` by the bra's `p` gives `\pm\tilde C_{\mu q}\tilde C^*_{\nu p}`,
-/// and any larger difference zero.
+/// single replacement of the ket's `q` by the bra's `p` gives
+/// `\pm\tilde C_{\mu q}\tilde C^*_{\nu p}`, and any larger difference zero.
+///
 /// @param parent Lowered orbitals of the shared parent.
 /// @param lowered Slab of the lowered orbitals.
 /// @param bra Bra determinant.
@@ -48,19 +49,25 @@ __device__ T calculate_spin_transition_pair_orthogonal(
     int mu,
     int nu
 ) {
+    // This spin's lowered orbitals `\tilde C`, row-major `nao x nmo`.
     unsigned long long nmo = parent.nmo;
     const T *c = lowered + (s == 0 ? parent.alpha : parent.beta);
+
+    // Holes, occupied in the ket but not the bra, and particles, occupied in the bra but not the
+    // ket, of which at most two of each are listed.
     unsigned long long hole[WORDS];
     unsigned long long particle[WORDS];
     for (int k = 0; k < WORDS; ++k) {
         hole[k] = ket.occupation[s][k] & ~bra.occupation[s][k];
         particle[k] = bra.occupation[s][k] & ~ket.occupation[s][k];
     }
+
     int holes[2];
     int particles[2];
     int nhole = ones(hole, holes, 2);
     int nparticle = ones(particle, particles, 2);
 
+    // Identical strings, `\sum_i \tilde C_{\mu i} \tilde C^*_{\nu i}` over occupied `i`.
     if (nhole == 0) {
         T value = 0.0;
         for (int k = 0; k < WORDS; ++k) {
@@ -73,17 +80,22 @@ __device__ T calculate_spin_transition_pair_orthogonal(
         }
         return value;
     }
+
+    // A single replacement `q \to p`, `\pm \tilde C_{\mu q} \tilde C^*_{\nu p}`.
     if (nhole == 1 && nparticle == 1) {
         double phase =
             excitation_phase_bits(ket.occupation[s], holes, nhole, particles, nparticle);
         return phase * c[mu * nmo + holes[0]] * conjugate(c[nu * nmo + particles[0]]);
     }
+
+    // Two or more replacements give zero.
     return 0.0;
 }
 
 /// @brief Contraction labels of an augmented transition-density determinant in operator order,
 /// the bra pairs, the external pair `(n_{\text{mo}} + \mu, n_{\text{mo}} + \nu)` and the ket pairs,
 /// as `xw_rdmk_same_m0_gen_prepared` places them: the ket labels move up to make room.
+///
 /// @tparam Labels Label array: registers for the fixed ranks, interleaved scratch otherwise.
 /// @param spin Same-spin intermediates of the combination.
 /// @param bra Bra spin-string occupation.
@@ -103,13 +115,17 @@ __device__ int construct_rdm_indices(
     Labels rows,
     Labels cols
 ) {
+    // The `L` labels of the determinant, bra pairs first.
     int l = construct_determinant_indices(spin, bra, ket, rows, cols);
+
+    // Shift the ket pairs up by one and insert the external pair after the bra pairs.
     for (int i = l - 1; i >= rx; --i) {
         rows[i + 1] = rows[i];
         cols[i + 1] = cols[i];
     }
     rows[rx] = (int)spin.nmo + external[0];
     cols[rx] = (int)spin.nmo + external[1];
+
     return l + 1;
 }
 
@@ -119,6 +135,7 @@ __device__ int construct_rdm_indices(
 /// near-zero branches, summed and carrying both excitation phases. The external pair
 /// `(n_{\text{mo}} + \mu, n_{\text{mo}} + \nu)` stands between the bra and ket labels. Ranks within
 /// `MAXEXCIT` take the fixed-order kernels and larger ones the generic evaluators.
+///
 /// @param pair Location of the reference pair's combinations.
 /// @param combinations Intermediates of every combination.
 /// @param fundamentals Extended contractions of every combination, alpha then beta.
@@ -149,17 +166,25 @@ __device__ T calculate_spin_transition_pair_wicks(
     const int k = 1;
     unsigned long long branches = s == 0 ? pair.na : pair.nb;
     unsigned long long step = s == 0 ? pair.nb : 1;
+
+    // A one-body density needs at least one occupied orbital.
     const DeviceWicksSpin &first = combinations[pair.start].spin[s];
     int nocc = (int)first.nocc;
     if (k > nocc) {
         return 0.0;
     }
-    const int external[2] = {mu, nu};
-    int rx = excitation_rank(bra.occupation[s], nocc);
-    bool fixed = rx <= MAXEXCIT && excitation_rank(ket.occupation[s], nocc) <= MAXEXCIT;
 
+    const int external[2] = {mu, nu};
+
+    // The bra's excitation rank, the reference orbitals it leaves empty, counts its label pairs.
+    int rx = nocc - count_below(bra.occupation[s], nocc);
+    bool fixed = rx <= MAXEXCIT && nocc - count_below(ket.occupation[s], nocc) <= MAXEXCIT;
+
+    // `\sum_b \tilde\Gamma^\sigma_{b, \mu\nu}` over the branches whose zero count `m` the
+    // augmented order `L + 1` can hold.
     T sum = 0.0;
     if (fixed) {
+        // Labels in registers and the fixed-order kernels.
         int rows[MAXL + 1], cols[MAXL + 1];
         int d = construct_rdm_indices(
             first, bra.occupation[s], ket.occupation[s], external, rx, rows, cols);
@@ -172,6 +197,7 @@ __device__ T calculate_spin_transition_pair_wicks(
             }
         }
     } else {
+        // Labels in this thread's scratch and the generic evaluators.
         int d = construct_rdm_indices(
             first, bra.occupation[s], ket.occupation[s], external, rx, w.rows[s], w.cols[s]);
         for (unsigned long long b = 0; b < branches; ++b) {
@@ -185,12 +211,14 @@ __device__ T calculate_spin_transition_pair_wicks(
         }
     }
 
+    // Both excitation phases.
     return bra.phase[s] * ket.phase[s] * sum;
 }
 
 /// @brief Spin overlaps `S^\alpha_{ij}` and `S^\beta_{ij}` of every pair of states, the `s` of
 /// `SpinTransition`: one or zero by the Slater-Condon rules for one parent, and the Wick spin
 /// factors otherwise. Threads take pairs in a fixed stride of the grid.
+///
 /// @param pairs Location of each ordered reference pair's combinations.
 /// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
@@ -213,14 +241,21 @@ extern "C" __global__ void spin_transition_overlaps(
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
-    WickScratch w = wick_scratch(
-        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
+    // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
+    WickScratch w = wick_scratch(
+        scratch, thread, nthread, (int)lmax);
+
+    // Grid-stride loop over pairs `k = i n + j`.
     for (unsigned long long k = thread; k < nstate * nstate; k += nthread) {
         const DeviceDeterminant bra = states[k / nstate];
         const DeviceDeterminant ket = states[k % nstate];
+
         for (int s = 0; s < 2; ++s) {
             T overlap = 0.0;
+
+            // One parent: `S^\sigma_{ij} = \delta` of the two occupations. Otherwise the Wick
+            // spin factor, discarding its Fock part.
             if (bra.parent == ket.parent) {
                 int differing = 0;
                 for (int word = 0; word < WORDS; ++word) {
@@ -233,6 +268,7 @@ extern "C" __global__ void spin_transition_overlaps(
                     pairs[bra.parent * nref + ket.parent], combinations, slab,
                     spin_string(bra, s), spin_string(ket, s), s, w, &overlap, &fock);
             }
+
             overlaps[2 * k + s] = overlap;
         }
     }
@@ -242,6 +278,7 @@ extern "C" __global__ void spin_transition_overlaps(
 /// \tilde\Gamma^\sigma_{\mu\nu}(i_t, j_t)` over the weighted pairs `t`, the accumulation of
 /// `noci_density`. Each block takes AO elements in a fixed stride of the grid; its threads take
 /// the pairs in a fixed stride and sum their shares in a fixed tree.
+///
 /// @param pairs Location of each ordered reference pair's combinations.
 /// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
@@ -281,15 +318,19 @@ extern "C" __global__ void noci_density(
     // Shared memory holds no type with a constructor, so the buffer is raw storage for `T`.
     __shared__ alignas(T) unsigned char storage[THREADS * sizeof(T)];
     T *shared = reinterpret_cast<T *>(storage);
+
+    // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
     WickScratch w = wick_scratch(
         scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
+    // Each block takes AO elements `(\mu, \nu)` in a fixed stride of the grid.
     for (unsigned long long e = blockIdx.x; e < nao * nao; e += gridDim.x) {
         int mu = (int)(e / nao);
         int nu = (int)(e % nao);
 
-        // This thread's share of the pairs.
+        // This thread's share of the pairs, `\sum_t w_t \tilde\Gamma^\sigma_{\mu\nu}(i_t, j_t)`,
+        // by the Slater-Condon rules within one parent and the Wick theorem otherwise.
         T sum = 0.0;
         for (unsigned long long t = threadIdx.x; t < ntransition; t += THREADS) {
             const DeviceDeterminant bra = states[transitions[2 * t]];
@@ -312,6 +353,8 @@ extern "C" __global__ void noci_density(
             }
             __syncthreads();
         }
+
+        // Thread zero writes the element; every thread waits before `shared` is reused.
         if (threadIdx.x == 0) {
             density[e] = shared[0];
         }

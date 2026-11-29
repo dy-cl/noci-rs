@@ -59,6 +59,8 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
     /// - `v`: Host vector.
     /// # Returns:
     /// - `CudaSlice<R::Device>`: The vector on the GPU.
+    /// # Panics
+    /// - If the GPU operation fails.
     pub(crate) fn upload(
         &self,
         v: &[R],
@@ -72,6 +74,8 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
     /// - `v`: Vector on the GPU.
     /// # Returns:
     /// - `Vec<R>`: The vector on the host.
+    /// # Panics
+    /// - If the GPU operation fails.
     pub(crate) fn download(
         &self,
         v: &CudaSlice<R::Device>,
@@ -106,9 +110,11 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
         d: &CudaSlice<R::Device>,
         v: &CudaSlice<R::Device>,
     ) -> CudaSlice<R::Device> {
+        // `y_i = d_i v_i` as the diagonal matrix product `y = \mathrm{diag}(d) v`.
         let n = v.len();
         let mut y = self.zeros(n);
         self.blas.dgmm::<R>(d, v, &mut y, n);
+
         y
     }
 }
@@ -239,24 +245,29 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         beta: f64,
         capacity: usize,
     ) -> DeviceBasis<R> {
+        // Reserve every column of the cycle up front, an `n x capacity` matrix `Q`.
         let n = r.len();
         let mut q = DeviceBasis {
             q: self.zeros(n * capacity),
             n,
             count: 0,
         };
+
+        // `q_0 = r / \beta` is the first column.
         self.extend(&mut q, self.copy(r), beta);
+
         q
     }
 
-    /// Normalise an orthogonalised Arnoldi vector and append it to the basis.
+    /// Normalise an orthogonalised Arnoldi vector and append it to the basis,
+    /// `q_{k+1} = w / \lVert w\rVert`.
     /// # Arguments:
     /// - `self`: Vector space.
     /// - `q`: Arnoldi basis.
     /// - `w`: Orthogonalised Arnoldi vector.
     /// - `norm`: Norm of `w`.
     /// # Returns:
-    /// - `()`: Appends `w / norm` to `q`.
+    /// - `()`: Appends `q_{k+1}` to `q`.
     /// # Panics
     /// - If the GPU operation fails.
     fn extend(
@@ -265,6 +276,7 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         w: CudaSlice<R::Device>,
         norm: f64,
     ) {
+        // Copy `w` into the next free column and scale it there by `1 / \lVert w\rVert`.
         let (n, k) = (q.n, q.count);
         let mut column = q.q.slice_mut(k * n..(k + 1) * n);
         self.stream
@@ -275,7 +287,8 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         q.count += 1;
     }
 
-    /// Apply the right preconditioner to one basis vector, `z_k = M^{-1} q_k`, from a copy of the basis column.
+    /// Apply the right preconditioner to one basis vector, `z_k = M^{-1} q_k`, from a copy of the
+    /// basis column.
     /// # Arguments:
     /// - `self`: Vector space.
     /// - `q`: Arnoldi basis.
@@ -298,10 +311,13 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
             .stream
             .clone_dtod(&q.q.slice(k * q.n..(k + 1) * q.n))
             .expect("failed to copy a GPU basis vector");
+
         precondition(&column)
     }
 
-    /// Orthogonalise an Arnoldi vector against the first `k + 1` basis vectors by classical Gram-Schmidt applied twice; each pass is two matrix-vector products over the leading basis columns.
+    /// Orthogonalise an Arnoldi vector against the first `k + 1` basis vectors by classical
+    /// Gram-Schmidt applied twice, `h = Q^\dagger w`, `w \leftarrow w - Q h`; each pass is two
+    /// matrix-vector products over the leading basis columns.
     /// # Arguments:
     /// - `self`: Vector space.
     /// - `q`: Arnoldi basis.
@@ -317,6 +333,8 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
     ) -> Vec<R> {
         let (n, m) = (q.n, k + 1);
         let (zero, one) = (R::from_real(0.0), R::from_real(1.0));
+
+        // The Hessenberg column summed over both passes, and one pass's projections.
         let mut h = vec![zero; m];
         let mut pass = self.zeros(m);
 
@@ -326,6 +344,7 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
                 .gemv(true, (n, m), (one, zero), &q.q, &*w, &mut pass);
             self.blas.gemv(false, (n, m), (-one, one), &q.q, &pass, w);
 
+            // Accumulate this pass on the host, `h \leftarrow h + h^{\text{pass}}`.
             for (hj, pj) in h.iter_mut().zip(self.download(&pass)) {
                 *hj += pj;
             }
@@ -342,6 +361,8 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
     /// - `n`: Vector length.
     /// # Returns:
     /// - `CudaSlice<R::Device>`: Combination `u`.
+    /// # Panics
+    /// - If the GPU operation fails.
     fn combine(
         &self,
         q: &DeviceBasis<R>,
@@ -361,6 +382,7 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
             &coefficients,
             &mut u,
         );
+
         u
     }
 }

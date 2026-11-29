@@ -2,11 +2,11 @@
 // Device counterparts of the determinant routines of `maths/wick.rs`. The fixed-order templates
 // `det_const`, `adjugate_transpose_const` and `second_minor_const` keep their matrices in
 // registers, as the fixed-rank kernels use them; `det_dynamic`, `adjugate_transpose_dynamic` and
-// `second_minor_dynamic` take the order at run time and a caller-supplied work area, as the generic
-// evaluators use them, on matrices in the per-thread scratch interleaved across the grid. Every
-// determinant and cofactor matrix comes from the pivot-free
-// Faddeev-LeVerrier recurrence, which serves singular matrices and every order alike. `idx4` is the
-// row-major rank-four tensor index. Matrices hold the chemistry scalar `T` of `gpu/scalar.cuh`.
+// `second_minor_dynamic` take the order at run time and a caller-supplied work area, as the
+// generic evaluators use them, on matrices in the per-thread scratch interleaved across the grid.
+// Every determinant and cofactor matrix comes from the pivot-free Faddeev-LeVerrier recurrence,
+// which serves singular matrices and every order alike. `idx4` is the row-major rank-four tensor
+// index. Matrices hold the chemistry scalar `T` of `gpu/scalar.cuh`.
 
 #pragma once
 
@@ -39,12 +39,12 @@ __device__ T det_const(const T *matrix) {
         for (int k = 1; k <= N; ++k) {
             // `A B_{k-1}` and its characteristic coefficient `c_k = -tr(A B_{k-1}) / k`.
             T trace = 0.0;
-#pragma unroll
+            #pragma unroll
             for (int row = 0; row < N; ++row) {
-#pragma unroll
+                #pragma unroll
                 for (int col = 0; col < N; ++col) {
                     T value = 0.0;
-#pragma unroll
+                    #pragma unroll
                     for (int inner = 0; inner < N; ++inner) {
                         value = multiply_add(matrix[row * N + inner], b[inner * N + col], value);
                     }
@@ -54,6 +54,7 @@ __device__ T det_const(const T *matrix) {
             }
             T coefficient = trace * (-1.0 / k);
 
+            // `\det A = (-1)^N c_N`.
             if (k == N) {
                 return (N & 1) == 0 ? coefficient : -coefficient;
             }
@@ -88,6 +89,7 @@ __device__ T adjugate_transpose_const(T *cof, const T *matrix) {
         T b[N * N];
         T product[N * N];
 
+        // Start the recurrence with `B_0 = I`.
         #pragma unroll
         for (int i = 0; i < N * N; ++i) {
             b[i] = 0.0;
@@ -103,13 +105,14 @@ __device__ T adjugate_transpose_const(T *cof, const T *matrix) {
         }
 
         for (int k = 1; k <= N; ++k) {
+            // `A B_{k-1}` and its characteristic coefficient `c_k = -tr(A B_{k-1}) / k`.
             T trace = 0.0;
-#pragma unroll
+            #pragma unroll
             for (int row = 0; row < N; ++row) {
-#pragma unroll
+                #pragma unroll
                 for (int col = 0; col < N; ++col) {
                     T value = 0.0;
-#pragma unroll
+                    #pragma unroll
                     for (int inner = 0; inner < N; ++inner) {
                         value = multiply_add(matrix[row * N + inner], b[inner * N + col], value);
                     }
@@ -119,10 +122,12 @@ __device__ T adjugate_transpose_const(T *cof, const T *matrix) {
             }
             T coefficient = trace * (-1.0 / k);
 
+            // `\det A = (-1)^N c_N`.
             if (k == N) {
                 return (N & 1) == 0 ? coefficient : -coefficient;
             }
 
+            // `B_k = A B_{k-1} + c_k I`.
             #pragma unroll
             for (int i = 0; i < N * N; ++i) {
                 b[i] = product[i];
@@ -135,9 +140,9 @@ __device__ T adjugate_transpose_const(T *cof, const T *matrix) {
             // `C = (-1)^{N-1} B_{N-1}^T`.
             if (k + 1 == N) {
                 double sign = ((N - 1) & 1) == 0 ? 1.0 : -1.0;
-#pragma unroll
+                #pragma unroll
                 for (int row = 0; row < N; ++row) {
-#pragma unroll
+                    #pragma unroll
                     for (int col = 0; col < N; ++col) {
                         cof[row * N + col] = sign * b[col * N + row];
                     }
@@ -162,13 +167,14 @@ template <int L>
 __device__ void second_minor_const(
     T *minor, const T *matrix, int eta, int xi, int z, int y
 ) {
+    // Copy every entry outside rows `\eta, \xi` and columns `z, y`, row by row.
     int k = 0;
-#pragma unroll
+    #pragma unroll
     for (int row = 0; row < L; ++row) {
         if (row == eta || row == xi) {
             continue;
         }
-#pragma unroll
+        #pragma unroll
         for (int col = 0; col < L; ++col) {
             if (col == z || col == y) {
                 continue;
@@ -189,6 +195,7 @@ __device__ T det_dynamic(Interleaved<T> matrix, int n, Interleaved<T> work) {
         return 1.0;
     }
 
+    // Split the work area into `B_k` and the product `A B_{k-1}`.
     Interleaved<T> b = work;
     Interleaved<T> product = work + n * n;
 
@@ -215,6 +222,7 @@ __device__ T det_dynamic(Interleaved<T> matrix, int n, Interleaved<T> work) {
         }
         T coefficient = trace * (-1.0 / k);
 
+        // `\det A = (-1)^n c_n`.
         if (k == n) {
             return (n & 1) == 0 ? coefficient : -coefficient;
         }
@@ -246,9 +254,11 @@ __device__ T adjugate_transpose_dynamic(
         return 1.0;
     }
 
+    // Split the work area into `B_k` and the product `A B_{k-1}`.
     Interleaved<T> b = work;
     Interleaved<T> product = work + n * n;
 
+    // Start the recurrence with `B_0 = I`.
     for (int i = 0; i < n * n; ++i) {
         b[i] = 0.0;
     }
@@ -262,6 +272,7 @@ __device__ T adjugate_transpose_dynamic(
     }
 
     for (int k = 1; k <= n; ++k) {
+        // `A B_{k-1}` and its characteristic coefficient `c_k = -tr(A B_{k-1}) / k`.
         T trace = 0.0;
         for (int row = 0; row < n; ++row) {
             for (int col = 0; col < n; ++col) {
@@ -275,10 +286,12 @@ __device__ T adjugate_transpose_dynamic(
         }
         T coefficient = trace * (-1.0 / k);
 
+        // `\det A = (-1)^n c_n`.
         if (k == n) {
             return (n & 1) == 0 ? coefficient : -coefficient;
         }
 
+        // `B_k = A B_{k-1} + c_k I`.
         for (int i = 0; i < n * n; ++i) {
             b[i] = product[i];
         }
@@ -311,6 +324,7 @@ __device__ T adjugate_transpose_dynamic(
 __device__ void second_minor_dynamic(
     Interleaved<T> minor, Interleaved<T> matrix, int n, int eta, int xi, int z, int y
 ) {
+    // Copy every entry outside rows `\eta, \xi` and columns `z, y`, row by row.
     int k = 0;
     for (int row = 0; row < n; ++row) {
         if (row == eta || row == xi) {

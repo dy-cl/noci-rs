@@ -47,9 +47,6 @@ pub(crate) struct DeviceOrthogonalParent {
     ab: u64,
 }
 
-// Plain data with a C layout, so the driver may copy it byte for byte.
-unsafe impl DeviceRepr for DeviceOrthogonalParent {}
-
 /// Orthogonal Slater-Condon integrals of every orthonormal parent on a GPU.
 pub(crate) struct DeviceOrthogonal<T: NOCIScalar> {
     /// Record of each parent.
@@ -57,6 +54,9 @@ pub(crate) struct DeviceOrthogonal<T: NOCIScalar> {
     /// Every copied matrix and tensor, located by the records.
     pub(crate) integrals: CudaSlice<T::Device>,
 }
+
+// Plain data with a C layout, so the driver may copy it byte for byte.
+unsafe impl DeviceRepr for DeviceOrthogonalParent {}
 
 impl<T: NOCIScalar> DeviceOrthogonal<T> {
     /// Copy the integrals of every orthonormal parent: its Fock matrices when the generalised Fock
@@ -67,11 +67,14 @@ impl<T: NOCIScalar> DeviceOrthogonal<T> {
     /// - `fock`: Current generalised-Fock data with the Fock MO caches, if any.
     /// # Returns:
     /// - `Result<DeviceOrthogonal, DriverError>`: The integrals on the GPU.
+    /// # Errors
+    /// - If a copy to the GPU fails.
     pub(crate) fn new(
         stream: &Arc<CudaStream>,
         data: &NOCIData<'_, T>,
         fock: Option<&FockData<'_, T>>,
     ) -> Result<Self, DriverError> {
+        // Host staging of the slab and one record per parent.
         let mut slab: Vec<T> = Vec::new();
         let nparent = data.space.parents().len();
         let mut parents = vec![DeviceOrthogonalParent::default(); nparent];
@@ -80,10 +83,12 @@ impl<T: NOCIScalar> DeviceOrthogonal<T> {
         let mut push = |values: &mut dyn Iterator<Item = &T>| {
             let offset = slab.len() as u64;
             slab.extend(values);
+
             offset
         };
 
         for (p, record) in parents.iter_mut().enumerate() {
+            // Fock matrices `F^\alpha`, `F^\beta` of a parent whose Fock cache is orthonormal.
             if let Some(cache) = fock.map(|fock| &fock.fock_mocache[p])
                 && cache.orthogonal_slater_condon
             {
@@ -93,6 +98,8 @@ impl<T: NOCIScalar> DeviceOrthogonal<T> {
                 record.fb = push(&mut cache.fb.iter());
             }
 
+            // `h^\alpha`, `h^\beta`, `\langle pq||rs\rangle` and `(pq|rs)` of a parent whose
+            // Hamiltonian cache is orthonormal.
             if let Some(cache) = data.mocache.map(|mocache| &mocache[p])
                 && cache.orthogonal_slater_condon
             {
@@ -106,6 +113,7 @@ impl<T: NOCIScalar> DeviceOrthogonal<T> {
             }
         }
 
+        // Copy the records and the slab to the GPU.
         Ok(Self {
             parents: stream.clone_htod(&parents)?,
             integrals: upload(stream, &slab)?,

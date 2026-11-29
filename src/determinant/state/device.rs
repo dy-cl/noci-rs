@@ -1,9 +1,9 @@
 // determinant/state/device.rs
 //! `DeviceDeterminant` and `DeviceSpinString`, the GPU counterparts of `DeterminantState` with
 //! `DeterminantData` and of `SpinStringState` with `SpinStringData` in `state.rs`: occupations in
-//! the parent frame, the parent, and the phases of the excitations from that parent. The GPU kernels
-//! read the excitations themselves from the occupations, at any rank. Their layouts are fixed so
-//! the CUDA structs of the same names in `device.cuh` beside it read them field by field.
+//! the parent frame, the parent, and the phases of the excitations from that parent. The GPU
+//! kernels read the excitations themselves from the occupations, at any rank. Their layouts are
+//! fixed so the CUDA structs of the same names in `device.cuh` beside it read them field by field.
 
 // External crate imports.
 use cudarc::driver::DeviceRepr;
@@ -60,6 +60,8 @@ impl DeviceDeterminant {
     ) -> Self {
         let state = space.determinant(index);
         let phase = [space.alpha(index).data.phase, space.beta(index).data.phase];
+
+        // Alpha and beta bitstring words in the parent frame.
         let mut occupation = [[0; WORDS]; 2];
         occupation[0].copy_from_slice(state.alpha.words());
         occupation[1].copy_from_slice(state.beta.words());
