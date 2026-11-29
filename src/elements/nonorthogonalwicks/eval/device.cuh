@@ -101,41 +101,48 @@ struct DeviceWicksPair {
 };
 
 /// @brief Per-thread matrices of the generic evaluators, the counterpart of `WickScratch`, carved
-/// by `wick_scratch` from one thread's slice of device memory. Index `0` is alpha and `1` beta.
+/// by `wick_scratch` from a scratch array interleaved across the threads of the grid, so a warp's
+/// lanes reading the same entry read consecutive addresses. Index `0` is alpha and `1` beta.
 struct WickScratch {
     /// Row labels `r_\eta` of each spin.
-    int *rows[2];
+    Interleaved<int> rows[2];
     /// Column labels `c_z` of each spin.
-    int *cols[2];
+    Interleaved<int> cols[2];
     /// All-`m_i = 0` contraction matrix of each spin.
-    T *d0[2];
+    Interleaved<T> d0[2];
     /// All-`m_i = 1` contraction matrix of each spin.
-    T *d1[2];
+    Interleaved<T> d1[2];
     /// Contraction matrix of the current distribution of each spin.
-    T *mixed[2];
+    Interleaved<T> mixed[2];
     /// Cofactor matrix of each spin.
-    T *cof[2];
+    Interleaved<T> cof[2];
     /// Second minor.
-    T *minor;
+    Interleaved<T> minor;
     /// Work area of the Faddeev-LeVerrier recurrence.
-    T *work;
+    Interleaved<T> work;
 };
 
-/// @brief Entries of one thread's slice for contraction orders up to `lmax`, matching the size
-/// `DeviceRowBatch` gives each thread in `noci/matrix/device.rs`: eight matrices for the two
-/// spins, the second minor and the two recurrence matrices, then the labels.
+/// @brief Entries of each thread's share of the scratch for contraction orders up to `lmax`,
+/// matching the size `DeviceRowBatch` gives each thread in `noci/matrix/device.rs`: eight
+/// matrices for the two spins, the second minor and the two recurrence matrices, then the labels.
 /// @param lmax Largest contraction order of either spin.
 /// @return Number of `T` entries.
 __host__ __device__ unsigned long long wick_scratch_size(unsigned long long lmax) {
     return 11 * lmax * lmax + 2 * lmax;
 }
 
-/// @brief Carve one thread's scratch from its slice of device memory.
-/// @param slice Slice of `wick_scratch_size(lmax)` entries.
+/// @brief Carve one thread's scratch from a scratch array interleaved across the grid: entry `e`
+/// of thread `t` is at `scratch[e * nthread + t]`.
+/// @param scratch Scratch of `wick_scratch_size(lmax)` entries for each thread of the grid.
+/// @param thread Index of this thread in the grid.
+/// @param nthread Number of threads in the grid.
 /// @param lmax Largest contraction order of either spin.
 /// @return The scratch.
-__device__ WickScratch wick_scratch(T *slice, int lmax) {
-    int area = lmax * lmax;
+__device__ WickScratch wick_scratch(
+    T *scratch, unsigned long long thread, unsigned long long nthread, int lmax
+) {
+    unsigned long long area = (unsigned long long)lmax * lmax;
+    Interleaved<T> slice = {scratch + thread, nthread};
     WickScratch w;
     for (int s = 0; s < 2; ++s) {
         w.d0[s] = slice + (4 * s + 0) * area;
@@ -146,8 +153,9 @@ __device__ WickScratch wick_scratch(T *slice, int lmax) {
     w.minor = slice + 8 * area;
     w.work = slice + 9 * area;
 
-    // Four label arrays of `lmax` integers fill the last `2 lmax` entries.
-    int *labels = (int *)(slice + 11 * area);
+    // Four label arrays of `lmax` integers fill the last `2 lmax` entries, interleaved as
+    // integers.
+    Interleaved<int> labels = {(int *)(scratch + 11 * area * nthread) + thread, nthread};
     w.rows[0] = labels;
     w.cols[0] = labels + lmax;
     w.rows[1] = labels + 2 * lmax;
@@ -210,15 +218,17 @@ __device__ int excitation_rank(const unsigned long long *occupation, int nocc) {
 /// @param spin Same-spin intermediates of the combination.
 /// @param bra Bra spin-string occupation, excited from reference `x`.
 /// @param ket Ket spin-string occupation, excited from reference `w`.
+/// @tparam Labels Label array: registers for the fixed ranks, interleaved scratch otherwise.
 /// @param rows Row labels `r_\eta` to write.
 /// @param cols Column labels `c_z` to write.
 /// @return The order `L = R_x + R_w`.
+template <typename Labels>
 __device__ int construct_determinant_indices(
     const DeviceWicksSpin &spin,
     const unsigned long long *bra,
     const unsigned long long *ket,
-    int *rows,
-    int *cols
+    Labels rows,
+    Labels cols
 ) {
     int nmo = (int)spin.nmo;
     int nocc = (int)spin.nocc;
@@ -405,8 +415,8 @@ __device__ void xw_onebody_gen(
     T *overlap,
     T *fock
 ) {
-    const int *rows = w.rows[s];
-    const int *cols = w.cols[s];
+    Interleaved<int> rows = w.rows[s];
+    Interleaved<int> cols = w.cols[s];
     int m = (int)spin.m;
     *overlap = 0.0;
     *fock = 0.0;
@@ -430,7 +440,7 @@ __device__ void xw_onebody_gen(
     T sum_f = 0.0;
     do {
         for (int z = 0; z < l; ++z) {
-            const T *source = ((bits >> (z + 1)) & 1) ? w.d1[s] : w.d0[s];
+            Interleaved<T> source = ((bits >> (z + 1)) & 1) ? w.d1[s] : w.d0[s];
             for (int row = 0; row < l; ++row) {
                 w.mixed[s][row * l + z] = source[row * l + z];
             }
@@ -1009,10 +1019,10 @@ __device__ void xw_hamiltonian_same_m0_gen(
     T *r,
     T *q
 ) {
-    const int *rows = w.rows[s];
-    const int *cols = w.cols[s];
-    T *d = w.d0[s];
-    T *cof = w.cof[s];
+    Interleaved<int> rows = w.rows[s];
+    Interleaved<int> cols = w.cols[s];
+    Interleaved<T> d = w.d0[s];
+    Interleaved<T> cof = w.cof[s];
     unsigned long long n = spin.nmo;
     for (int eta = 0; eta < l; ++eta) {
         for (int z = 0; z < l; ++z) {
@@ -1139,17 +1149,17 @@ __device__ void xw_hamiltonian_same_m_gen(
         return;
     }
 
-    const int *rows = w.rows[s];
-    const int *cols = w.cols[s];
-    T *mixed = w.mixed[s];
-    T *cof = w.cof[s];
+    Interleaved<int> rows = w.rows[s];
+    Interleaved<int> cols = w.cols[s];
+    Interleaved<T> mixed = w.mixed[s];
+    Interleaved<T> cof = w.cof[s];
     unsigned long long n = spin.nmo;
 
     // Bits 0 and 1 are the operator assignments `m_1` and `m_2`; bits `2..L+2` select the columns.
     unsigned long long bits = m == 0 ? 0 : (1ULL << m) - 1;
     do {
         for (int z = 0; z < l; ++z) {
-            const T *source = ((bits >> (z + 2)) & 1) ? w.d1[s] : w.d0[s];
+            Interleaved<T> source = ((bits >> (z + 2)) & 1) ? w.d1[s] : w.d0[s];
             for (int row = 0; row < l; ++row) {
                 mixed[row * l + z] = source[row * l + z];
             }
@@ -1270,7 +1280,7 @@ __device__ void xw_hamiltonian_overlap_gen(
         unsigned long long bits_a = ma == 0 ? 0 : (1ULL << ma) - 1;
         do {
             for (int z = 0; z < la; ++z) {
-                const T *source = ((bits_a >> (z + 1)) & 1) ? w.d1[0] : w.d0[0];
+                Interleaved<T> source = ((bits_a >> (z + 1)) & 1) ? w.d1[0] : w.d0[0];
                 for (int row = 0; row < la; ++row) {
                     w.mixed[0][row * la + z] = source[row * la + z];
                 }
@@ -1281,7 +1291,7 @@ __device__ void xw_hamiltonian_overlap_gen(
             unsigned long long bits_b = mb == 0 ? 0 : (1ULL << mb) - 1;
             do {
                 for (int y = 0; y < lb; ++y) {
-                    const T *source = ((bits_b >> (y + 1)) & 1) ? w.d1[1] : w.d0[1];
+                    Interleaved<T> source = ((bits_b >> (y + 1)) & 1) ? w.d1[1] : w.d0[1];
                     for (int row = 0; row < lb; ++row) {
                         w.mixed[1][row * lb + y] = source[row * lb + y];
                     }
@@ -1649,7 +1659,7 @@ __device__ T xw_rdmk_same_gen(
     T sum = 0.0;
     do {
         for (int z = 0; z < d; ++z) {
-            const T *source = ((bits >> z) & 1) ? w.d1[s] : w.d0[s];
+            Interleaved<T> source = ((bits >> z) & 1) ? w.d1[s] : w.d0[s];
             for (int row = 0; row < d; ++row) {
                 w.mixed[s][row * d + z] = source[row * d + z];
             }

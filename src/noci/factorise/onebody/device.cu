@@ -251,7 +251,8 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
-    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
+    WickScratch w = wick_scratch(
+        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
     for (unsigned long long k = thread; k < ntarget * nsource; k += nthread) {
         if ((k / nsource) % nworker != worker) {
@@ -307,7 +308,8 @@ extern "C" __global__ void one_body_diagonals(
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
-    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
+    WickScratch w = wick_scratch(
+        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
     for (unsigned long long k = thread; k < ndet; k += nthread) {
         const DeviceDeterminant det = dets[k];

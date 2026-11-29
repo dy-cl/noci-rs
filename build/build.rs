@@ -507,6 +507,8 @@ fn generate_eval() {
 /// script next runs; touch `build/build.rs` after adding one. Sources include `.cuh` headers by
 /// their path below `src/`, see the build-time excitation ceiling as `MAXEXCIT` and the bitstring
 /// width as `WORDS`, and see the scalars through `gpu/scalar.cuh`. `NVCC` overrides the compiler.
+/// Each fatbin carries a line table, which costs nothing at run time and lets Nsight Compute
+/// attribute its counters to source lines.
 /// # Arguments:
 /// - None.
 /// # Returns:
@@ -581,7 +583,7 @@ fn compile_gpu_kernels() {
                 .expect("cannot create the fatbin directory");
 
             let status = Command::new(&nvcc)
-                .args(["--fatbin", "-O3", "-std=c++17", "-Isrc"])
+                .args(["--fatbin", "-O3", "-std=c++17", "-lineinfo", "-Isrc"])
                 .args(gencode.iter().flat_map(|code| ["-gencode", code.as_str()]))
                 .arg(format!("-DMAXEXCIT={maxexcit}"))
                 .arg(format!("-DWORDS={words}"))

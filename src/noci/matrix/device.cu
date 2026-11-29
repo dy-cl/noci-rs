@@ -7,7 +7,9 @@
 // every kernel has C linkage so the host looks it up by name. Parameters carry the names of the
 // `device.rs` values passed to them.
 //
-// Each block contracts bra rows in a fixed stride of the grid. Its threads take the kets in a fixed
+// `contract_fock_rows` gives each bra row to a block, whose threads share the bra's factor row;
+// `contract_hamiltonian_overlap_rows` gives each to a warp, so pairs of very different cost hold up
+// only their own warp rather than a block barrier. Either way the threads take the kets in a fixed
 // stride and sum their shares in a fixed tree, so every row is summed in the same order on every
 // run. Every thread owns one slice of the scratch, sized for the largest contraction order of
 // the call, so pairs of any excitation rank are served. Coefficients, intermediates and rows are
@@ -19,6 +21,9 @@
 
 /// Threads per block, matching `THREADS` in `device.rs`.
 #define THREADS 128
+
+/// Threads per warp.
+#define WARP 32
 
 /// @brief Sum one value per thread of the block in a fixed order.
 /// @param value This thread's value.
@@ -86,7 +91,8 @@ extern "C" __global__ void contract_fock_rows(
     __shared__ alignas(T) unsigned char storage[THREADS * sizeof(T)];
     T *shared = reinterpret_cast<T *>(storage);
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
-    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
+    WickScratch w = wick_scratch(
+        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
     T *row = factors + blockIdx.x * 2 * nstring;
 
     for (unsigned long long l = blockIdx.x; l < nleft; l += gridDim.x) {
@@ -141,7 +147,8 @@ extern "C" __global__ void contract_fock_rows(
 }
 
 /// @brief Contract Hamiltonian and overlap rows, `v_l = \sum_r H_{lr} c_r` and
-/// `s_l = \sum_r S_{lr} c_r`, over the GPU-evaluated reference pairs.
+/// `s_l = \sum_r S_{lr} c_r`, over the GPU-evaluated reference pairs. Each warp contracts bra rows
+/// in a fixed stride of the grid, its lanes taking the kets in a fixed stride.
 /// @param pairs Location of each ordered reference pair's combinations, `nref x nref`.
 /// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
@@ -176,20 +183,22 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
     T *v,
     T *s
 ) {
-    // Shared memory holds no type with a constructor, so the buffer is raw storage for `T`.
-    __shared__ alignas(T) unsigned char storage[THREADS * sizeof(T)];
-    T *shared = reinterpret_cast<T *>(storage);
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
-    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
+    WickScratch w = wick_scratch(
+        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
-    for (unsigned long long l = blockIdx.x; l < nleft; l += gridDim.x) {
+    unsigned long long warp = thread / WARP;
+    unsigned long long nwarp = (unsigned long long)gridDim.x * THREADS / WARP;
+    unsigned int lane = threadIdx.x % WARP;
+
+    for (unsigned long long l = warp; l < nleft; l += nwarp) {
         const DeviceDeterminant bra = left[l];
 
-        // This thread's share of the row, kets in a fixed stride.
+        // This lane's share of the row, kets in a fixed stride.
         bool orthonormal = parents[bra.parent].hamiltonian;
         T hsum = 0.0;
         T ssum = 0.0;
-        for (unsigned long long r = threadIdx.x; r < nright; r += THREADS) {
+        for (unsigned long long r = lane; r < nright; r += WARP) {
             const DeviceDeterminant ket = right[r];
             T h, o;
             switch (route(bra, ket, 2, orthonormal)) {
@@ -209,14 +218,15 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
             ssum = multiply_add(o, c[r], ssum);
         }
 
-        T htotal = reduce(hsum, shared);
-        __syncthreads();
-        T stotal = reduce(ssum, shared);
-        if (threadIdx.x == 0) {
-            v[l] = htotal;
-            s[l] = stotal;
+        // Sum the lanes' shares into lane zero in a fixed tree.
+        for (int offset = WARP / 2; offset > 0; offset /= 2) {
+            hsum += shuffle_down(hsum, offset);
+            ssum += shuffle_down(ssum, offset);
         }
-        __syncthreads();
+        if (lane == 0) {
+            v[l] = hsum;
+            s[l] = ssum;
+        }
     }
 }
 
@@ -268,7 +278,8 @@ extern "C" __global__ void build_hamiltonian_overlap_block(
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
-    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
+    WickScratch w = wick_scratch(
+        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
     for (unsigned long long k = thread; k < nleft * nright; k += nthread) {
         unsigned long long l = k / nright;

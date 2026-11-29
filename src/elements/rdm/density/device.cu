@@ -81,6 +81,38 @@ __device__ T calculate_spin_transition_pair_orthogonal(
     return 0.0;
 }
 
+/// @brief Contraction labels of an augmented transition-density determinant in operator order,
+/// the bra pairs, the external pair `(n_{\text{mo}} + \mu, n_{\text{mo}} + \nu)` and the ket pairs,
+/// as `xw_rdmk_same_m0_gen_prepared` places them: the ket labels move up to make room.
+/// @tparam Labels Label array: registers for the fixed ranks, interleaved scratch otherwise.
+/// @param spin Same-spin intermediates of the combination.
+/// @param bra Bra spin-string occupation.
+/// @param ket Ket spin-string occupation.
+/// @param external External pair `(\mu, \nu)`.
+/// @param rx Number of bra pairs.
+/// @param rows Row labels to write.
+/// @param cols Column labels to write.
+/// @return The augmented order `L + 1`.
+template <typename Labels>
+__device__ int construct_rdm_indices(
+    const DeviceWicksSpin &spin,
+    const unsigned long long *bra,
+    const unsigned long long *ket,
+    const int (&external)[2],
+    int rx,
+    Labels rows,
+    Labels cols
+) {
+    int l = construct_determinant_indices(spin, bra, ket, rows, cols);
+    for (int i = l - 1; i >= rx; --i) {
+        rows[i + 1] = rows[i];
+        cols[i + 1] = cols[i];
+    }
+    rows[rx] = (int)spin.nmo + external[0];
+    cols[rx] = (int)spin.nmo + external[1];
+    return l + 1;
+}
+
 /// @brief One element `\tilde\Gamma^\sigma_{\mu\nu}` of the covariant transition density of two
 /// determinants of different parents, the counterpart of one spin of
 /// `calculate_spin_transition_pair_wicks`: the rank-one transition densities of the spin's
@@ -112,47 +144,44 @@ __device__ T calculate_spin_transition_pair_wicks(
     const WickScratch &w,
     double tol
 ) {
-    // Branch `k` of this spin is combination `(k, 0)` for alpha and `(0, k)` for beta; every
+    // Branch `b` of this spin is combination `(b, 0)` for alpha and `(0, b)` for beta; every
     // branch shares the orbital spaces and so the labels.
     const int k = 1;
     unsigned long long branches = s == 0 ? pair.na : pair.nb;
     unsigned long long step = s == 0 ? pair.nb : 1;
     const DeviceWicksSpin &first = combinations[pair.start].spin[s];
-    int nmo = (int)first.nmo;
     int nocc = (int)first.nocc;
     if (k > nocc) {
         return 0.0;
     }
+    const int external[2] = {mu, nu};
     int rx = excitation_rank(bra.occupation[s], nocc);
     bool fixed = rx <= MAXEXCIT && excitation_rank(ket.occupation[s], nocc) <= MAXEXCIT;
 
-    // Labels in operator order: bra pairs, the external pair, ket pairs.
-    int fixed_rows[MAXL + 1], fixed_cols[MAXL + 1];
-    int *rows = fixed ? fixed_rows : w.rows[s];
-    int *cols = fixed ? fixed_cols : w.cols[s];
-    int l = construct_determinant_indices(first, bra.occupation[s], ket.occupation[s], rows, cols);
-    for (int i = l - 1; i >= rx; --i) {
-        rows[i + k] = rows[i];
-        cols[i + k] = cols[i];
-    }
-    rows[rx] = nmo + mu;
-    cols[rx] = nmo + nu;
-    int d = l + k;
-
     T sum = 0.0;
-    for (unsigned long long b = 0; b < branches; ++b) {
-        unsigned long long c = pair.start + b * step;
-        const DeviceWicksSpin &spin = combinations[c].spin[s];
-        const DeviceRdmFundamental &f = fundamentals[2 * c + s];
-        if ((int)spin.m > d) {
-            continue;
+    if (fixed) {
+        int rows[MAXL + 1], cols[MAXL + 1];
+        int d = construct_rdm_indices(
+            first, bra.occupation[s], ket.occupation[s], external, rx, rows, cols);
+        for (unsigned long long b = 0; b < branches; ++b) {
+            unsigned long long c = pair.start + b * step;
+            const DeviceWicksSpin &spin = combinations[c].spin[s];
+            if ((int)spin.m <= d) {
+                const DeviceRdmFundamental &f = fundamentals[2 * c + s];
+                sum += dispatch_rdm_ranks<1>(d, spin, f, rdm, rows, cols, rx, k, tol);
+            }
         }
-        if (fixed) {
-            sum += dispatch_rdm_ranks<1>(d, spin, f, rdm, rows, cols, rx, k, tol);
-        } else if (spin.m == 0) {
-            sum += xw_rdmk_same_m0_gen(spin, f, rdm, s, d, rx, k, w, tol);
-        } else {
-            sum += xw_rdmk_same_gen(spin, f, rdm, s, d, rx, k, w, tol);
+    } else {
+        int d = construct_rdm_indices(
+            first, bra.occupation[s], ket.occupation[s], external, rx, w.rows[s], w.cols[s]);
+        for (unsigned long long b = 0; b < branches; ++b) {
+            unsigned long long c = pair.start + b * step;
+            const DeviceWicksSpin &spin = combinations[c].spin[s];
+            if ((int)spin.m <= d) {
+                const DeviceRdmFundamental &f = fundamentals[2 * c + s];
+                sum += spin.m == 0 ? xw_rdmk_same_m0_gen(spin, f, rdm, s, d, rx, k, w, tol)
+                                   : xw_rdmk_same_gen(spin, f, rdm, s, d, rx, k, w, tol);
+            }
         }
     }
 
@@ -184,7 +213,8 @@ extern "C" __global__ void spin_transition_overlaps(
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
-    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
+    WickScratch w = wick_scratch(
+        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
     for (unsigned long long k = thread; k < nstate * nstate; k += nthread) {
         const DeviceDeterminant bra = states[k / nstate];
@@ -252,7 +282,8 @@ extern "C" __global__ void noci_density(
     __shared__ alignas(T) unsigned char storage[THREADS * sizeof(T)];
     T *shared = reinterpret_cast<T *>(storage);
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
-    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
+    WickScratch w = wick_scratch(
+        scratch, thread, (unsigned long long)gridDim.x * blockDim.x, (int)lmax);
 
     for (unsigned long long e = blockIdx.x; e < nao * nao; e += gridDim.x) {
         int mu = (int)(e / nao);

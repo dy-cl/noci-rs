@@ -3,12 +3,14 @@
 // `det_const`, `adjugate_transpose_const` and `second_minor_const` keep their matrices in
 // registers, as the fixed-rank kernels use them; `det_dynamic`, `adjugate_transpose_dynamic` and
 // `second_minor_dynamic` take the order at run time and a caller-supplied work area, as the generic
-// evaluators use them. Every determinant and cofactor matrix comes from the pivot-free
+// evaluators use them, on matrices in the per-thread scratch interleaved across the grid. Every
+// determinant and cofactor matrix comes from the pivot-free
 // Faddeev-LeVerrier recurrence, which serves singular matrices and every order alike. `idx4` is the
 // row-major rank-four tensor index. Matrices hold the chemistry scalar `T` of `gpu/scalar.cuh`.
 
 #pragma once
 
+#include "gpu/interleaved.cuh"
 #include "gpu/scalar.cuh"
 
 /// @brief Determinant of a row-major `N x N` matrix by the Faddeev-LeVerrier recurrence, the
@@ -182,13 +184,13 @@ __device__ void second_minor_const(
 /// @param n Order.
 /// @param work Work area of `2 n^2` entries.
 /// @return The determinant, one for `n = 0`.
-__device__ T det_dynamic(const T *matrix, int n, T *work) {
+__device__ T det_dynamic(Interleaved<T> matrix, int n, Interleaved<T> work) {
     if (n == 0) {
         return 1.0;
     }
 
-    T *b = work;
-    T *product = work + n * n;
+    Interleaved<T> b = work;
+    Interleaved<T> product = work + n * n;
 
     // Start the recurrence with `B_0 = I`.
     for (int i = 0; i < n * n; ++i) {
@@ -238,14 +240,14 @@ __device__ T det_dynamic(const T *matrix, int n, T *work) {
 /// @param work Work area of `2 n^2` entries.
 /// @return The determinant, one for `n = 0`.
 __device__ T adjugate_transpose_dynamic(
-    T *cof, const T *matrix, int n, T *work
+    Interleaved<T> cof, Interleaved<T> matrix, int n, Interleaved<T> work
 ) {
     if (n == 0) {
         return 1.0;
     }
 
-    T *b = work;
-    T *product = work + n * n;
+    Interleaved<T> b = work;
+    Interleaved<T> product = work + n * n;
 
     for (int i = 0; i < n * n; ++i) {
         b[i] = 0.0;
@@ -307,7 +309,7 @@ __device__ T adjugate_transpose_dynamic(
 /// @param z First removed column.
 /// @param y Second removed column.
 __device__ void second_minor_dynamic(
-    T *minor, const T *matrix, int n, int eta, int xi, int z, int y
+    Interleaved<T> minor, Interleaved<T> matrix, int n, int eta, int xi, int z, int y
 ) {
     int k = 0;
     for (int row = 0; row < n; ++row) {
