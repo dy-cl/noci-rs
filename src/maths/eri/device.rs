@@ -67,6 +67,7 @@ impl<T: NOCIScalar> DeviceERIs<T> {
     ) -> Result<Self, DriverError> {
         let device = Device::new()?;
         let stream = &device.stream;
+
         let nbas = eri.shape()[0];
         let block = nbas * nbas * nbas;
 
@@ -103,24 +104,6 @@ impl<T: NOCIScalar> DeviceERIs<T> {
             nbas,
             scratch: Mutex::new(scratch),
         })
-    }
-
-    /// Copy an AO matrix or MO coefficient factor to the GPU in row-major order.
-    /// # Arguments:
-    /// - `self`: Integrals on the GPU.
-    /// - `a`: Host matrix.
-    /// # Returns:
-    /// - `CudaSlice<T::Device>`: The matrix on the GPU.
-    /// # Panics
-    /// - If the copy fails.
-    fn upload(
-        &self,
-        a: &Array2<T>,
-    ) -> CudaSlice<T::Device> {
-        let a = a.as_standard_layout();
-
-        upload(&self.device.stream, a.as_slice().expect("standard layout"))
-            .expect("failed to copy a matrix to the GPU")
     }
 }
 
@@ -164,11 +147,18 @@ impl<T: NOCIScalar> ERITransform<T> for DeviceERIs<T> {
         let (zero, one) = (T::zero(), T::one());
 
         // Hermitian MO integrals conjugate the bra-side coefficients `C^*_{\mu p}` and
-        // `C^*_{\lambda r}`; the transposes are the left factors of the products below.
-        let c_mu_t = self.upload(&c_mu_p.t().mapv(|z| z.conj()));
-        let c_nu_t = self.upload(&c_nu_q.t().to_owned());
-        let c_lam_t = self.upload(&c_lam_r.t().mapv(|z| z.conj()));
-        let c_sig_s = self.upload(c_sig_s);
+        // `C^*_{\lambda r}`; the transposes are the left factors of the products below, each
+        // copied to the GPU in row-major order.
+        let coefficients = |c: &Array2<T>| {
+            let c = c.as_standard_layout();
+            upload(&self.device.stream, c.as_slice().expect("standard layout"))
+                .expect("failed to copy MO coefficients to the GPU")
+        };
+
+        let c_mu_t = coefficients(&c_mu_p.t().mapv(|z| z.conj()));
+        let c_nu_t = coefficients(&c_nu_q.t().to_owned());
+        let c_lam_t = coefficients(&c_lam_r.t().mapv(|z| z.conj()));
+        let c_sig_s = coefficients(c_sig_s);
 
         let mut scratch = self.scratch.lock().expect("GPU ERI buffers poisoned");
         let DeviceERIAO2MOScratch {
@@ -257,9 +247,15 @@ impl<T: NOCIScalar> ERITransform<T> for DeviceERIs<T> {
     ) -> Array2<T> {
         let n = self.nbas;
         let stream = &self.device.stream;
-        let m = self.upload(m);
 
+        // Copy `M` to the GPU in row-major order and take the cuBLAS handle.
+        let m = upload(
+            stream,
+            m.as_standard_layout().as_slice().expect("standard layout"),
+        )
+        .expect("failed to copy an AO matrix to the GPU");
         let scratch = self.scratch.lock().expect("GPU ERI buffers poisoned");
+
         let mut j = stream
             .alloc_zeros::<T::Device>(n * n)
             .expect("failed to allocate a GPU Coulomb contraction");
@@ -276,7 +272,9 @@ impl<T: NOCIScalar> ERITransform<T> for DeviceERIs<T> {
             &mut j,
         );
 
+        // Return `J` to the host.
         let j = download::<T>(stream, &j).expect("failed to copy a Coulomb contraction");
+
         Array2::from_shape_vec((n, n), j).expect("Coulomb contraction shape")
     }
 
@@ -294,9 +292,15 @@ impl<T: NOCIScalar> ERITransform<T> for DeviceERIs<T> {
     ) -> Array2<T> {
         let n = self.nbas;
         let stream = &self.device.stream;
-        let m = self.upload(m);
 
+        // Copy `M` to the GPU in row-major order and take the cuBLAS handle.
+        let m = upload(
+            stream,
+            m.as_standard_layout().as_slice().expect("standard layout"),
+        )
+        .expect("failed to copy an AO matrix to the GPU");
         let scratch = self.scratch.lock().expect("GPU ERI buffers poisoned");
+
         let mut k = stream
             .alloc_zeros::<T::Device>(n * n)
             .expect("failed to allocate a GPU exchange contraction");
@@ -313,7 +317,9 @@ impl<T: NOCIScalar> ERITransform<T> for DeviceERIs<T> {
             &mut k,
         );
 
+        // Return `K` to the host.
         let k = download::<T>(stream, &k).expect("failed to copy an exchange contraction");
+
         Array2::from_shape_vec((n, n), k).expect("exchange contraction shape")
     }
 }
