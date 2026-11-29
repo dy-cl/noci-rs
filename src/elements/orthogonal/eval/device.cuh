@@ -36,6 +36,22 @@ struct DeviceOrthogonalParent {
     unsigned long long ab;
 };
 
+/// @brief Apply `f` to every orbital an occupation holds, in ascending order, reading the bits
+/// directly rather than listing them.
+/// @tparam F Callable taking an orbital index.
+/// @param occupation Occupation bitstring.
+/// @param f Callable applied to each occupied orbital.
+template <typename F>
+__device__ void for_each_orbital(const unsigned long long *occupation, F f) {
+    for (int k = 0; k < WORDS; ++k) {
+        unsigned long long word = occupation[k];
+        while (word != 0) {
+            f(64 * k + __ffsll(word) - 1);
+            word &= word - 1;
+        }
+    }
+}
+
 /// @brief Excitation of the bra measured from the ket, the counterpart of `connection_data`.
 /// @param bra Bra determinant.
 /// @param ket Ket determinant of the same parent.
@@ -111,14 +127,7 @@ __device__ void xw_fock_orthogonal(
         // `F_xx = \sum_{i \in O_\alpha} F^\alpha_{ii} + \sum_{i \in O_\beta} F^\beta_{ii}`.
         T value = 0.0;
         for (int spin = 0; spin < 2; ++spin) {
-            for (int k = 0; k < WORDS; ++k) {
-                unsigned long long word = ket.occupation[spin][k];
-                while (word != 0) {
-                    int i = 64 * k + __ffsll(word) - 1;
-                    value += fock[spin][i * n + i];
-                    word &= word - 1;
-                }
-            }
+            for_each_orbital(ket.occupation[spin], [&](int i) { value += fock[spin][i * n + i]; });
         }
         *f = value;
         *s = 1.0;
@@ -161,38 +170,24 @@ __device__ void xw_hamiltonian_orthogonal(
     const T *one[2] = {integrals + parent.ha, integrals + parent.hb};
     const T *same[2] = {integrals + parent.aa, integrals + parent.bb};
     const T *ab = integrals + parent.ab;
-    int occupied[2][64 * WORDS];
-    int nocc[2] = {
-        ones(ket.occupation[0], occupied[0], 64 * WORDS),
-        ones(ket.occupation[1], occupied[1], 64 * WORDS),
-    };
 
     if (total == 0) {
         // `H_xx = E_nuc + \sum_{i\sigma} h^\sigma_{ii} + \frac12 \sum_{ij\sigma} \langle ii||jj\rangle
         //        + \sum_{i \in O_\alpha, j \in O_\beta} (ii|jj)`.
         T value = enuc;
         for (int spin = 0; spin < 2; ++spin) {
-            for (int k = 0; k < nocc[spin]; ++k) {
-                int i = occupied[spin][k];
-                value += one[spin][i * n + i];
-            }
+            for_each_orbital(ket.occupation[spin], [&](int i) { value += one[spin][i * n + i]; });
         }
         for (int spin = 0; spin < 2; ++spin) {
-            for (int k = 0; k < nocc[spin]; ++k) {
-                for (int l = 0; l < nocc[spin]; ++l) {
-                    int i = occupied[spin][k];
-                    int j = occupied[spin][l];
+            for_each_orbital(ket.occupation[spin], [&](int i) {
+                for_each_orbital(ket.occupation[spin], [&](int j) {
                     value += 0.5 * same[spin][idx4(n, i, i, j, j)];
-                }
-            }
+                });
+            });
         }
-        for (int k = 0; k < nocc[0]; ++k) {
-            for (int l = 0; l < nocc[1]; ++l) {
-                int i = occupied[0][k];
-                int j = occupied[1][l];
-                value += ab[idx4(n, i, i, j, j)];
-            }
-        }
+        for_each_orbital(ket.occupation[0], [&](int i) {
+            for_each_orbital(ket.occupation[1], [&](int j) { value += ab[idx4(n, i, i, j, j)]; });
+        });
         *h = value;
         *s = 1.0;
         return;
@@ -207,16 +202,14 @@ __device__ void xw_hamiltonian_orthogonal(
         int i = holes[spin][0];
         int a = particles[spin][0];
         T value = one[spin][a * n + i];
-        for (int k = 0; k < nocc[spin]; ++k) {
-            int j = occupied[spin][k];
+        for_each_orbital(ket.occupation[spin], [&](int j) {
             if (j != i) {
                 value += same[spin][idx4(n, a, i, j, j)];
             }
-        }
-        for (int k = 0; k < nocc[other]; ++k) {
-            int j = occupied[other][k];
+        });
+        for_each_orbital(ket.occupation[other], [&](int j) {
             value += spin == 0 ? ab[idx4(n, a, i, j, j)] : ab[idx4(n, j, j, i, a)];
-        }
+        });
         *h = phase * value;
         return;
     }

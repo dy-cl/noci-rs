@@ -163,13 +163,18 @@ pub(crate) struct Device {
 
 impl Device {
     /// Open the GPU chosen for this rank by `select`, or the first without one, and take its
-    /// default stream.
+    /// default stream, on which all work is ordered without event tracking.
     /// # Arguments:
     /// - None.
     /// # Returns:
     /// - `Result<Device, DriverError>`: The device, or the driver error that prevented opening it.
     pub(crate) fn new() -> Result<Self, DriverError> {
         let context = CudaContext::new(ORDINAL.get().copied().unwrap_or(0))?;
+
+        // SAFETY: every transfer and launch runs in order on the default stream, so no buffer is
+        // shared between streams and the events cudarc records on each buffer to order such
+        // sharing are never needed; without them each allocation costs no event creation.
+        unsafe { context.disable_event_tracking() };
         let stream = context.default_stream();
         let sms =
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
