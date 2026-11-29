@@ -150,6 +150,7 @@ impl<T: StateScalar> ERITransform<T> for Array4<f64> {
                     row[t] = acc;
                 }
             });
+
         j
     }
 
@@ -181,6 +182,7 @@ impl<T: StateScalar> ERITransform<T> for Array4<f64> {
                     row[t] = acc;
                 }
             });
+
         k
     }
 }
