@@ -12,7 +12,8 @@
 // where `D` holds the source amplitudes at their spin strings. A transient pair regenerates its
 // tables on every application with `build_spin_one_body_factor_rows`, from the Wick intermediates
 // of `elements/nonorthogonalwicks/eval/device.cuh`. Same-parent pairs of an orthonormal parent apply
-// tabulated Slater-Condon couplings instead.
+// tabulated Slater-Condon couplings instead. `one_body_diagonals` evaluates the diagonal pairs
+// `(I, I)` by the general pair dispatch, as the host's `one_body_diagonals` does.
 //
 // Factor tables and Slater-Condon couplings are in the chemistry scalar `T`; the vectors, the
 // overlap shift `\lambda` and the first contractions are in the Krylov scalar `R`.
@@ -22,6 +23,8 @@
 // does; the partial products are summed over ranks afterwards.
 
 #include "elements/nonorthogonalwicks/eval/device.cuh"
+#include "elements/orthogonal/eval/device.cuh"
+#include "elements/pairs/device.cuh"
 
 /// Number of threads in a warp.
 #define WARP 32
@@ -264,5 +267,73 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
             xw_spin_factor(
                 pairs[pair], combinations, slab, source, target, s, w, &overlap[k], &fock[k]);
         }
+    }
+}
+
+/// @brief Diagonals `M_{II} = F_{II} + \lambda S_{II}` and `S_{II}` of every determinant, the
+/// counterpart of `OneBodyFactorisation::one_body_diagonals`. Each diagonal pair takes the engine
+/// `route` chooses: the Slater-Condon integrals of `DeviceOrthogonal` for an orthonormal parent,
+/// otherwise the Wick spin factors, `S = S_\alpha S_\beta` and `F = F_\alpha S_\beta + S_\alpha
+/// F_\beta`. Threads take determinants in a fixed stride of the grid, each with its own scratch
+/// slice.
+/// @param pairs Location of each ordered reference pair's combinations, or null without the Wick
+/// intermediates on the GPU.
+/// @param combinations Wick intermediates of every combination, or null.
+/// @param nref Number of references.
+/// @param slab Device slab of `DeviceWicks`, or null.
+/// @param parents Orthogonal integrals record of each parent.
+/// @param integrals Device array of `DeviceOrthogonal`.
+/// @param dets Every determinant, in vector order.
+/// @param ndet Number of determinants.
+/// @param scratch Wick scratch of every thread of the grid.
+/// @param lmax Largest contraction order of either spin.
+/// @param lambda Overlap shift `\lambda`.
+/// @param m_diag Diagonal of `F + \lambda S` to write.
+/// @param s_diag Diagonal of `S` to write.
+extern "C" __global__ void one_body_diagonals(
+    const DeviceWicksPair *pairs,
+    const DeviceWicksCombination *combinations,
+    unsigned long long nref,
+    const T *slab,
+    const DeviceOrthogonalParent *parents,
+    const T *integrals,
+    const DeviceDeterminant *dets,
+    unsigned long long ndet,
+    T *scratch,
+    unsigned long long lmax,
+    T lambda,
+    T *m_diag,
+    T *s_diag
+) {
+    unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
+    unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
+    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
+
+    for (unsigned long long k = thread; k < ndet; k += nthread) {
+        const DeviceDeterminant det = dets[k];
+        T f = 0.0;
+        T s = 0.0;
+        switch (route(det, det, 1, parents[det.parent].fock)) {
+            case RouteZero:
+                break;
+            case RouteOrthogonal:
+                xw_fock_orthogonal(parents[det.parent], integrals, det, det, &f, &s);
+                break;
+            case RouteWicks: {
+                const DeviceWicksPair &pair = pairs[det.parent * nref + det.parent];
+                T factors[2][2];
+                for (int spin = 0; spin < 2; ++spin) {
+                    const DeviceSpinString string = spin_string(det, spin);
+                    xw_spin_factor(
+                        pair, combinations, slab, string, string, spin, w, &factors[spin][0],
+                        &factors[spin][1]);
+                }
+                s = factors[0][0] * factors[1][0];
+                f = factors[0][1] * factors[1][0] + factors[0][0] * factors[1][1];
+                break;
+            }
+        }
+        m_diag[k] = f + lambda * s;
+        s_diag[k] = s;
     }
 }

@@ -21,12 +21,12 @@ use cudarc::driver::{CudaFunction, CudaSlice, DriverError, LaunchConfig, PushKer
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::determinant::{DeviceSpinString, NOCIIndex, SpinStringData};
+use crate::determinant::{DeviceDeterminant, DeviceSpinString, NOCIIndex, SpinStringData};
 use crate::elements::nonorthogonalwicks::DeviceWicks;
 use crate::elements::{
-    FockData, NOCIData, calculate_f_pair_orthogonal, calculate_s_pair_orthogonal,
+    DeviceOrthogonal, FockData, NOCIData, calculate_f_pair_orthogonal, calculate_s_pair_orthogonal,
 };
-use crate::gpu::{Device, Fatbins, fatbins, threads, upload};
+use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
 
 // Parent/sibling imports.
 use super::super::contracted::{DeviceContractedKernels, DeviceContractedPair};
@@ -181,6 +181,8 @@ struct DeviceOneBodyKernels {
     orthogonal: CudaFunction,
     /// Kernel `build_spin_one_body_factor_rows`.
     factors: CudaFunction,
+    /// Kernel `one_body_diagonals`.
+    diagonals: CudaFunction,
     /// Kernels of the contraction form with their cuBLAS handle.
     contracted: DeviceContractedKernels,
 }
@@ -191,6 +193,9 @@ pub(crate) struct DeviceOneBody<T: NOCIScalar> {
     pub(crate) device: Device,
     /// Parent pairs in the host factorisation's order.
     blocks: Vec<DeviceOneBodyBlock<T>>,
+    /// Slater-Condon integrals of the orthonormal parents under the factorisation's Fock, read by
+    /// the diagonal pairs.
+    orthogonal: DeviceOrthogonal<T>,
     /// Length of the determinant vectors.
     n: usize,
     /// Number of parents, which with a contracted pair's parents decides the worker applying it.
@@ -498,9 +503,11 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
         }
 
         let grid = (BLOCKS * device.sms).max(1) as u32;
+        let orthogonal = DeviceOrthogonal::new(stream, data, Some(fock))?;
 
         Ok(Self {
             kernels: [OnceLock::new(), OnceLock::new()],
+            orthogonal,
             device,
             blocks,
             n,
@@ -530,6 +537,7 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
             second: module.load_function("apply_one_body_factorised_second")?,
             orthogonal: module.load_function("apply_one_body_orthogonal")?,
             factors: module.load_function("build_spin_one_body_factor_rows")?,
+            diagonals: module.load_function("one_body_diagonals")?,
             contracted: DeviceContractedKernels::new::<T, R>(&self.device)?,
         };
         Ok(slot.get_or_init(|| kernels))
@@ -643,6 +651,82 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
         }
 
         Ok(y)
+    }
+
+    /// Diagonals `M_{II} = F_{II} + \lambda S_{II}` and `S_{II}` of every determinant, the
+    /// counterpart of `OneBodyFactorisation::one_body_diagonals`, by the general pair dispatch. The
+    /// Wick route needs the intermediates on the GPU, so without them every parent must be
+    /// orthonormal.
+    /// # Arguments:
+    /// - `self`: Device operator.
+    /// - `data`: Shared NOCI data with the GPU copy of the Wick intermediates, if any.
+    /// - `lambda`: Scalar overlap shift in `F + \lambda S`.
+    /// # Returns:
+    /// - `Result<(Vec<T>, Vec<T>), DriverError>`: Diagonal of `F + \lambda S` and diagonal of `S`.
+    pub(crate) fn one_body_diagonals(
+        &self,
+        data: &NOCIData<'_, T>,
+        lambda: T,
+    ) -> Result<(Vec<T>, Vec<T>), DriverError> {
+        let kernels = self.kernels::<T>()?;
+        let stream = &self.device.stream;
+        let ndet = data.space.len();
+
+        // Every determinant in vector order, with the largest excitation rank of either spin
+        // bounding the contraction order of a diagonal pair.
+        let indices = (0..ndet).map(NOCIIndex).collect::<Vec<_>>();
+        let dets = indices
+            .iter()
+            .map(|&i| DeviceDeterminant::new(data.space, i))
+            .collect::<Vec<_>>();
+        let rank = indices
+            .iter()
+            .map(|&i| {
+                let alpha = usize::from(data.space.alpha(i).data.cache.rank);
+                let beta = usize::from(data.space.beta(i).data.cache.rank);
+                alpha.max(beta)
+            })
+            .max()
+            .unwrap_or(0);
+        let lmax = (2 * rank).max(1);
+        let wick = (11 * lmax * lmax + 2 * lmax) * self.grid as usize * THREADS as usize;
+
+        let dets = stream.clone_htod(&dets)?;
+        let mut scratch = stream.alloc_zeros::<T::Device>(wick)?;
+        let mut m_diag = stream.alloc_zeros::<T::Device>(ndet.max(1))?;
+        let mut s_diag = stream.alloc_zeros::<T::Device>(ndet.max(1))?;
+        let (ndet64, lmax64, lambda) = (ndet as u64, lmax as u64, lambda.to_device());
+        let config = LaunchConfig {
+            grid_dim: (self.grid, 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        // Without the Wick intermediates on the GPU the Wick route is never taken, and null
+        // pointers stand in for them.
+        let none = 0u64;
+        let nref = data.device.map_or(0, |wicks| wicks.nref as u64);
+        let mut launch = stream.launch_builder(&kernels.diagonals);
+        match data.device {
+            Some(wicks) => {
+                launch.arg(&wicks.pairs).arg(&wicks.combinations);
+                launch.arg(&nref).arg(&wicks.slab)
+            }
+            None => launch.arg(&none).arg(&none).arg(&none).arg(&none),
+        };
+        launch
+            .arg(&self.orthogonal.parents)
+            .arg(&self.orthogonal.integrals);
+        launch.arg(&dets).arg(&ndet64);
+        launch.arg(&mut scratch).arg(&lmax64).arg(&lambda);
+        launch.arg(&mut m_diag).arg(&mut s_diag);
+        unsafe { launch.launch(config) }?;
+
+        let mut m_diag = download(stream, &m_diag)?;
+        let mut s_diag = download(stream, &s_diag)?;
+        m_diag.truncate(ndet);
+        s_diag.truncate(ndet);
+        Ok((m_diag, s_diag))
     }
 
     /// Apply one factorised parent pair, the counterpart of

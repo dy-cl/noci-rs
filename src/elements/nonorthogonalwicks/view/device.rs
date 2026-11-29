@@ -10,14 +10,20 @@
 //! the chemistry scalar `T` of the view, and the scalar fields of the records its GPU layout `S`,
 //! so the records match the CUDA structs of `eval/device.cuh` compiled for that scalar.
 
+// Standard library imports.
+use std::sync::Arc;
+
 // External crate imports.
-use cudarc::driver::{CudaSlice, DeviceRepr, DriverError};
+use cudarc::driver::{CudaSlice, CudaStream, DeviceRepr, DriverError};
+use ndarray::Array2;
 
 // Crate-root imports.
 use crate::NOCIScalar;
+use crate::determinant::ParentDeterminant;
 use crate::gpu::Device;
 
 // Parent/sibling imports.
+use super::super::eval::extend_rdm_d;
 use super::WicksView;
 
 /// Sum of the assignments `(m_1, m_2, m_{\text{other}}, m_{\text{fixed}})` of each stored
@@ -103,7 +109,21 @@ pub(crate) struct DeviceWicksPair {
     nb: u64,
 }
 
+/// Extended contractions of one combination and spin in the external RDM basis, as offsets into
+/// the slab of `DeviceRdmFundamentals`, matching the CUDA struct of the same name.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DeviceRdmFundamental {
+    /// Extended `X^{(m_i)}`, row-major `n x n`.
+    x: [u64; 2],
+    /// Extended `Y^{(m_i)}`, row-major `n x n`.
+    y: [u64; 2],
+    /// Dimension `n_{\text{mo}} + n_{\text{RDM}}`.
+    n: u64,
+}
+
 // Plain data with a C layout, so the driver may copy them byte for byte.
+unsafe impl DeviceRepr for DeviceRdmFundamental {}
 unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksSpin<S> {}
 unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksMixed<S> {}
 unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksCombination<S> {}
@@ -278,5 +298,90 @@ impl<T: NOCIScalar> DeviceWicks<T> {
         }
 
         stream.memcpy_htod(&self.records, &mut self.combinations)
+    }
+}
+
+/// The extended contractions of every combination on a GPU, the counterpart of the
+/// `RdmFundamental` that `xw_rdmk_same_prepared_batched` forms for each determinant pair: the
+/// contractions `extend_rdm_d` gives in the AO basis, formed here once per combination and spin.
+/// Records stand in the order of the combinations of `DeviceWicks`, alpha then beta.
+pub(crate) struct DeviceRdmFundamentals<T: NOCIScalar> {
+    /// Record of each combination and spin.
+    pub(crate) records: CudaSlice<DeviceRdmFundamental>,
+    /// Every extended contraction, located by the records.
+    pub(crate) slab: CudaSlice<T::Device>,
+}
+
+impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
+    /// Extend the contractions of every combination and spin into the AO basis of the reference
+    /// orbitals and copy them to a GPU.
+    /// # Arguments:
+    /// - `stream`: Stream of the GPU.
+    /// - `view`: Wick intermediates.
+    /// - `parents`: Reference determinants, whose orbitals span the AO basis.
+    /// # Returns:
+    /// - `Result<DeviceRdmFundamentals<T>, DriverError>`: The contractions on the GPU.
+    pub(crate) fn new(
+        stream: &Arc<CudaStream>,
+        view: &WicksView<T>,
+        parents: &[ParentDeterminant<T>],
+    ) -> Result<Self, DriverError> {
+        let nref = view.nref;
+        let mut slab: Vec<T::Device> = Vec::new();
+        let mut records = Vec::new();
+
+        // Append one matrix and return where it starts.
+        let mut push = |values: Array2<T>| {
+            let offset = slab.len() as u64;
+            slab.extend(values.iter().map(|v| v.to_device()));
+            offset
+        };
+
+        for x in 0..nref {
+            for w in 0..nref {
+                let idx = x * nref + w;
+                let branches = &view.branches[idx];
+                for ia in 0..branches.na {
+                    for ib in 0..branches.nb {
+                        let pair = view.combination(idx, ia, ib, false);
+                        let coefficients = [
+                            (&pair.aa, &parents[x].ca, &parents[w].ca),
+                            (&pair.bb, &parents[x].cb, &parents[w].cb),
+                        ];
+                        for (spin, bra, ket) in coefficients {
+                            let nao = bra.nrows();
+                            let mut record = DeviceRdmFundamental {
+                                n: (spin.nmo + nao) as u64,
+                                ..Default::default()
+                            };
+
+                            // The `m_i = 1` endpoint is needed only when `m > 0`.
+                            for mi in 0..1 + usize::from(spin.m > 0) {
+                                record.x[mi] = push(extend_rdm_d(
+                                    spin,
+                                    &spin.x(mi),
+                                    &spin.xrdm(mi, nao),
+                                    bra,
+                                    ket,
+                                ));
+                                record.y[mi] = push(extend_rdm_d(
+                                    spin,
+                                    &spin.y(mi),
+                                    &spin.yrdm(mi, nao),
+                                    bra,
+                                    ket,
+                                ));
+                            }
+                            records.push(record);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            records: stream.clone_htod(&records)?,
+            slab: stream.clone_htod(&slab)?,
+        })
     }
 }

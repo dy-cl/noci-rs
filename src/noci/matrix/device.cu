@@ -219,3 +219,82 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
         __syncthreads();
     }
 }
+
+/// @brief Hamiltonian and overlap elements `H_{lr}` and `S_{lr}` of a block of determinant pairs,
+/// the counterpart of `calculate_matrix_elements_dense` in `build_noci_hs`: every pair of a bra
+/// row and a ket column, or for a symmetric block only those on and above the diagonal, the rest
+/// left zero for the host to fill. Bras and kets come sorted, each with its position in the
+/// caller's order, where its elements are written and which decides the diagonal. Each pair takes
+/// the engine `route` chooses. Threads take pairs in a fixed stride of the grid, each with its own
+/// scratch slice.
+/// @param pairs Location of each ordered reference pair's combinations, or null without the Wick
+/// intermediates on the GPU.
+/// @param combinations Wick intermediates of every combination, or null.
+/// @param nref Number of references.
+/// @param slab Device slab of `DeviceWicks`, or null.
+/// @param parents Orthogonal integrals record of each parent.
+/// @param integrals Device array of `DeviceOrthogonal`.
+/// @param scratch Scratch of every thread of the grid.
+/// @param lmax Largest contraction order of either spin over the block.
+/// @param left Bra determinants, sorted.
+/// @param rows Row of each bra in the caller's order.
+/// @param nleft Number of bra determinants.
+/// @param right Ket determinants, sorted.
+/// @param columns Column of each ket in the caller's order.
+/// @param nright Number of ket determinants.
+/// @param symmetric Whether only the pairs on and above the diagonal are evaluated.
+/// @param enuc Nuclear repulsion energy.
+/// @param h Hamiltonian block to write, row-major `nleft x nright`.
+/// @param s Overlap block to write, row-major `nleft x nright`.
+extern "C" __global__ void build_hamiltonian_overlap_block(
+    const DeviceWicksPair *pairs,
+    const DeviceWicksCombination *combinations,
+    unsigned long long nref,
+    const T *slab,
+    const DeviceOrthogonalParent *parents,
+    const T *integrals,
+    T *scratch,
+    unsigned long long lmax,
+    const DeviceDeterminant *left,
+    const unsigned long long *rows,
+    unsigned long long nleft,
+    const DeviceDeterminant *right,
+    const unsigned long long *columns,
+    unsigned long long nright,
+    int symmetric,
+    double enuc,
+    T *h,
+    T *s
+) {
+    unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
+    unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
+    WickScratch w = wick_scratch(scratch + thread * wick_scratch_size(lmax), (int)lmax);
+
+    for (unsigned long long k = thread; k < nleft * nright; k += nthread) {
+        unsigned long long l = k / nright;
+        unsigned long long r = k % nright;
+        unsigned long long at = rows[l] * nright + columns[r];
+        if (symmetric && columns[r] < rows[l]) {
+            continue;
+        }
+
+        const DeviceDeterminant bra = left[l];
+        const DeviceDeterminant ket = right[r];
+        T hk = 0.0;
+        T sk = 0.0;
+        switch (route(bra, ket, 2, parents[bra.parent].hamiltonian)) {
+            case RouteZero:
+                break;
+            case RouteOrthogonal:
+                xw_hamiltonian_orthogonal(parents[bra.parent], integrals, bra, ket, enuc, &hk, &sk);
+                break;
+            case RouteWicks: {
+                const DeviceWicksPair &pair = pairs[bra.parent * nref + ket.parent];
+                xw_hamiltonian_overlap(pair, combinations, slab, bra, ket, enuc, w, &hk, &sk);
+                break;
+            }
+        }
+        h[at] = hk;
+        s[at] = sk;
+    }
+}

@@ -62,6 +62,34 @@ __device__ inline complex multiply_add(complex a, double b, complex c) {
     return a * b + c;
 }
 
+/// @brief Complex conjugate of a real number, the number itself.
+/// @param x Number.
+/// @return `x`.
+__device__ inline double conjugate(double x) {
+    return x;
+}
+
+/// @brief Complex conjugate.
+/// @param x Number.
+/// @return `x^*`.
+__device__ inline complex conjugate(complex x) {
+    return cuda::std::conj(x);
+}
+
+/// @brief Magnitude of a real number, the counterpart of `abs` on the host.
+/// @param x Number.
+/// @return `|x|`.
+__device__ inline double magnitude(double x) {
+    return fabs(x);
+}
+
+/// @brief Magnitude of a complex number, the counterpart of `abs` on the host.
+/// @param x Number.
+/// @return `|x|`.
+__device__ inline double magnitude(complex x) {
+    return cuda::std::abs(x);
+}
+
 /// @brief The value of a lane `offset` lanes further along the warp, for every lane of the warp.
 /// @param value This lane's value.
 /// @param offset Lanes to look ahead.

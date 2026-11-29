@@ -5,7 +5,7 @@ mod device;
 
 // Crate-visible type re-exports.
 #[cfg(feature = "gpu")]
-pub(crate) use device::DeviceWicks;
+pub(crate) use device::{DeviceRdmFundamentals, DeviceWicks};
 
 // Standard library imports.
 use std::ops::Deref;

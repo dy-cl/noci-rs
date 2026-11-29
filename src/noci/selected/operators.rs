@@ -124,7 +124,7 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
         // Every row comes from the GPU when it holds the Wick intermediates, otherwise from the
         // host.
         #[cfg(feature = "gpu")]
-        let device = match DeviceNOCIRows::new(data, fock) {
+        let device = match DeviceNOCIRows::new(data, Some(fock)) {
             Some(Ok(device)) => Some(device),
             Some(Err(e)) => {
                 println!("  GPU unavailable for the couplings ({e}); using the host.");

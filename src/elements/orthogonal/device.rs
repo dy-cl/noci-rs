@@ -59,20 +59,21 @@ pub(crate) struct DeviceOrthogonal<T: NOCIScalar> {
 }
 
 impl<T: NOCIScalar> DeviceOrthogonal<T> {
-    /// Copy the integrals of every orthonormal parent.
+    /// Copy the integrals of every orthonormal parent: its Fock matrices when the generalised Fock
+    /// is given, and its Hamiltonian integrals when the Hamiltonian MO caches are.
     /// # Arguments:
     /// - `stream`: Stream of the GPU to copy to.
     /// - `data`: Shared NOCI data with the Hamiltonian MO caches, if any.
-    /// - `fock`: Current generalised-Fock data with the Fock MO caches.
+    /// - `fock`: Current generalised-Fock data with the Fock MO caches, if any.
     /// # Returns:
     /// - `Result<DeviceOrthogonal, DriverError>`: The integrals on the GPU.
     pub(crate) fn new(
         stream: &Arc<CudaStream>,
         data: &NOCIData<'_, T>,
-        fock: &FockData<'_, T>,
+        fock: Option<&FockData<'_, T>>,
     ) -> Result<Self, DriverError> {
         let mut slab: Vec<T> = Vec::new();
-        let nparent = fock.fock_mocache.len();
+        let nparent = data.space.parents().len();
         let mut parents = vec![DeviceOrthogonalParent::default(); nparent];
 
         // Append one array in logical order and return where it starts.
@@ -83,8 +84,9 @@ impl<T: NOCIScalar> DeviceOrthogonal<T> {
         };
 
         for (p, record) in parents.iter_mut().enumerate() {
-            let cache = &fock.fock_mocache[p];
-            if cache.orthogonal_slater_condon {
+            if let Some(cache) = fock.map(|fock| &fock.fock_mocache[p])
+                && cache.orthogonal_slater_condon
+            {
                 record.fock = 1;
                 record.n = cache.fa.nrows() as u64;
                 record.fa = push(&mut cache.fa.iter());

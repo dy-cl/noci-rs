@@ -142,7 +142,7 @@ impl Iterator for MCombinations {
 /// # Returns
 /// - `Array2<T>`: Extended fundamental-contraction matrix used to build augmented RDM determinants.
 #[inline(always)]
-pub(super) fn extend_rdm_d<T: NOCIScalar>(
+pub(in crate::elements::nonorthogonalwicks) fn extend_rdm_d<T: NOCIScalar>(
     w: &SameSpinView<'_, T>,
     d: &ArrayView2<'_, T>,
     d_rdm: &ArrayView2<'_, T>,

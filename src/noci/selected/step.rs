@@ -321,6 +321,8 @@ where
     let (da, db) = {
         let wview = wicks.as_ref().map(|ws| ws.view());
         let data = NOCIData::new(post.ao, space, input, post.tol, wview);
+        #[cfg(feature = "gpu")]
+        let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
         noci_density(&data, selected_space, coeffs)
     };
     let (fa, fb) = time_call!(crate::timers::selected::add_build_generalised_fock, {
@@ -785,6 +787,8 @@ where
             let wview = wicks.as_ref().map(|ws| ws.view());
             let data =
                 NOCIData::new(post.ao, &space, input, post.tol, wview).withmocache(post.mocache);
+            #[cfg(feature = "gpu")]
+            let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
             SNOCIBlocks::new(&data, &selected_space)
         };
 
@@ -1024,6 +1028,8 @@ where
             let wview = wicks.as_ref().map(|ws| ws.view());
             let data =
                 NOCIData::new(post.ao, &space, input, post.tol, wview).withmocache(post.mocache);
+            #[cfg(feature = "gpu")]
+            let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
             blocks.extend(&data, &selected_space, &state.selected);
 
             final_state = Some(state);

@@ -499,7 +499,8 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Build diagonal entries of `F + \lambda S` and `S`, `F_{II} + \lambda S_{II}` and `S_{II}`.
     /// Only same-parent pairs reach the diagonal, and every one is evaluated by the general pair
     /// dispatch: orthogonal Slater-Condon rules for an orthonormal parent, Wick or generalised
-    /// Slater-Condon rules otherwise, whatever representation applies the pair.
+    /// Slater-Condon rules otherwise, whatever representation applies the pair. A factorisation
+    /// resident on a GPU evaluates them there when it can serve every pair.
     /// # Arguments:
     /// - `data`: Shared NOCI data, with Wick intermediates when available.
     /// - `fock`: Current generalised-Fock data.
@@ -512,6 +513,22 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         fock: &FockData<'_, T>,
         lambda: T,
     ) -> (Array1<T>, Array1<T>) {
+        // The GPU serves every diagonal pair when it holds the Wick intermediates, or when every
+        // parent is orthonormal and none needs them.
+        #[cfg(feature = "gpu")]
+        if let Some(device) = self.device.as_ref()
+            && (data.device.is_some()
+                || fock
+                    .fock_mocache
+                    .iter()
+                    .all(|cache| cache.orthogonal_slater_condon))
+        {
+            let (m_diag, s_diag) = device
+                .one_body_diagonals(data, lambda)
+                .expect("GPU one-body diagonals failed");
+            return (Array1::from_vec(m_diag), Array1::from_vec(s_diag));
+        }
+
         let zero = T::from_real(0.0);
         let ndet = data.space.len();
         let mut m_diag = vec![zero; ndet];
