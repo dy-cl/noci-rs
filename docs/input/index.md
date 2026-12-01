@@ -27,7 +27,8 @@ be generated in loops, and common settings can be shared through `dofile`.
 For every geometry in `mol.r`, in order:
 
 1. The SCF states of `states` are generated, seeded from the previous geometry.
-2. If `reshf` is present, ResHF re-optimises the states with `noci = true`.
+2. If `reshf` is present, ResHF optimises the state with `noci = true` and its lowest
+   excitations, which replace it in the reference basis.
 3. Reference NOCI runs over the states with `noci = true`, after duplicates are removed.
 4. Every post-NOCI table present runs, in this order: `det`, `jmnoccmc`, `gnoccmc`, `snoci`,
    `qmc`.

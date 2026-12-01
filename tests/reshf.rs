@@ -5,7 +5,7 @@ use noci_rs::basis::generate_reference_noci_basis;
 use noci_rs::determinant::NOCISpace;
 use noci_rs::elements::build_mo_cache;
 use noci_rs::noci::calculate_noci_energy;
-use noci_rs::noci::optimised::reshf_optimise;
+use noci_rs::noci::optimised::{reshf_determinants, reshf_optimise};
 use serde::Deserialize;
 use serial_test::serial;
 
@@ -31,7 +31,8 @@ fn run_reshf_fixture(fixture: &str) -> (Vec<f64>, f64) {
 
     let basis = generate_reference_noci_basis(&ao, &mut input, None, None);
     let options = input.reshf.as_ref().unwrap();
-    let states = reshf_optimise(&ao, &input, options, &basis.states, 1e-8);
+    let dets = reshf_determinants(&ao, &input, options, &basis.states);
+    let states = reshf_optimise(&ao, &input, options, &dets, 1e-8);
 
     let mut scf_energies: Vec<f64> = states.iter().map(|s| s.e).collect();
 

@@ -292,6 +292,32 @@ impl<T: StateScalar> NOCISpace<T> {
         index
     }
 
+    /// Register a determinant of a parent frame, labelled by the parent's label and its excitation
+    /// of the parent as in [`Self::excited_from`].
+    /// # Arguments:
+    /// - `self`: Retained NOCI space.
+    /// - `parent`: Parent frame index.
+    /// - `oa`: Alpha occupation in the parent frame.
+    /// - `ob`: Beta occupation in the parent frame.
+    /// # Returns:
+    /// - `NOCIIndex`: Index of the registered determinant.
+    pub(crate) fn push_excited(
+        &mut self,
+        parent: usize,
+        oa: Bits,
+        ob: Bits,
+    ) -> NOCIIndex {
+        let reference = &self.parents[parent];
+        let (aholes, aparts) = excitation_between(reference.oa, oa);
+        let (bholes, bparts) = excitation_between(reference.ob, ob);
+        let label = format!(
+            "{} {}",
+            reference.label,
+            excitation_label(aholes, aparts, bholes, bparts)
+        );
+        self.push(parent, oa, ob, label)
+    }
+
     /// Return the retained determinant count.
     /// # Arguments:
     /// - `self`: Retained NOCI space.
