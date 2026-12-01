@@ -21,22 +21,6 @@ states = {
             label = "RHF (0, 0)",
             noci = true,
         },
-        {
-            label = "UHF (1, -1)",
-            spin_bias = {
-                pattern = {1, -1},
-                pol = 0.75,
-            },
-            noci = true,
-        },
-        {
-            label = "UHF (-1, 1)",
-            spin_bias = {
-                pattern = {-1, 1},
-                pol = 0.75,
-            },
-            noci = true,
-        },
     },
 }
 
@@ -48,6 +32,7 @@ wicks = {
 }
 
 reshf = {
+    n = 3,
     weights = {1.0},
     cutoff = 1e-8,
 }
