@@ -42,8 +42,7 @@ use super::{
     apply_factorised_omega_s, apply_factorised_shifted_omega_m,
     apply_factorised_shifted_omega_m_mpi, apply_omega_s, apply_omega_s_mpi, apply_shifted_omega_m,
     apply_shifted_omega_m_mpi, build_candidate_m, build_candidate_m_diag, build_candidate_m_disk,
-    build_candidate_s_diag, build_factorised_candidate_diags, build_preconditioner,
-    build_snoci_couplings, select_candidates,
+    build_candidate_s_diag, build_preconditioner, build_snoci_couplings, select_candidates,
 };
 
 /// Hamiltonian, overlap and spin-squared blocks between the selected determinants, in
@@ -435,11 +434,7 @@ where
         SNOCIPreconditioner::None => (None, None),
         SNOCIPreconditioner::Diag | SNOCIPreconditioner::Woodbury => {
             if let Some(one_body) = one_body.as_ref() {
-                let (m_diag, s_diag) = build_factorised_candidate_diags(
-                    &op,
-                    one_body,
-                    T::from_real(-op.projection.e0),
-                );
+                let (m_diag, s_diag) = one_body.one_body_diagonals(T::from_real(-op.projection.e0));
                 (Some(m_diag), Some(s_diag))
             } else {
                 (Some(build_candidate_m_diag(&op, m_slice)), None)

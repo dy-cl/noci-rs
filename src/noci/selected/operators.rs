@@ -388,21 +388,6 @@ pub(in crate::noci::selected) fn build_candidate_s_diag<T: NOCIScalar>(
     Array1::from_vec(diag)
 }
 
-/// Build unprojected candidate-candidate diagonals from factorised `F + \lambda S` and `S`.
-/// # Arguments:
-/// - `op`: Candidate operator whose diagonals are requested.
-/// - `one_body`: Cached spin-factorised one-body operator.
-/// - `lambda`: Scalar overlap shift in `F + \lambda S`.
-/// # Returns:
-/// - `(Array1<T>, Array1<T>)`: Diagonal of `F + \lambda S` and diagonal of `S`.
-pub(in crate::noci::selected) fn build_factorised_candidate_diags<T: NOCIScalar>(
-    op: &PT2ProjectedOperator<'_, '_, '_, T>,
-    one_body: &OneBodyFactorisation<T>,
-    lambda: T,
-) -> (Array1<T>, Array1<T>) {
-    one_body.one_body_diagonals(op.data, op.fock, lambda)
-}
-
 /// Apply the rows of a Hermitian candidate-candidate matrix `A_{ab} = \langle a|\hat O|b\rangle`
 /// owned by this process to `x`, where row `a` is owned when `a = a_0 + k s` for offset `a_0`
 /// and stride `s`.
@@ -722,7 +707,7 @@ where
     let sx = p.s_0a.dot(x);
     let fx = p.f_0a.dot(x);
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
-    let mut y = one_body.apply_one_body(x, op.data, op.fock, lambda, scratch, (0, 1));
+    let mut y = one_body.apply_one_body(x, op.data, lambda, scratch, (0, 1));
     apply_projection_correction(&mut y, p, sx, fx, R::from_imag(imag_shift));
     y
 }
@@ -763,7 +748,6 @@ where
     let partial = one_body.apply_one_body(
         x,
         op.data,
-        op.fock,
         lambda,
         scratch,
         (world.rank() as usize, world.size() as usize),
@@ -857,8 +841,8 @@ where
     let partition = (world.rank() as usize, world.size() as usize);
 
     // `S x` as the difference of the one-body products at `\lambda = 1` and `\lambda = 0`.
-    let fsx = one_body.apply_one_body(x, op.data, op.fock, R::from_real(1.0), scratch, partition);
-    let fx = one_body.apply_one_body(x, op.data, op.fock, R::from_real(0.0), scratch, partition);
+    let fsx = one_body.apply_one_body(x, op.data, R::from_real(1.0), scratch, partition);
+    let fx = one_body.apply_one_body(x, op.data, R::from_real(0.0), scratch, partition);
     let mut y = all_reduce_array1(world, fsx - fx);
 
     // Remove the component along the zeroth-order state.

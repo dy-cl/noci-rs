@@ -13,8 +13,8 @@
 // where `D` holds the source amplitudes at their spin strings. A transient pair regenerates its
 // tables on every application with `build_spin_one_body_factor_rows`, from the Wick intermediates
 // of `elements/nonorthogonalwicks/eval/device.cuh`. Same-parent pairs of an orthonormal parent
-// apply tabulated Slater-Condon couplings instead. `one_body_diagonals` evaluates the diagonal
-// pairs `(I, I)` by the general pair dispatch, as the host's `one_body_diagonals` does.
+// apply tabulated Slater-Condon couplings instead. `diagonals` evaluates the diagonal
+// pairs `(I, I)` by the general pair dispatch, as the host's `diagonals` does.
 //
 // Factor tables and Slater-Condon couplings are in the chemistry scalar `T`; the vectors, the
 // overlap shift `\lambda` and the first contractions are in the Krylov scalar `R`.
@@ -290,8 +290,8 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     }
 }
 
-/// @brief Diagonals `M_{II} = F_{II} + \lambda S_{II}` and `S_{II}` of every determinant, the
-/// counterpart of `OneBodyFactorisation::one_body_diagonals`. Each diagonal pair takes the engine
+/// @brief Diagonals `F_{II}` and `S_{II}` of every determinant, the counterpart of
+/// `OneBodyFactorisation::diagonals`. Each diagonal pair takes the engine
 /// `route` chooses: the Slater-Condon integrals of `DeviceOrthogonal` for an orthonormal parent,
 /// otherwise the Wick spin factors, `S = S_\alpha S_\beta` and `F = F_\alpha S_\beta + S_\alpha
 /// F_\beta`. Threads take determinants in a fixed stride of the grid, each with its own scratch
@@ -308,10 +308,9 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
 /// @param ndet Number of determinants.
 /// @param scratch Wick scratch of every thread of the grid.
 /// @param lmax Largest contraction order of either spin.
-/// @param lambda Overlap shift `\lambda`.
-/// @param m_diag Diagonal of `F + \lambda S` to write.
+/// @param f_diag Diagonal of `F` to write.
 /// @param s_diag Diagonal of `S` to write.
-extern "C" __global__ void one_body_diagonals(
+extern "C" __global__ void diagonals(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
     unsigned long long nref,
@@ -322,8 +321,7 @@ extern "C" __global__ void one_body_diagonals(
     unsigned long long ndet,
     T *scratch,
     unsigned long long lmax,
-    T lambda,
-    T *m_diag,
+    T *f_diag,
     T *s_diag
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
@@ -365,8 +363,7 @@ extern "C" __global__ void one_body_diagonals(
             }
         }
 
-        // `M_{II} = F_{II} + \lambda S_{II}`.
-        m_diag[k] = f + lambda * s;
+        f_diag[k] = f;
         s_diag[k] = s;
     }
 }

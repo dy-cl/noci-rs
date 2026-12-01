@@ -23,9 +23,7 @@ use cudarc::driver::{CudaFunction, CudaSlice, DriverError, LaunchConfig, PushKer
 use crate::NOCIScalar;
 use crate::determinant::{DeviceDeterminant, DeviceSpinString, NOCIIndex, SpinStringData};
 use crate::elements::nonorthogonalwicks::DeviceWicks;
-use crate::elements::{
-    DeviceOrthogonal, FockData, NOCIData, calculate_f_pair_orthogonal, calculate_s_pair_orthogonal,
-};
+use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
 use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
 
 // Parent/sibling imports.
@@ -181,7 +179,7 @@ struct DeviceOneBodyKernels {
     orthogonal: CudaFunction,
     /// Kernel `build_spin_one_body_factor_rows`.
     factors: CudaFunction,
-    /// Kernel `one_body_diagonals`.
+    /// Kernel `diagonals`.
     diagonals: CudaFunction,
     /// Kernels of the contraction form with their cuBLAS handle.
     contracted: DeviceContractedKernels,
@@ -466,45 +464,25 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
                 }
                 OneBodyBlock::Orthogonal(block) => {
                     let parent = &one_body.spin.parents[block.parent];
-                    let cache = &fock.fock_mocache[block.parent];
 
-                    // Compressed rows of single couplings `F_{ts}`.
-                    let mut single_offsets = vec![0usize];
-                    let (mut single_source, mut single_f) = (Vec::new(), Vec::new());
-
-                    // Compressed rows of identical-occupation terms `F_{ts}` and `S_{ts}`.
-                    let mut same_offsets = vec![0usize];
-                    let (mut same_source, mut same_f, mut same_s) =
-                        (Vec::new(), Vec::new(), Vec::new());
+                    // The host's compressed rows of single couplings `F_{ts}` and of
+                    // identical-occupation terms `F_{ts}` and `S_{ts}`, split by field.
+                    let single_offsets = block.starts.clone();
+                    let (single_source, single_f): (Vec<usize>, Vec<T>) =
+                        block.singles.iter().copied().unzip();
+                    let same_offsets = block.same_starts.clone();
+                    let mut same_source = Vec::with_capacity(block.same.len());
+                    let mut same_f = Vec::with_capacity(block.same.len());
+                    let mut same_s = Vec::with_capacity(block.same.len());
+                    for &(source, f, s) in &block.same {
+                        same_source.push(source);
+                        same_f.push(f);
+                        same_s.push(s);
+                    }
 
                     // Target positions and the alpha strings that assign rows to workers.
-                    let mut targets = Vec::with_capacity(parent.entries.len());
-                    let mut alphas = Vec::with_capacity(parent.entries.len());
-
-                    // Tabulate the couplings row by row over the target determinants.
-                    for (k, entry) in parent.entries.iter().enumerate() {
-                        let target = NOCIIndex(entry.det);
-                        targets.push(entry.det);
-                        alphas.push(entry.a);
-
-                        // The tabulated single-excitation couplings of this row.
-                        for &(source, f) in &block.singles[block.starts[k]..block.starts[k + 1]] {
-                            single_source.push(source);
-                            single_f.push(f);
-                        }
-                        single_offsets.push(single_source.len());
-
-                        // Sources sharing this row's spin strings, with their `F` and `S` elements.
-                        let state = data.space.spin_string_pair(target);
-                        let group = &block.groups[block.opos[&(state.aid, state.bid)]];
-                        for source in &group.targets {
-                            let s = NOCIIndex(source.det);
-                            same_source.push(source.det);
-                            same_f.push(calculate_f_pair_orthogonal(cache, data.space, target, s));
-                            same_s.push(calculate_s_pair_orthogonal(data.space, target, s));
-                        }
-                        same_offsets.push(same_source.len());
-                    }
+                    let targets = parent.entries.iter().map(|e| e.det).collect::<Vec<_>>();
+                    let alphas = parent.entries.iter().map(|e| e.a).collect::<Vec<_>>();
 
                     // Upload the compressed rows.
                     blocks.push(DeviceOneBodyBlock::Orthogonal(Box::new(
@@ -579,7 +557,7 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
             second: module.load_function("apply_one_body_factorised_second")?,
             orthogonal: module.load_function("apply_one_body_orthogonal")?,
             factors: module.load_function("build_spin_one_body_factor_rows")?,
-            diagonals: module.load_function("one_body_diagonals")?,
+            diagonals: module.load_function("diagonals")?,
             contracted: DeviceContractedKernels::new::<T, R>(&self.device)?,
         };
 
@@ -699,20 +677,18 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
         Ok(y)
     }
 
-    /// Diagonals `M_{II} = F_{II} + \lambda S_{II}` and `S_{II}` of every determinant, the
-    /// counterpart of `OneBodyFactorisation::one_body_diagonals`, by the general pair dispatch. The
+    /// Diagonals `F_{II}` and `S_{II}` of every determinant, the counterpart of
+    /// `OneBodyFactorisation::diagonals`, by the general pair dispatch. The
     /// Wick route needs the intermediates on the GPU, so without them every parent must be
     /// orthonormal.
     /// # Arguments:
     /// - `self`: Device operator.
     /// - `data`: Shared NOCI data with the GPU copy of the Wick intermediates, if any.
-    /// - `lambda`: Scalar overlap shift in `F + \lambda S`.
     /// # Returns:
-    /// - `Result<(Vec<T>, Vec<T>), DriverError>`: Diagonal of `F + \lambda S` and diagonal of `S`.
-    pub(crate) fn one_body_diagonals(
+    /// - `Result<(Vec<T>, Vec<T>), DriverError>`: Diagonal of `F` and diagonal of `S`.
+    pub(crate) fn diagonals_device(
         &self,
         data: &NOCIData<'_, T>,
-        lambda: T,
     ) -> Result<(Vec<T>, Vec<T>), DriverError> {
         let kernels = self.kernels::<T>()?;
         let stream = &self.device.stream;
@@ -743,11 +719,11 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
         // Upload the determinants and allocate the Wick scratch and both diagonals.
         let dets = stream.clone_htod(&dets)?;
         let mut scratch = stream.alloc_zeros::<T::Device>(wick)?;
-        let mut m_diag = stream.alloc_zeros::<T::Device>(ndet.max(1))?;
+        let mut f_diag = stream.alloc_zeros::<T::Device>(ndet.max(1))?;
         let mut s_diag = stream.alloc_zeros::<T::Device>(ndet.max(1))?;
 
         // Kernel scalars and the grid-stride launch over the factor-row grid.
-        let (ndet64, lmax64, lambda) = (ndet as u64, lmax as u64, lambda.to_device());
+        let (ndet64, lmax64) = (ndet as u64, lmax as u64);
         let config = LaunchConfig {
             grid_dim: (self.grid, 1, 1),
             block_dim: (THREADS, 1, 1),
@@ -759,7 +735,7 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
         let none = 0u64;
         let nref = data.device.map_or(0, |wicks| wicks.nref as u64);
 
-        // Evaluate `M_{II} = F_{II} + \lambda S_{II}` and `S_{II}` of every determinant.
+        // Evaluate `F_{II}` and `S_{II}` of every determinant.
         let mut launch = stream.launch_builder(&kernels.diagonals);
         match data.device {
             Some(wicks) => {
@@ -772,17 +748,17 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
             .arg(&self.orthogonal.parents)
             .arg(&self.orthogonal.integrals);
         launch.arg(&dets).arg(&ndet64);
-        launch.arg(&mut scratch).arg(&lmax64).arg(&lambda);
-        launch.arg(&mut m_diag).arg(&mut s_diag);
+        launch.arg(&mut scratch).arg(&lmax64);
+        launch.arg(&mut f_diag).arg(&mut s_diag);
         unsafe { launch.launch(config) }?;
 
         // Download both diagonals, dropping the padding of an empty space.
-        let mut m_diag = download(stream, &m_diag)?;
+        let mut f_diag = download(stream, &f_diag)?;
         let mut s_diag = download(stream, &s_diag)?;
-        m_diag.truncate(ndet);
+        f_diag.truncate(ndet);
         s_diag.truncate(ndet);
 
-        Ok((m_diag, s_diag))
+        Ok((f_diag, s_diag))
     }
 
     /// Apply one factorised parent pair, the counterpart of
