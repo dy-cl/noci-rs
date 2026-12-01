@@ -332,7 +332,7 @@ impl<T: NOCIScalar> PairOperator<T> for Fock<'_, T> {
         out: &mut [T],
     ) {
         time_call!(crate::timers::noci::add_calculate_f_pair_wicks, {
-            let elements = calculate_fs_pairs_wicks(w, data.space, requests, data.tol, scratch);
+            let elements = calculate_fs_pairs_wicks(w, data.space, requests, scratch);
             for ((output, _), (f, s)) in requests.iter().zip(elements) {
                 out[*output] = f - T::from_real(self.shift) * s;
             }

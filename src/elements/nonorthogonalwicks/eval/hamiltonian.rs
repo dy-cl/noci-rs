@@ -329,7 +329,6 @@ pub(crate) fn xw_hamiltonian_overlap_prepared<T: NOCIScalar>(
                     excitation_phase,
                     enuc,
                     scratch,
-                    tol,
                 );
             }
 
@@ -353,7 +352,7 @@ pub(crate) fn xw_hamiltonian_overlap_prepared<T: NOCIScalar>(
                 return value;
             }
 
-            xw_hamiltonian_overlap_gen_prepared(w, x_ex, w_ex, excitation_phase, enuc, scratch, tol)
+            xw_hamiltonian_overlap_gen_prepared(w, x_ex, w_ex, excitation_phase, enuc, scratch)
         }
     )
 }
@@ -1421,7 +1420,6 @@ unsafe fn xw_hamiltonian_same_m_const<
 /// - `excitation_phase`: Product of the alpha- and beta-spin excitation phases.
 /// - `enuc`: Nuclear repulsion energy.
 /// - `scratch`: Reusable spin-resolved Wick workspace.
-/// - `tol`: Numerical tolerance used when evaluating determinant adjugates.
 /// # Returns:
 /// - `(T, T)`: Hamiltonian and overlap matrix elements `(H, S)`.
 #[inline(always)]
@@ -1432,7 +1430,6 @@ fn xw_hamiltonian_overlap_m0_gen_prepared<T: NOCIScalar>(
     excitation_phase: f64,
     enuc: f64,
     scratch: &mut WickScratchSpin<T>,
-    tol: f64,
 ) -> (T, T) {
     time_call!(
         crate::timers::nonorthogonalwicks::add_xw_hamiltonian_overlap_m0_gen_prepared,
@@ -1455,11 +1452,10 @@ fn xw_hamiltonian_overlap_m0_gen_prepared<T: NOCIScalar>(
                 (<T as From<f64>>::from(1.0), true)
             } else if let Some(value) = adjugate_transpose_dynamic(
                 scratch.aa.adjt_det.as_mut_slice(),
-                scratch.aa.invs.as_mut_slice(),
+                &mut scratch.aa.perm,
                 scratch.aa.lu.as_mut_slice(),
                 scratch.aa.det0.as_slice(),
                 la,
-                tol,
             ) {
                 (value, true)
             } else {
@@ -1475,11 +1471,10 @@ fn xw_hamiltonian_overlap_m0_gen_prepared<T: NOCIScalar>(
                 (<T as From<f64>>::from(1.0), true)
             } else if let Some(value) = adjugate_transpose_dynamic(
                 scratch.bb.adjt_det.as_mut_slice(),
-                scratch.bb.invs.as_mut_slice(),
+                &mut scratch.bb.perm,
                 scratch.bb.lu.as_mut_slice(),
                 scratch.bb.det0.as_slice(),
                 lb,
-                tol,
             ) {
                 (value, true)
             } else {
@@ -1705,7 +1700,6 @@ fn xw_hamiltonian_overlap_m0_gen_prepared<T: NOCIScalar>(
 /// - `excitation_phase`: Product of the alpha- and beta-spin excitation phases.
 /// - `enuc`: Nuclear repulsion energy, added as `E_{\mathrm{nuc}} S`.
 /// - `scratch`: Reusable spin-resolved Wick workspace.
-/// - `tol`: Numerical tolerance used by generic determinant and adjugate evaluation.
 /// # Returns:
 /// - `(T, T)`: Hamiltonian and overlap matrix elements `(H, S)`.
 #[inline(always)]
@@ -1716,7 +1710,6 @@ fn xw_hamiltonian_overlap_gen_prepared<T: NOCIScalar>(
     excitation_phase: f64,
     enuc: f64,
     scratch: &mut WickScratchSpin<T>,
-    tol: f64,
 ) -> (T, T) {
     time_call!(
         crate::timers::nonorthogonalwicks::add_xw_hamiltonian_overlap_gen_prepared,
@@ -1753,7 +1746,6 @@ fn xw_hamiltonian_overlap_gen_prepared<T: NOCIScalar>(
                         scratch.adjt_det.as_mut_slice(),
                         scratch.det_mix.as_slice(),
                         la,
-                        tol,
                     )
                 };
 
@@ -1847,7 +1839,6 @@ fn xw_hamiltonian_overlap_gen_prepared<T: NOCIScalar>(
                                     },
                                     &mut scratch.det_mix2,
                                     &mut scratch.adjt_det2,
-                                    tol,
                                     |lm1, _det_minor, cof_minor, _det_det2| {
                                         for k2 in 0..lm1 {
                                             let k_full = if k2 < j { k2 } else { k2 + 1 };
@@ -1909,7 +1900,6 @@ fn xw_hamiltonian_overlap_gen_prepared<T: NOCIScalar>(
                         scratch.adjt_det.as_mut_slice(),
                         scratch.det_mix.as_slice(),
                         lb,
-                        tol,
                     )
                 };
 
@@ -1996,7 +1986,6 @@ fn xw_hamiltonian_overlap_gen_prepared<T: NOCIScalar>(
                                     },
                                     &mut scratch.det_mix2,
                                     &mut scratch.adjt_det2,
-                                    tol,
                                     |lm1, _det_minor, cof_minor, _det_det2| {
                                         for k2 in 0..lm1 {
                                             let k_full = if k2 < j { k2 } else { k2 + 1 };
@@ -2074,7 +2063,6 @@ fn xw_hamiltonian_overlap_gen_prepared<T: NOCIScalar>(
                     zero: detb0,
                     one: detb1,
                 },
-                tol,
                 |bits_a, bits_b, scratch, det_deta, det_detb| {
                     let ma0 = bit(bits_a, 0);
                     let mb0 = bit(bits_b, 0);

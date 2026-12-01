@@ -950,7 +950,6 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     let (wick, srow, frow) = state;
                     build_spin_one_body_factor_row(
                         &pair,
-                        data,
                         target.areps[ta],
                         &source.a_sources,
                         (target_left, true),
@@ -988,7 +987,6 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     let (wick, srow, frow) = state;
                     build_spin_one_body_factor_row(
                         &pair,
-                        data,
                         target.breps[tb],
                         &source.b_sources,
                         (target_left, false),
@@ -1119,7 +1117,6 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     let (wick, srow, frow) = state;
                     build_spin_one_body_factor_row(
                         &pair,
-                        data,
                         target.breps[tb],
                         &source.b_sources,
                         (target_left, false),
@@ -1156,7 +1153,6 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     let (wick, srow, frow) = state;
                     build_spin_one_body_factor_row(
                         &pair,
-                        data,
                         target.areps[ta],
                         &source.a_sources,
                         (target_left, true),
@@ -1253,7 +1249,6 @@ fn build_one_body_factor_tables<T: NOCIScalar>(
         let out = factors.alpha_mut();
         build_spin_one_body_factors(
             &pair,
-            data,
             target.areps.as_slice(),
             &source.a_sources,
             0..nta,
@@ -1268,7 +1263,6 @@ fn build_one_body_factor_tables<T: NOCIScalar>(
         let out = factors.beta_mut();
         build_spin_one_body_factors(
             &pair,
-            data,
             target.breps.as_slice(),
             &source.b_sources,
             0..ntb,
@@ -1445,7 +1439,6 @@ fn orthogonal_singles<T: NOCIScalar>(
 /// Independent source spin strings are evaluated together so the widest fixed-rank SIMD kernel can be used.
 /// # Arguments:
 /// - `pair`: Wick intermediates for the ordered parent pair.
-/// - `data`: Shared NOCI determinant data.
 /// - `target_reps`: Target spin-string payloads.
 /// - `sources`: Source representatives in packed evaluation order.
 /// - `rows`: Target-row range to fill.
@@ -1455,7 +1448,6 @@ fn orthogonal_singles<T: NOCIScalar>(
 /// - `()`: Fills `out` factor tables.
 fn build_spin_one_body_factors<T: NOCIScalar>(
     pair: &WicksPairView<'_, T>,
-    data: &NOCIData<'_, T>,
     target_reps: &[SpinStringData],
     sources: &SpinStringSources,
     rows: Range<usize>,
@@ -1475,7 +1467,6 @@ fn build_spin_one_body_factors<T: NOCIScalar>(
             |scratch, ((srow, frow), &target_rep)| {
                 build_spin_one_body_factor_row(
                     pair,
-                    data,
                     target_rep,
                     sources,
                     flags,
@@ -1489,7 +1480,6 @@ fn build_spin_one_body_factors<T: NOCIScalar>(
 /// Build one same-spin `S` and `F` factor row from prepared Wick pair batches.
 /// # Arguments:
 /// - `pair`: Wick intermediates for the ordered parent pair.
-/// - `data`: Shared NOCI determinant data used by the generic fallback.
 /// - `target`: Target spin-string payload.
 /// - `sources`: Source representatives in packed evaluation order.
 /// - `flags`: Whether target is left determinant and whether to evaluate alpha factors.
@@ -1499,7 +1489,6 @@ fn build_spin_one_body_factors<T: NOCIScalar>(
 /// - `()`: Fills `srow` and `frow` for the target spin string.
 fn build_spin_one_body_factor_row<T: NOCIScalar>(
     pair: &WicksPairView<'_, T>,
-    data: &NOCIData<'_, T>,
     target: SpinStringData,
     sources: &SpinStringSources,
     flags: (bool, bool),
@@ -1521,7 +1510,7 @@ fn build_spin_one_body_factor_row<T: NOCIScalar>(
         target_left,
         out: [overlap, fock],
     };
-    xw_spin_factor_row(&OneBodyFactor { tol: data.tol }, w, row, scratch);
+    xw_spin_factor_row(&OneBodyFactor, w, row, scratch);
 }
 
 /// Select alpha-first or beta-first contraction from dense structural costs.
