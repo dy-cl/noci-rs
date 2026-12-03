@@ -898,15 +898,21 @@ fn read_snoci(snoci_tbl: Option<Table>) -> Option<SNOCIOptions> {
     })
 }
 
-/// Read ResHF options from optional Lua table. The weights must be non-empty, numeric,
-/// non-negative and sum to one, and the cutoff must be positive.
+/// Read ResHF options from optional Lua table. The number of determinants must be positive, the
+/// weights must be non-empty, numeric, non-negative and sum to one, and the cutoff must be
+/// positive.
 /// # Arguments:
 /// - `reshf_tbl`: Optional Lua reshf table.
+/// - `excited`: Whether an `excit` table was given.
 /// # Returns:
 /// - `Option<ResHFOptions>`: Parsed ResHF options.
-fn read_reshf(reshf_tbl: Option<Table>) -> Option<ResHFOptions> {
+fn read_reshf(
+    reshf_tbl: Option<Table>,
+    excited: bool,
+) -> Option<ResHFOptions> {
     reshf_tbl.map(|reshf_tbl| {
         let defaults = ResHFOptions::default();
+        let n: usize = reshf_tbl.get("n").unwrap_or(defaults.n);
         let weights: Vec<f64> = reshf_tbl
             .get::<_, Option<Table>>("weights")
             .unwrap_or(None)
@@ -923,7 +929,11 @@ fn read_reshf(reshf_tbl: Option<Table>) -> Option<ResHFOptions> {
             .unwrap_or(defaults.weights);
         let cutoff: f64 = reshf_tbl.get("cutoff").unwrap_or(defaults.cutoff);
 
-        // Validate the state average and the floor.
+        // Validate the number of determinants, the state average and the floor.
+        if n == 0 {
+            eprintln!("reshf.n must be positive");
+            std::process::exit(1);
+        }
         let total: f64 = weights.iter().sum();
         if weights.is_empty() || weights.iter().any(|&w| w < 0.0) || (total - 1.0).abs() > 1e-12 {
             eprintln!("reshf.weights must be non-empty, non-negative and sum to 1, not {total}");
@@ -934,7 +944,12 @@ fn read_reshf(reshf_tbl: Option<Table>) -> Option<ResHFOptions> {
             std::process::exit(1);
         }
 
-        ResHFOptions { weights, cutoff }
+        ResHFOptions {
+            n,
+            excited,
+            weights,
+            cutoff,
+        }
     })
 }
 
@@ -1261,13 +1276,34 @@ pub fn load_input(path: impl AsRef<Path>) -> Result<Input> {
         }
     }
 
-    // ResHF optimises real SCF states only, so it cannot follow holomorphic recipes.
+    // ResHF optimises real SCF states only, so it cannot follow holomorphic recipes. It builds its
+    // determinants from a single ground state.
     let states = read_states(state_tbl);
-    let reshf = read_reshf(reshf_tbl);
+    let reshf = read_reshf(reshf_tbl, excit_tbl.is_some());
     if reshf.is_some()
         && matches!(&states, StateType::Mom(recipes) if recipes.iter().any(|r| r.holomorphic))
     {
         eprintln!("reshf cannot be combined with holomorphic state recipes");
+        std::process::exit(1);
+    }
+    if reshf.is_some()
+        && matches!(&states, StateType::Mom(recipes) if recipes.iter().filter(|r| r.noci).count() != 1)
+    {
+        eprintln!("reshf needs exactly one state with noci = true, its ground state");
+        std::process::exit(1);
+    }
+
+    // An optimised excitation space is the whole NOCI basis, so no method may expand it again.
+    if reshf.as_ref().is_some_and(|options| options.excited)
+        && (det_tbl.is_some()
+            || qmc.is_some()
+            || snoci_tbl.is_some()
+            || gnoccmc_tbl.is_some()
+            || jmnoccmc.is_some())
+    {
+        eprintln!(
+            "reshf with an excit table cannot be combined with det, qmc, snoci, gnoccmc or jmnoccmc"
+        );
         std::process::exit(1);
     }
 

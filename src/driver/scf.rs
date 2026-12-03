@@ -10,7 +10,7 @@ use ndarray::Array2;
 use crate::basis::{generate_reference_noci_basis, hermitian_hnoci_basis};
 use crate::determinant::Bits;
 use crate::input::Input;
-use crate::noci::optimised::reshf_optimise;
+use crate::noci::optimised::{reshf_determinants, reshf_optimise};
 use crate::time_call;
 use crate::{AoData, HSCFState, SCFState, StateScalar};
 
@@ -55,16 +55,19 @@ pub fn generate_real_references(
             generate_reference_noci_basis(ao, input, Some(prev_states), None).states
         }
     });
-    let mut states = match &input.reshf {
-        Some(options) => time_call!(crate::timers::general::add_reshf_optimise, {
-            reshf_optimise(ao, input, options, &states, tol)
-        }),
-        None => states,
-    };
+    // The ResHF determinants are the reference basis, while the SCF states seed the next
+    // geometry. They are built before alignment, so that their excitations are the lowest ones.
+    let basis = input.reshf.as_ref().map(|options| {
+        time_call!(crate::timers::general::add_reshf_optimise, {
+            let dets = reshf_determinants(ao, input, options, &states);
+            reshf_optimise(ao, input, options, &dets, tol)
+        })
+    });
+    let mut states = states;
     align_orbitals(&mut states, prev_states, &ao.s);
 
     RealReferencePrep {
-        basis: states.clone(),
+        basis: basis.unwrap_or_else(|| states.clone()),
         states,
     }
 }

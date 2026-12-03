@@ -32,32 +32,6 @@ states = {
                 pol = 1e-2,
             },
         },
-        {
-            label = "RHF (1, -1, 1, -1)",
-            noci = true,
-            spatial_bias = {
-                pattern = {1, -1, 1, -1},
-                pol = 1e-2,
-            },
-        },
-        ---------------------------------------- UHF -----------------------------------------------------
-        --- No zeros. These are the four-fold degenerate states.
-        {
-            label = "UHF (1, 1, -1, -1)",
-            noci = true,
-            spin_bias = {
-                pattern = {1, 1, -1, -1},
-                pol = 0.75,
-            },
-        },
-        {
-            label = "UHF (-1, -1, 1, 1)",
-            noci = true,
-            spin_bias = {
-                pattern = {-1, -1, 1, 1},
-                pol = 0.75,
-            },
-        },
     },
 }
 
@@ -69,6 +43,8 @@ wicks = {
 }
 
 reshf = {
+    -- Include both spin singles to avoid the unstable six-determinant optimisation.
+    n = 8,
     weights = {1.0},
     cutoff = 1e-8,
 }
