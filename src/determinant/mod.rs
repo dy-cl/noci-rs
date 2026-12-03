@@ -27,3 +27,5 @@ pub(crate) use state::{
     DeterminantData, DeterminantState, ParentSpinStrings, SpinStringData, SpinStringIndex,
     SpinStringPair, SpinStringState,
 };
+#[cfg(feature = "gpu")]
+pub(crate) use state::{DeviceDeterminant, DeviceSpinString};

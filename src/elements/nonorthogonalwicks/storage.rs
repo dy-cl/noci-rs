@@ -14,6 +14,8 @@ use crate::mpiutils::Sharedffi;
 
 // Parent/sibling imports.
 use super::types::{PairBranches, PairMeta, PairOffset};
+#[cfg(feature = "gpu")]
+use super::view::DeviceWicks;
 use super::view::WicksView;
 
 /// Current Wick disk-cache metadata and slab-layout version.
@@ -36,6 +38,10 @@ pub struct WicksShared<T: NOCIScalar> {
     backing: WicksBacking<T>,
     /// View over the tensor slab and per-reference-pair metadata.
     view: WicksView<T>,
+    /// Copy of the intermediates on the GPU, made when they are built and kept up to date by each
+    /// `update_wicks_fock`.
+    #[cfg(feature = "gpu")]
+    device: Option<DeviceWicks<T>>,
 }
 
 impl<T: NOCIScalar> WicksShared<T> {
@@ -46,6 +52,40 @@ impl<T: NOCIScalar> WicksShared<T> {
     /// - `&WicksView<T>`: Shared view over the tensor slab.
     pub fn view(&self) -> &WicksView<T> {
         &self.view
+    }
+
+    /// Borrow the copy of the intermediates on the GPU, if one has been made.
+    /// # Arguments:
+    /// - `self`: Wick storage and associated view.
+    /// # Returns
+    /// - `Option<&DeviceWicks<T>>`: The device copy.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn device(&self) -> Option<&DeviceWicks<T>> {
+        self.device.as_ref()
+    }
+
+    /// Bring the GPU copy in line with the host intermediates: make it after the build and refresh
+    /// its generalised-Fock intermediates after each `update_wicks_fock`. When no GPU can
+    /// take it, the calculation stays on the host.
+    /// # Arguments:
+    /// - `self`: Wick storage and associated view.
+    /// # Returns
+    /// - `()`: Makes or refreshes the device copy.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn update_device(&mut self) {
+        // Refresh an existing copy, or make the first.
+        let result = match self.device.as_mut() {
+            Some(device) => device.update_wicks_fock(&self.view),
+            None => DeviceWicks::new(&self.view).map(|device| {
+                self.device = Some(device);
+            }),
+        };
+
+        // Any driver error drops the copy so every later step stays on the host.
+        if let Err(e) = result {
+            println!("  GPU unavailable for the Wick intermediates ({e}); using the host.");
+            self.device = None;
+        }
     }
 
     /// Mutably borrow the view metadata without changing the ownership of the backing allocation.
@@ -109,6 +149,8 @@ impl<T: NOCIScalar> WicksShared<T> {
         Self {
             backing: WicksBacking::Shared(rma),
             view,
+            #[cfg(feature = "gpu")]
+            device: None,
         }
     }
 
@@ -125,6 +167,8 @@ impl<T: NOCIScalar> WicksShared<T> {
         Self {
             backing: WicksBacking::MmapCow(mmap),
             view,
+            #[cfg(feature = "gpu")]
+            device: None,
         }
     }
 }

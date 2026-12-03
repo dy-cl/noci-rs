@@ -1,6 +1,13 @@
 // noci/factorise/onebody.rs
 //! Spin-factorised one-body NOCI operator contractions.
 
+#[cfg(feature = "gpu")]
+mod device;
+
+// Crate-visible type re-exports.
+#[cfg(feature = "gpu")]
+pub(crate) use device::{DeviceOneBodyFactorisation, DeviceOneBodyScratch};
+
 // Standard library imports.
 use std::ops::Range;
 use std::path::Path;
@@ -21,6 +28,8 @@ use crate::elements::nonorthogonalwicks::{
     xw_spin_factor_row,
 };
 use crate::elements::{DetPair, Fock, FockData, FockMOCache, NOCIData, Overlap, calculate_pairs};
+#[cfg(feature = "gpu")]
+use crate::gpu::{download, upload};
 use crate::hash::FastMap;
 use crate::input::SNOCIStorage;
 
@@ -88,8 +97,8 @@ struct OrthogonalOccupationGroup {
     targets: Vec<OrthogonalTarget>,
 }
 
-/// Parent-local occupation lookup and single-excitation couplings for same-parent orthogonal
-/// one-body application.
+/// Parent-local occupation lookup with the identical-occupation and single-excitation couplings of
+/// every target, tabulated once for same-parent orthogonal one-body application.
 struct OrthogonalOneBodyBlock<T: NOCIScalar> {
     /// Parent `P`.
     parent: usize,
@@ -101,6 +110,12 @@ struct OrthogonalOneBodyBlock<T: NOCIScalar> {
     starts: Vec<usize>,
     /// Single-excitation Fock couplings `(s, F_{ts})` of every target `t`, in parent-entry order.
     singles: Vec<(usize, T)>,
+    /// Offset of each parent entry's identical-occupation couplings in `same`, followed by their
+    /// total count.
+    same_starts: Vec<usize>,
+    /// Identical-occupation couplings `(s, F_{ts}, S_{ts})` of every target `t`, in parent-entry
+    /// order.
+    same: Vec<(usize, T, T)>,
 }
 
 /// Reusable dense one-body contraction buffers.
@@ -109,6 +124,9 @@ pub(crate) struct OneBodyScratch<T: NOCIScalar> {
     first_f: Vec<T>,
     /// Temporary `T^S_{\bar a b}` or `U^S_{a\bar b}` table.
     first_s: Vec<T>,
+    /// First-contraction buffers on the GPU when the factorisation is resident there.
+    #[cfg(feature = "gpu")]
+    pub(crate) device: Option<DeviceOneBodyScratch<T>>,
 }
 
 /// Dense one-body contraction order for one parent pair.
@@ -128,12 +146,22 @@ pub(crate) struct OneBodyFactorisation<T: NOCIScalar> {
     blocks: Vec<OneBodyBlock<T>>,
     /// Number of parent references.
     nparent: usize,
+    /// Diagonals `F_{II}` and `S_{II}` of every determinant.
+    diagonals: (Vec<T>, Vec<T>),
+    /// The same operator resident on a GPU, when every pair is supported there.
+    #[cfg(feature = "gpu")]
+    pub(crate) device: Option<DeviceOneBodyFactorisation<T>>,
 }
 
 impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Build `F^{QP}_{\bar a\bar b,ab}` spin factors for the current generalised Fock operator.
     /// Pairs in contraction form, same-parent or not, and the remaining same-parent orthonormal
-    /// pairs need no Wick intermediates; every other pair uses Wick factor rows.
+    /// pairs need no Wick intermediates; every other pair uses Wick factor rows. Everything that
+    /// depends on the generalised Fock operator, including the diagonals, is fixed here. With the
+    /// `gpu`
+    /// feature, the factorisation is also uploaded to this rank's GPU, unless it has transient
+    /// pairs without the Wick intermediates there, falling back to the host when no GPU can take
+    /// it.
     /// # Arguments:
     /// - `data`: Shared NOCI data, with Wick intermediates when a pair needs factor rows.
     /// - `fock`: Current generalised-Fock data, already reflected in Wick intermediates.
@@ -209,10 +237,40 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             }
         }
 
-        Some(Self {
+        let one_body = Self {
             spin,
             blocks,
             nparent,
+            diagonals: (Vec::new(), Vec::new()),
+            #[cfg(feature = "gpu")]
+            device: None,
+        };
+
+        // Upload the finished host operator, keeping it on the host if no GPU can take it.
+        #[cfg(feature = "gpu")]
+        let one_body = {
+            let device = match DeviceOneBodyFactorisation::new(&one_body, data, fock) {
+                Some(Ok(device)) => Some(device),
+                Some(Err(e)) => {
+                    if rank == 0 {
+                        println!(
+                            "  GPU unavailable for the one-body operator ({e}); using the host."
+                        );
+                    }
+                    None
+                }
+                None => None,
+            };
+
+            Self { device, ..one_body }
+        };
+
+        // `F_{II}` and `S_{II}` of the generalised Fock operator just factorised.
+        let diagonals = one_body.diagonals(data, fock);
+
+        Some(Self {
+            diagonals,
+            ..one_body
         })
     }
 
@@ -221,10 +279,18 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `self`: Cached one-body factorisation.
     /// # Returns:
     /// - `OneBodyScratch<R>`: Empty reusable contraction buffers.
+    /// # Panics
+    /// - If the GPU buffers cannot be allocated.
     pub(crate) fn scratch<R: NOCIScalar>(&self) -> OneBodyScratch<R> {
         OneBodyScratch {
             first_f: Vec::new(),
             first_s: Vec::new(),
+            #[cfg(feature = "gpu")]
+            device: self.device.as_ref().map(|device| {
+                device
+                    .scratch::<R>()
+                    .expect("failed to allocate the GPU one-body buffers")
+            }),
         }
     }
 
@@ -287,21 +353,22 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             .expect("one-body factor byte size overflow")
     }
 
-    /// Apply `Y = (F + \lambda S)x` using cached spin factors.
+    /// Apply `Y = (F + \lambda S)x` using cached spin factors, on the GPU when the factorisation is
+    /// resident there.
     /// # Arguments:
     /// - `x`: Source vector over actual candidate determinants.
-    /// - `data`: Shared NOCI data used by same-parent orthogonal blocks.
-    /// - `fock`: Current generalised-Fock data used by same-parent orthogonal blocks.
+    /// - `data`: Shared NOCI data used by transient blocks.
     /// - `lambda`: Scalar shift multiplying the overlap operator.
     /// - `scratch`: Reusable dense contraction buffers in scalar `R`.
     /// - `partition`: Worker index and worker count for first-stage target rows.
     /// # Returns:
     /// - `Array1<R>`: Partial or complete determinant-space result vector.
+    /// # Panics
+    /// - If `x` is not contiguous, or a GPU copy or product fails.
     pub(crate) fn apply_one_body<R>(
         &self,
         x: &Array1<R>,
         data: &NOCIData<'_, T>,
-        fock: &FockData<'_, T>,
         lambda: R,
         scratch: &mut OneBodyScratch<R>,
         partition: (usize, usize),
@@ -309,6 +376,22 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     where
         R: NOCIScalar + From<T>,
     {
+        #[cfg(feature = "gpu")]
+        if let (Some(device), Some(scratch)) = (self.device.as_ref(), scratch.device.as_mut()) {
+            // Copy `x` to the GPU that holds the factorisation.
+            let stream = &device.device.stream;
+            let x = x.as_slice().expect("NOCI-PT2 vector must be contiguous.");
+            let x = upload(stream, x).expect("failed to copy a vector to the GPU");
+
+            // `y = (F + \lambda S) x` there, copied back to the host.
+            let y = device
+                .apply_one_body(data.device, &x, lambda, scratch, partition)
+                .expect("GPU one-body product failed");
+            let y = download(stream, &y).expect("failed to copy a vector from the GPU");
+
+            return Array1::from_vec(y);
+        }
+
         let zero = R::from_real(0.0);
         let mut y = vec![zero; x.len()];
 
@@ -322,14 +405,9 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         // while `x`, `lambda` and `Y` use Krylov scalar `R`.
         for block in &self.blocks {
             match block {
-                OneBodyBlock::Orthogonal(block) => self.apply_one_body_orthogonal(
-                    block,
-                    (xs, &mut y),
-                    data.space,
-                    &fock.fock_mocache[block.parent],
-                    lambda,
-                    partition,
-                ),
+                OneBodyBlock::Orthogonal(block) => {
+                    self.apply_one_body_orthogonal(block, (xs, &mut y), lambda, partition)
+                }
                 OneBodyBlock::Factorised(block) => self.apply_one_body_factorised(
                     block,
                     xs,
@@ -438,25 +516,57 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         Array1::from_vec(y)
     }
 
-    /// Build diagonal entries of `F + \lambda S` and `S`, `F_{II} + \lambda S_{II}` and `S_{II}`.
-    /// Only same-parent pairs reach the diagonal, and every one is evaluated by the general pair
-    /// dispatch: orthogonal Slater-Condon rules for an orthonormal parent, Wick or generalised
-    /// Slater-Condon rules otherwise, whatever representation applies the pair.
+    /// Diagonal entries of `F + \lambda S` and `S`, `F_{II} + \lambda S_{II}` and `S_{II}`, from the
+    /// diagonals fixed when the operator was built.
     /// # Arguments:
-    /// - `data`: Shared NOCI data, with Wick intermediates when available.
-    /// - `fock`: Current generalised-Fock data.
     /// - `lambda`: Scalar overlap shift in `F + \lambda S`.
     /// # Returns
     /// - `(Array1<T>, Array1<T>)`: Diagonal of `F + \lambda S` and diagonal of `S`.
     pub(crate) fn one_body_diagonals(
         &self,
-        data: &NOCIData<'_, T>,
-        fock: &FockData<'_, T>,
         lambda: T,
     ) -> (Array1<T>, Array1<T>) {
+        let (f_diag, s_diag) = &self.diagonals;
+        let m_diag = f_diag.iter().zip(s_diag).map(|(&f, &s)| f + lambda * s);
+
+        (m_diag.collect(), Array1::from_vec(s_diag.clone()))
+    }
+
+    /// Evaluate the diagonals `F_{II}` and `S_{II}` of every determinant.
+    /// Only same-parent pairs reach the diagonal, and every one is evaluated by the general pair
+    /// dispatch: orthogonal Slater-Condon rules for an orthonormal parent, Wick or generalised
+    /// Slater-Condon rules otherwise, whatever representation applies the pair. A factorisation
+    /// resident on a GPU evaluates them there when it can serve every pair.
+    /// # Arguments:
+    /// - `data`: Shared NOCI data, with Wick intermediates when available.
+    /// - `fock`: Current generalised-Fock data.
+    /// # Returns
+    /// - `(Vec<T>, Vec<T>)`: Diagonal of `F` and diagonal of `S`.
+    /// # Panics
+    /// - If the GPU evaluation fails.
+    fn diagonals(
+        &self,
+        data: &NOCIData<'_, T>,
+        fock: &FockData<'_, T>,
+    ) -> (Vec<T>, Vec<T>) {
+        // The GPU serves every diagonal pair when it holds the Wick intermediates, or when every
+        // parent is orthonormal and none needs them.
+        #[cfg(feature = "gpu")]
+        if let Some(device) = self.device.as_ref()
+            && (data.device.is_some()
+                || fock
+                    .fock_mocache
+                    .iter()
+                    .all(|cache| cache.orthogonal_slater_condon))
+        {
+            return device
+                .diagonals_device(data)
+                .expect("GPU one-body diagonals failed");
+        }
+
         let zero = T::from_real(0.0);
         let ndet = data.space.len();
-        let mut m_diag = vec![zero; ndet];
+        let mut f_diag = vec![zero; ndet];
         let mut s_diag = vec![zero; ndet];
 
         // Every determinant of every parent, in parent order.
@@ -489,15 +599,14 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             })
             .collect::<Vec<_>>();
 
-        // `M_{II} = F_{II} + \lambda S_{II}`.
         for (chunk, (f, s)) in dets.chunks(DOTCHUNK).zip(values) {
             for (k, &det) in chunk.iter().enumerate() {
+                f_diag[det] = f[k];
                 s_diag[det] = s[k];
-                m_diag[det] = f[k] + lambda * s[k];
             }
         }
 
-        (Array1::from_vec(m_diag), Array1::from_vec(s_diag))
+        (f_diag, s_diag)
     }
 
     /// Apply one cached spin-factorised parent-pair block of `F + \lambda S`.
@@ -531,24 +640,19 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         }
     }
 
-    /// Apply same-parent orthogonal `Y^P += (F^{PP}+\lambda S^{PP})D^P`.
+    /// Apply same-parent orthogonal `Y^P += (F^{PP}+\lambda S^{PP})D^P` from the tabulated couplings.
     /// Target rows are gathered in parallel, each from the sources it connects to.
     /// # Arguments:
     /// - `block`: Same-parent orthogonal action data.
     /// - `vectors`: Source determinant vector and output determinant vector to accumulate.
-    /// - `basis`: Candidate determinant basis.
-    /// - `cache`: MO-basis Fock cache for the parent.
     /// - `lambda`: Scalar overlap shift.
     /// - `partition`: Worker index and worker count for target rows.
-    /// - `space`: Candidate determinant space used for occupations and indices.
     /// # Returns
     /// - `()`: Adds this same-parent contribution into `y`.
     fn apply_one_body_orthogonal<R>(
         &self,
         block: &OrthogonalOneBodyBlock<T>,
         vectors: (&[R], &mut [R]),
-        space: &NOCISpace<T>,
-        cache: &FockMOCache<T>,
         lambda: R,
         partition: (usize, usize),
     ) where
@@ -569,24 +673,13 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             .enumerate()
             .filter(|(_, entry)| entry.a % nworker == worker)
             .map(|(k, entry)| {
-                let target = NOCIIndex(entry.det);
                 let mut value = zero;
 
                 // Identical occupations contribute `(F + \lambda S)_{ts} x_s`.
-                let state = space.spin_string_pair(target);
-                let group = &block.groups[block.opos[&(state.aid, state.bid)]];
-                for source in &group.targets {
-                    let xs = x[source.det];
-                    if xs != zero {
-                        let source = NOCIIndex(source.det);
-                        let f = <R as From<T>>::from(calculate_f_pair_orthogonal(
-                            cache, space, target, source,
-                        ));
-                        let s = <R as From<T>>::from(calculate_s_pair_orthogonal(
-                            space, target, source,
-                        ));
-                        value += (f + lambda * s) * xs;
-                    }
+                for &(source, f, s) in &block.same[block.same_starts[k]..block.same_starts[k + 1]] {
+                    let f = <R as From<T>>::from(f);
+                    let s = <R as From<T>>::from(s);
+                    value += (f + lambda * s) * x[source];
                 }
 
                 // A one-body operator also connects `\alpha` or `\beta` single excitations.
@@ -862,7 +955,6 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     let (wick, srow, frow) = state;
                     build_spin_one_body_factor_row(
                         &pair,
-                        data,
                         target.areps[ta],
                         &source.a_sources,
                         (target_left, true),
@@ -900,7 +992,6 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     let (wick, srow, frow) = state;
                     build_spin_one_body_factor_row(
                         &pair,
-                        data,
                         target.breps[tb],
                         &source.b_sources,
                         (target_left, false),
@@ -1031,7 +1122,6 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     let (wick, srow, frow) = state;
                     build_spin_one_body_factor_row(
                         &pair,
-                        data,
                         target.breps[tb],
                         &source.b_sources,
                         (target_left, false),
@@ -1068,7 +1158,6 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     let (wick, srow, frow) = state;
                     build_spin_one_body_factor_row(
                         &pair,
-                        data,
                         target.areps[ta],
                         &source.a_sources,
                         (target_left, true),
@@ -1165,7 +1254,6 @@ fn build_one_body_factor_tables<T: NOCIScalar>(
         let out = factors.alpha_mut();
         build_spin_one_body_factors(
             &pair,
-            data,
             target.areps.as_slice(),
             &source.a_sources,
             0..nta,
@@ -1180,7 +1268,6 @@ fn build_one_body_factor_tables<T: NOCIScalar>(
         let out = factors.beta_mut();
         build_spin_one_body_factors(
             &pair,
-            data,
             target.breps.as_slice(),
             &source.b_sources,
             0..ntb,
@@ -1214,8 +1301,8 @@ fn build_one_body_factor_tables<T: NOCIScalar>(
 }
 
 /// Build same-parent orthogonal one-body action data for parent `P`: the occupation lookup and
-/// every target's single-excitation Fock couplings, which stay fixed while the operator is
-/// applied.
+/// every target's identical-occupation and single-excitation couplings, which stay fixed while the
+/// operator is applied.
 /// # Arguments:
 /// - `spin`: Shared determinant-space factorisation.
 /// - `parent_id`: Parent `P`.
@@ -1255,7 +1342,40 @@ fn build_orthogonal_one_body_block<T: NOCIScalar>(
         groups,
         starts: Vec::new(),
         singles: Vec::new(),
+        same_starts: Vec::new(),
+        same: Vec::new(),
     };
+
+    // Tabulate each target's identical-occupation couplings `(s, F_{ts}, S_{ts})` in compressed
+    // rows.
+    let rows: Vec<Vec<(usize, T, T)>> = parent
+        .entries
+        .par_iter()
+        .map(|entry| {
+            let target = NOCIIndex(entry.det);
+            let state = space.spin_string_pair(target);
+            let group = &block.groups[block.opos[&(state.aid, state.bid)]];
+
+            group
+                .targets
+                .iter()
+                .map(|source| {
+                    let s = NOCIIndex(source.det);
+                    let f = calculate_f_pair_orthogonal(cache, space, target, s);
+                    (source.det, f, calculate_s_pair_orthogonal(space, target, s))
+                })
+                .collect()
+        })
+        .collect();
+
+    // Row `k` occupies `same[same_starts[k]..same_starts[k + 1]]`.
+    block.same_starts = std::iter::once(0)
+        .chain(rows.iter().scan(0, |end, row| {
+            *end += row.len();
+            Some(*end)
+        }))
+        .collect();
+    block.same = rows.into_iter().flatten().collect();
 
     // Tabulate each target's `\alpha` and `\beta` single-excitation couplings in compressed rows.
     let rows: Vec<Vec<(usize, T)>> = parent
@@ -1357,7 +1477,6 @@ fn orthogonal_singles<T: NOCIScalar>(
 /// Independent source spin strings are evaluated together so the widest fixed-rank SIMD kernel can be used.
 /// # Arguments:
 /// - `pair`: Wick intermediates for the ordered parent pair.
-/// - `data`: Shared NOCI determinant data.
 /// - `target_reps`: Target spin-string payloads.
 /// - `sources`: Source representatives in packed evaluation order.
 /// - `rows`: Target-row range to fill.
@@ -1367,7 +1486,6 @@ fn orthogonal_singles<T: NOCIScalar>(
 /// - `()`: Fills `out` factor tables.
 fn build_spin_one_body_factors<T: NOCIScalar>(
     pair: &WicksPairView<'_, T>,
-    data: &NOCIData<'_, T>,
     target_reps: &[SpinStringData],
     sources: &SpinStringSources,
     rows: Range<usize>,
@@ -1387,7 +1505,6 @@ fn build_spin_one_body_factors<T: NOCIScalar>(
             |scratch, ((srow, frow), &target_rep)| {
                 build_spin_one_body_factor_row(
                     pair,
-                    data,
                     target_rep,
                     sources,
                     flags,
@@ -1401,7 +1518,6 @@ fn build_spin_one_body_factors<T: NOCIScalar>(
 /// Build one same-spin `S` and `F` factor row from prepared Wick pair batches.
 /// # Arguments:
 /// - `pair`: Wick intermediates for the ordered parent pair.
-/// - `data`: Shared NOCI determinant data used by the generic fallback.
 /// - `target`: Target spin-string payload.
 /// - `sources`: Source representatives in packed evaluation order.
 /// - `flags`: Whether target is left determinant and whether to evaluate alpha factors.
@@ -1411,7 +1527,6 @@ fn build_spin_one_body_factors<T: NOCIScalar>(
 /// - `()`: Fills `srow` and `frow` for the target spin string.
 fn build_spin_one_body_factor_row<T: NOCIScalar>(
     pair: &WicksPairView<'_, T>,
-    data: &NOCIData<'_, T>,
     target: SpinStringData,
     sources: &SpinStringSources,
     flags: (bool, bool),
@@ -1433,7 +1548,7 @@ fn build_spin_one_body_factor_row<T: NOCIScalar>(
         target_left,
         out: [overlap, fock],
     };
-    xw_spin_factor_row(&OneBodyFactor { tol: data.tol }, w, row, scratch);
+    xw_spin_factor_row(&OneBodyFactor, w, row, scratch);
 }
 
 /// Select alpha-first or beta-first contraction from dense structural costs.

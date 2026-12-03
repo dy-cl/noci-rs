@@ -1,5 +1,14 @@
 // noci/selected/operators.rs
 
+#[cfg(feature = "gpu")]
+mod device;
+
+// Restricted function re-exports.
+#[cfg(feature = "gpu")]
+pub(in crate::noci::selected) use device::{
+    apply_factorised_shifted_omega_m_device, apply_factorised_shifted_omega_m_mpi_device,
+};
+
 // Standard library imports.
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -20,6 +29,8 @@ use crate::elements::{
     DetPair, Fock, FockData, HamiltonianOverlap, NOCIData, Overlap, PairOperator,
 };
 use crate::mpiutils::all_reduce_array1;
+#[cfg(feature = "gpu")]
+use crate::noci::DeviceNOCIRows;
 use crate::noci::contract_noci_rows;
 use crate::noci::{OneBodyFactorisation, OneBodyScratch};
 use crate::time_call;
@@ -110,29 +121,68 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
         let op = Fock { fock, shift: 0.0 };
         let fock_row = |y: &mut T, f: T, c: T| *y += f * c;
 
+        // Every row comes from the GPU when it holds the Wick intermediates, otherwise from the
+        // host.
+        #[cfg(feature = "gpu")]
+        let device = match DeviceNOCIRows::new(data, Some(fock)) {
+            Some(Ok(device)) => Some(device),
+            Some(Err(e)) => {
+                println!("  GPU unavailable for the couplings ({e}); using the host.");
+                None
+            }
+            None => None,
+        };
+
+        // Fock rows `\sum_j F_{ij} c_j` for every `i` in `left`.
+        let fock_rows = |left: &[NOCIIndex]| -> Vec<T> {
+            #[cfg(feature = "gpu")]
+            if let Some(device) = device.as_ref() {
+                return device
+                    .contract_noci_rows_fock(data, left, selected_space, coeffs, op.shift)
+                    .expect("GPU Fock rows failed");
+            }
+
+            contract_noci_rows(data, &op, left, selected_space, coeffs, fock_row)
+        };
+
         // `E_0 = \sum_{ij} c_i^* F_{ij} c_j` and `F_{a0}` from the Fock rows.
-        let f_i0 = contract_noci_rows(data, &op, selected_space, selected_space, coeffs, fock_row);
+        let f_i0 = fock_rows(selected_space);
         let e0 = coeffs
             .iter()
             .zip(&f_i0)
             .fold(T::from_real(0.0), |acc, (&c, &f)| acc + c.conj() * f);
         let e0 = e0.into().re;
 
-        let f_a0 = contract_noci_rows(data, &op, candidates, selected_space, coeffs, fock_row);
-        let f_a0 = Array1::from(f_a0);
+        let f_a0 = Array1::from(fock_rows(candidates));
 
         // `V_a` and `S_{a0}` from the fused Hamiltonian and overlap rows.
-        let hs = contract_noci_rows(
-            data,
-            &HamiltonianOverlap,
-            candidates,
-            selected_space,
-            coeffs,
-            |y: &mut (T, T), (h, s), c| {
-                y.0 += h * c;
-                y.1 += s * c;
-            },
-        );
+        let hamiltonian_rows = || -> Vec<(T, T)> {
+            #[cfg(feature = "gpu")]
+            if let Some(device) = device.as_ref() {
+                let (v, s) = device
+                    .contract_noci_rows_hamiltonian_overlap(
+                        data,
+                        candidates,
+                        selected_space,
+                        coeffs,
+                    )
+                    .expect("GPU Hamiltonian rows failed");
+                return v.into_iter().zip(s).collect();
+            }
+
+            contract_noci_rows(
+                data,
+                &HamiltonianOverlap,
+                candidates,
+                selected_space,
+                coeffs,
+                |y: &mut (T, T), (h, s), c| {
+                    y.0 += h * c;
+                    y.1 += s * c;
+                },
+            )
+        };
+        let hs = hamiltonian_rows();
         let (v_a, s_a0): (Vec<T>, Vec<T>) = hs.into_iter().unzip();
         let (v_a, s_a0) = (Array1::from(v_a), Array1::from(s_a0));
 
@@ -341,21 +391,6 @@ pub(in crate::noci::selected) fn build_candidate_s_diag<T: NOCIScalar>(
         );
 
     Array1::from_vec(diag)
-}
-
-/// Build unprojected candidate-candidate diagonals from factorised `F + \lambda S` and `S`.
-/// # Arguments:
-/// - `op`: Candidate operator whose diagonals are requested.
-/// - `one_body`: Cached spin-factorised one-body operator.
-/// - `lambda`: Scalar overlap shift in `F + \lambda S`.
-/// # Returns:
-/// - `(Array1<T>, Array1<T>)`: Diagonal of `F + \lambda S` and diagonal of `S`.
-pub(in crate::noci::selected) fn build_factorised_candidate_diags<T: NOCIScalar>(
-    op: &PT2ProjectedOperator<'_, '_, '_, T>,
-    one_body: &OneBodyFactorisation<T>,
-    lambda: T,
-) -> (Array1<T>, Array1<T>) {
-    one_body.one_body_diagonals(op.data, op.fock, lambda)
 }
 
 /// Apply the rows of a Hermitian candidate-candidate matrix `A_{ab} = \langle a|\hat O|b\rangle`
@@ -677,7 +712,7 @@ where
     let sx = p.s_0a.dot(x);
     let fx = p.f_0a.dot(x);
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
-    let mut y = one_body.apply_one_body(x, op.data, op.fock, lambda, scratch, (0, 1));
+    let mut y = one_body.apply_one_body(x, op.data, lambda, scratch, (0, 1));
     apply_projection_correction(&mut y, p, sx, fx, R::from_imag(imag_shift));
     y
 }
@@ -718,7 +753,6 @@ where
     let partial = one_body.apply_one_body(
         x,
         op.data,
-        op.fock,
         lambda,
         scratch,
         (world.rank() as usize, world.size() as usize),
@@ -812,8 +846,8 @@ where
     let partition = (world.rank() as usize, world.size() as usize);
 
     // `S x` as the difference of the one-body products at `\lambda = 1` and `\lambda = 0`.
-    let fsx = one_body.apply_one_body(x, op.data, op.fock, R::from_real(1.0), scratch, partition);
-    let fx = one_body.apply_one_body(x, op.data, op.fock, R::from_real(0.0), scratch, partition);
+    let fsx = one_body.apply_one_body(x, op.data, R::from_real(1.0), scratch, partition);
+    let fx = one_body.apply_one_body(x, op.data, R::from_real(0.0), scratch, partition);
     let mut y = all_reduce_array1(world, fsx - fx);
 
     // Remove the component along the zeroth-order state.

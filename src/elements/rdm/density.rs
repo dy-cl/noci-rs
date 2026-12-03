@@ -2,6 +2,9 @@
 //! NOCI-state densities and spin-squared matrices assembled from the spin-resolved transition
 //! quantities of their determinant pairs.
 
+#[cfg(feature = "gpu")]
+mod device;
+
 // External crate imports.
 use ndarray::{Array1, Array2, Zip};
 use rayon::prelude::*;
@@ -18,7 +21,8 @@ use super::SpinTransition;
 /// Calculate the alpha and beta density matrices of a multireference NOCI state,
 /// `D^\alpha = \mathbf S^{-1} \big(\sum_{ij} c_i^* c_j \tilde\Gamma^\alpha_{ij} S^\beta_{ij}\big)
 /// \mathbf S^{-1}` and likewise `D^\beta` with `S^\alpha_{ij} \tilde\Gamma^\beta_{ij}`, raising the
-/// summed covariant densities once at the end.
+/// summed covariant densities once at the end. With the Wick intermediates on the GPU, the
+/// densities are formed there.
 /// # Arguments:
 /// - `data`: Shared NOCI matrix-element data.
 /// - `states`: Determinant basis of the NOCI wavefunction.
@@ -30,6 +34,15 @@ pub(crate) fn noci_density<T: NOCIScalar>(
     states: &[NOCIIndex],
     c: &Array1<T>,
 ) -> (Array2<T>, Array2<T>) {
+    // On the GPU when it holds the Wick intermediates, falling back to the host if it fails.
+    #[cfg(feature = "gpu")]
+    if data.device.is_some() {
+        match device::noci_density_device(data, states, c) {
+            Ok(density) => return density,
+            Err(e) => println!("  GPU NOCI density failed ({e}); using the host."),
+        }
+    }
+
     let nao = data.ao.h.nrows();
 
     // Every AO index pair `([\mu], [\nu])` in row-major order, the rank-one Wick density requests.
