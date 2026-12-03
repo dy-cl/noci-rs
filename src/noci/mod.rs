@@ -37,7 +37,7 @@ pub(crate) use factorise::{
     SpinFactorisation,
 };
 #[cfg(feature = "gpu")]
-pub(crate) use factorise::{DeviceOneBody, DeviceOneBodyScratch};
+pub(crate) use factorise::{DeviceOneBodyFactorisation, DeviceOneBodyScratch};
 #[cfg(feature = "gpu")]
 pub(crate) use matrix::DeviceNOCIRows;
 
