@@ -34,9 +34,13 @@ pub(crate) fn noci_density<T: NOCIScalar>(
     states: &[NOCIIndex],
     c: &Array1<T>,
 ) -> (Array2<T>, Array2<T>) {
+    // On the GPU when it holds the Wick intermediates, falling back to the host if it fails.
     #[cfg(feature = "gpu")]
     if data.device.is_some() {
-        return device::noci_density(data, states, c).expect("GPU NOCI density failed");
+        match device::noci_density_device(data, states, c) {
+            Ok(density) => return density,
+            Err(e) => println!("  GPU NOCI density failed ({e}); using the host."),
+        }
     }
 
     let nao = data.ao.h.nrows();

@@ -1,5 +1,5 @@
 // elements/rdm/density/device.cu
-// CUDA kernels of `noci_density` in `device.rs`, the GPU counterpart of `noci_density` in
+// CUDA kernels of `noci_density_device` in `device.rs`, the GPU counterpart of `noci_density` in
 // `density.rs`: `\tilde D^\alpha = \sum_{ij} c_i^* c_j \tilde\Gamma^\alpha_{ij} S^\beta_{ij}` and
 // likewise `\tilde D^\beta`, the covariant densities the host raises with `\mathbf S^{-1}`.
 // `spin_transition_overlaps` forms the spin overlaps `S^\sigma_{ij}` of every pair, the `s` of

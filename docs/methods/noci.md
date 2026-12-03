@@ -110,5 +110,8 @@ matrices stay finite and are all built from the same floored quantities. ResHF m
 floored energy, which equals the reference NOCI energy unless two determinants become nearly
 orthogonal.
 
-The optimised determinants replace the real SCF states marked `noci = true` and are ordinary SCF
-states to every later method. In a scan they also seed the SCF at the next geometry.
+The determinants are the ground state, the one state with `noci = true`, and its `reshf.n - 1`
+lowest excitations, each with its own orbitals, and with an `excit` table every excitation of
+these as well. The optimised determinants are the reference NOCI basis and are ordinary SCF states
+to every later method. In a scan they are rebuilt at every geometry, and the SCF states seed the
+next one.

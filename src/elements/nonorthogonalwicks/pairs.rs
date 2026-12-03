@@ -246,7 +246,6 @@ where
 /// - `w`: Wick intermediates of the ordered parent pair of every determinant pair.
 /// - `space`: Determinant space holding the parent frames.
 /// - `requests`: Output positions with their determinant pairs.
-/// - `tol`: Tolerance up to which a number is considered zero.
 /// - `scratch`: Scratch space for Wick's calculations.
 /// # Returns:
 /// - `Vec<(T, T)>`: Fock and overlap matrix elements of each request, in request order.
@@ -254,14 +253,13 @@ pub(in crate::elements) fn calculate_fs_pairs_wicks<T>(
     w: &WicksPairView<'_, T>,
     space: &NOCISpace<T>,
     requests: &[(usize, DetPair)],
-    tol: f64,
     scratch: &mut WickScratchSpin<T>,
 ) -> Vec<(T, T)>
 where
     T: NOCIScalar,
 {
     // A single pair shares no factors with other requests, so evaluate both spins directly.
-    let factor = OneBodyFactor { tol };
+    let factor = OneBodyFactor;
 
     if let [(_, pair)] = requests {
         let (bra, ket) = (

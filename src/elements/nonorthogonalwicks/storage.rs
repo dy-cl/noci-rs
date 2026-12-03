@@ -38,8 +38,8 @@ pub struct WicksShared<T: NOCIScalar> {
     backing: WicksBacking<T>,
     /// View over the tensor slab and per-reference-pair metadata.
     view: WicksView<T>,
-    /// Copy of the intermediates on the GPU, made by the first `update_wicks_fock` and kept up to
-    /// date by each later one.
+    /// Copy of the intermediates on the GPU, made when they are built and kept up to date by each
+    /// `update_wicks_fock`.
     #[cfg(feature = "gpu")]
     device: Option<DeviceWicks<T>>,
 }
@@ -64,8 +64,8 @@ impl<T: NOCIScalar> WicksShared<T> {
         self.device.as_ref()
     }
 
-    /// Bring the GPU copy in line with the host intermediates after `update_wicks_fock`: make it
-    /// the first time and refresh its generalised-Fock intermediates after that. When no GPU can
+    /// Bring the GPU copy in line with the host intermediates: make it after the build and refresh
+    /// its generalised-Fock intermediates after each `update_wicks_fock`. When no GPU can
     /// take it, the calculation stays on the host.
     /// # Arguments:
     /// - `self`: Wick storage and associated view.

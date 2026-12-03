@@ -143,7 +143,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// - `shift`: Overlap shift of the Fock operator.
     /// # Returns:
     /// - `Result<Vec<T>, DriverError>`: Contracted rows in the order of `left`.
-    pub(crate) fn contract_fock_rows(
+    pub(crate) fn contract_noci_rows_fock(
         &self,
         data: &NOCIData<'_, T>,
         left: &[NOCIIndex],
@@ -206,7 +206,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// # Returns:
     /// - `Result<(Vec<T>, Vec<T>), DriverError>`: Contracted Hamiltonian and overlap rows in the
     ///   order of `left`.
-    pub(crate) fn contract_hamiltonian_overlap_rows(
+    pub(crate) fn contract_noci_rows_hamiltonian_overlap(
         &self,
         data: &NOCIData<'_, T>,
         left: &[NOCIIndex],

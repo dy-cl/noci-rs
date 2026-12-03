@@ -487,7 +487,14 @@ __device__ void xw_onebody_gen(
 
         // `\det D` and cofactors; the overlap takes only distributions with `m_1 = 0`.
         int m1 = bits & 1;
-        T det = adjugate_transpose_dynamic(w.cof[s], w.mixed[s], l, w.work);
+        T det;
+        if (!adjugate_transpose_dynamic(&det, w.cof[s], w.mixed[s], l, w.work)) {
+            // As on the host, retain only the overlap if the cofactors cannot be evaluated.
+            if (m1 == 0 && det_dynamic(&det, w.mixed[s], l, w.work)) {
+                sum_s += det;
+            }
+            continue;
+        }
 
         if (m1 == 0) {
             sum_s += det;
@@ -1153,7 +1160,18 @@ __device__ void xw_hamiltonian_same_m0_gen(
     }
 
     // `\det D` and the cofactors `C_{\eta z}`.
-    *det = adjugate_transpose_dynamic(cof, d, l, w.work);
+    if (!adjugate_transpose_dynamic(det, cof, d, l, w.work)) {
+        // Retain the overlap alone, and clear the cofactors used by the mixed-spin class.
+        if (!det_dynamic(det, d, l, w.work)) {
+            *det = 0.0;
+        }
+        for (int i = 0; i < l * l; ++i) {
+            cof[i] = 0.0;
+        }
+        *r = 0.0;
+        *q = 0.0;
+        return;
+    }
 
     // `Q`: second minors against the antisymmetrised two-column intermediates.
     const T *j = slab + spin.j[0];
@@ -1164,7 +1182,10 @@ __device__ void xw_hamiltonian_same_m0_gen(
                 for (int y = z + 1; y < l; ++y) {
                     // `\det D[\eta,\xi|z,y]`.
                     second_minor_dynamic(w.minor, d, l, eta, xi, z, y);
-                    T second = det_dynamic(w.minor, l - 2, w.work);
+                    T second;
+                    if (!det_dynamic(&second, w.minor, l - 2, w.work)) {
+                        continue;
+                    }
 
                     // `\mathcal J_{\eta z,\xi y} - \mathcal J_{\eta y,\xi z}`.
                     T direct = j[idx4(n, rows[eta], cols[z], rows[xi], cols[y])];
@@ -1313,7 +1334,14 @@ __device__ void xw_hamiltonian_same_m_gen(
         // Operator assignments, `\det D` and the cofactors.
         int m1 = bits & 1;
         int m2 = (bits >> 1) & 1;
-        T det = adjugate_transpose_dynamic(cof, mixed, l, w.work);
+        T det;
+        if (!adjugate_transpose_dynamic(&det, cof, mixed, l, w.work)) {
+            // Only distributions with both operator assignments zero enter the overlap.
+            if (m1 == 0 && m2 == 0 && det_dynamic(&det, mixed, l, w.work)) {
+                *overlap += det;
+            }
+            continue;
+        }
 
         // Overlap class: both operator assignments are zero.
         if (m1 == 0 && m2 == 0) {
@@ -1356,7 +1384,10 @@ __device__ void xw_hamiltonian_same_m_gen(
                     for (int y = z + 1; y < l; ++y) {
                         // `\det D[\eta,\xi|z,y]`.
                         second_minor_dynamic(w.minor, mixed, l, eta, xi, z, y);
-                        T second = det_dynamic(w.minor, l - 2, w.work);
+                        T second;
+                        if (!det_dynamic(&second, w.minor, l - 2, w.work)) {
+                            continue;
+                        }
 
                         // Fixed and other label pairs `(row, column)` of the four ordered terms.
                         const int ordered[4][4] = {
@@ -1459,7 +1490,10 @@ __device__ void xw_hamiltonian_overlap_gen(
 
             // Alpha operator assignment `m_{\alpha 0}`, `d_\alpha` and `C^\alpha`.
             int ma0 = bits_a & 1;
-            T det_a = adjugate_transpose_dynamic(w.cof[0], w.mixed[0], la, w.work);
+            T det_a;
+            if (!adjugate_transpose_dynamic(&det_a, w.cof[0], w.mixed[0], la, w.work)) {
+                continue;
+            }
 
             // Every beta distribution; beta column `y` from the endpoint of `m_{\beta y}`.
             unsigned long long bits_b = mb == 0 ? 0 : (1ULL << mb) - 1;
@@ -1473,7 +1507,10 @@ __device__ void xw_hamiltonian_overlap_gen(
 
                 // Beta operator assignment `m_{\beta 0}`, `d_\beta` and `C^\beta`.
                 int mb0 = bits_b & 1;
-                T det_b = adjugate_transpose_dynamic(w.cof[1], w.mixed[1], lb, w.work);
+                T det_b;
+                if (!adjugate_transpose_dynamic(&det_b, w.cof[1], w.mixed[1], lb, w.work)) {
+                    continue;
+                }
 
                 // Scalar class `V_{\alpha\beta,0}^{(m_{\alpha 0},m_{\beta 0})} d_\alpha d_\beta`.
                 T term = c.mixed.vab0[ma0][mb0] * (det_a * det_b);
@@ -1814,7 +1851,10 @@ __device__ T xw_rdmk_same_m0_gen(
     }
 
     // `{}^{xw}\tilde S \det \mathbf D_{\mathrm{RDM}}`, screened by `tol` before scaling.
-    T value = det_dynamic(w.d0[s], d, w.work);
+    T value;
+    if (!det_dynamic(&value, w.d0[s], d, w.work)) {
+        return 0.0;
+    }
 
     return magnitude(value) > tol ? spin.pref * value : T(0.0);
 }
@@ -1869,8 +1909,8 @@ __device__ T xw_rdmk_same_gen(
             }
         }
         // Keep the term when `|\det \mathbf D_{\mathrm{RDM}}(m_1,\ldots,m_D)| > tol`.
-        T term = det_dynamic(w.mixed[s], d, w.work);
-        if (magnitude(term) > tol) {
+        T term;
+        if (det_dynamic(&term, w.mixed[s], d, w.work) && magnitude(term) > tol) {
             sum += term;
         }
     } while (next_m_combination(&bits, d));

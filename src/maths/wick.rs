@@ -7,7 +7,6 @@
 #[cfg(feature = "gnocc")]
 use ndarray::Array2;
 use ndarray::ArrayView2;
-use ndarray_linalg::{Determinant, SVD};
 
 // Crate-root imports.
 use crate::NOCIScalar;
@@ -463,14 +462,14 @@ pub(crate) fn det_const<V: Simd<LANES>, const LANES: usize, const N: usize, cons
     unreachable!()
 }
 
-/// Compute a determinant for a runtime-rank square matrix using partial-pivot LU and SVD fallback.
+/// Compute a determinant for a runtime-rank square matrix by complete-pivot LU.
 /// This path evaluates one scalar matrix because packed lanes cannot share pivot decisions.
 /// # Arguments:
-/// - `lu`: Scratch matrix used by the LU path.
+/// - `lu`: Scratch matrix used by the factorisation.
 /// - `matrix`: Input row-major square matrix.
 /// - `n`: Runtime matrix rank.
 /// # Returns
-/// - `Option<T>`: Determinant when evaluation succeeds.
+/// - `Option<T>`: Determinant, zero for a singular matrix, or `None` for non-finite arithmetic.
 pub fn det_dynamic<T: NOCIScalar>(
     lu: &mut [T],
     matrix: &[T],
@@ -483,26 +482,13 @@ pub fn det_dynamic<T: NOCIScalar>(
         return None;
     }
 
-    // Preserve the empty-determinant identity used by fixed kernels and minor evaluation.
-    if n == 0 {
-        return Some(T::from_real(1.0));
-    }
-
-    // Partial-pivot LU is the normal runtime path and avoids the higher cost of an SVD.
+    // `\det A = \det P \det Q \prod_k U_{kk}`, one for the empty matrix.
     let lu = &mut lu[..nn];
     lu.copy_from_slice(&matrix[..nn]);
+    let mut determinant = T::from_real(lu_complete_in_place(lu, None, n)?);
 
-    if let Some(determinant) = det_lu_in_place(lu, n) {
-        return Some(determinant);
-    }
-
-    // Singular or non-finite LU arithmetic falls back to a rank-independent SVD determinant.
-    let view = ArrayView2::from_shape((n, n), &matrix[..nn]).ok()?;
-    let (u, singular, vt) = view.svd(true, true).ok()?;
-    let mut determinant = u?.det().ok()? * vt?.det().ok()?;
-
-    for &value in &singular {
-        determinant *= T::from_real(value);
+    for k in 0..n {
+        determinant *= lu[k * n + k];
     }
 
     if determinant.abs().is_finite() {
@@ -512,155 +498,94 @@ pub fn det_dynamic<T: NOCIScalar>(
     }
 }
 
-/// Invert a matrix by partial-pivot Gauss-Jordan elimination in caller-owned row-major storage.
+/// Factorise `P A Q = L U` by complete pivoting in caller-owned row-major storage, the strict lower
+/// triangle receiving the unit lower `L` and the rest `U`. Each pivot is the largest entry of the
+/// block still to be eliminated, so every multiplier is at most one in magnitude, and a zero pivot
+/// means that block, and with it the rest of `U`, is zero.
 /// # Arguments:
-/// - `a`: Runtime-rank matrix, overwritten by the identity on success.
-/// - `inv`: Receives the inverse on success.
+/// - `lu`: Runtime-rank matrix overwritten by its factors.
+/// - `perm`: When present, receives the row order of `P` in its first `n` entries and the column
+///   order of `Q` in the next `n`, so that `(P A Q)_{ij} = A_{perm_i, perm_{n + j}}`.
 /// - `n`: Runtime matrix rank.
 /// # Returns
-/// - `Option<T>`: Determinant, or `None` for a zero pivot or non-finite arithmetic.
-fn inverse_in_place<T: NOCIScalar>(
-    a: &mut [T],
-    inv: &mut [T],
-    n: usize,
-) -> Option<T> {
-    inv.fill(T::from_real(0.0));
-
-    for k in 0..n {
-        inv[k * n + k] = T::from_real(1.0);
-    }
-
-    let mut determinant = T::from_real(1.0);
-
-    for k in 0..n {
-        // Select the largest entry in this column to control numerical growth.
-        let mut pivot = k;
-        let mut pivot_abs = a[k * n + k].abs();
-
-        for row in (k + 1)..n {
-            let value = a[row * n + k].abs();
-
-            if value > pivot_abs {
-                pivot = row;
-                pivot_abs = value;
-            }
-        }
-
-        if !pivot_abs.is_finite() || pivot_abs == 0.0 {
-            return None;
-        }
-
-        if pivot != k {
-            for col in 0..n {
-                a.swap(k * n + col, pivot * n + col);
-                inv.swap(k * n + col, pivot * n + col);
-            }
-
-            determinant = -determinant;
-        }
-
-        // Normalise the pivot row, then eliminate the pivot column from every other row.
-        let pivot_value = a[k * n + k];
-        determinant *= pivot_value;
-        let scale = T::from_real(1.0) / pivot_value;
-
-        for col in 0..n {
-            a[k * n + col] *= scale;
-            inv[k * n + col] *= scale;
-        }
-
-        for row in 0..n {
-            if row == k {
-                continue;
-            }
-
-            let factor = a[row * n + k];
-
-            for col in 0..n {
-                let (pivot_a, pivot_inv) = (a[k * n + col], inv[k * n + col]);
-                a[row * n + col] -= factor * pivot_a;
-                inv[row * n + col] -= factor * pivot_inv;
-            }
-        }
-    }
-
-    Some(determinant)
-}
-
-/// Compute a determinant using partial-pivot LU in caller-owned row-major storage.
-/// # Arguments:
-/// - `lu`: Runtime-rank matrix overwritten by its LU factors.
-/// - `n`: Runtime matrix rank.
-/// # Returns
-/// - `Option<T>`: Determinant, zero for a singular matrix, or `None` for non-finite arithmetic.
-fn det_lu_in_place<T: NOCIScalar>(
+/// - `Option<f64>`: The sign `\det P \det Q`, or `None` for a non-finite entry.
+fn lu_complete_in_place<T: NOCIScalar>(
     lu: &mut [T],
+    mut perm: Option<&mut [usize]>,
     n: usize,
-) -> Option<T> {
+) -> Option<f64> {
+    // Start from the identity orders.
+    if let Some(perm) = perm.as_deref_mut() {
+        for i in 0..n {
+            perm[i] = i;
+            perm[n + i] = i;
+        }
+    }
+
     let mut sign = 1.0;
 
     for k in 0..n {
-        // Select the largest finite entry in this column to control numerical growth.
-        let mut pivot = k;
-        let mut pivot_abs = lu[k * n + k].abs();
+        // The largest entry of the remaining block is the pivot.
+        let (mut prow, mut pcol, mut pabs) = (k, k, 0.0);
 
-        if !pivot_abs.is_finite() {
-            return None;
-        }
+        for row in k..n {
+            for col in k..n {
+                let value = lu[row * n + col].abs();
 
-        for row in (k + 1)..n {
-            let value = lu[row * n + k].abs();
+                if !value.is_finite() {
+                    return None;
+                }
 
-            if !value.is_finite() {
-                return None;
-            }
-
-            if value > pivot_abs {
-                pivot = row;
-                pivot_abs = value;
+                if value > pabs {
+                    (prow, pcol, pabs) = (row, col, value);
+                }
             }
         }
 
-        // An exactly zero pivot makes the determinant zero without requiring division.
-        if pivot_abs == 0.0 {
-            return Some(T::from_real(0.0));
+        if pabs == 0.0 {
+            break;
         }
 
-        // Move the selected pivot row into place and record the determinant sign change.
-        if pivot != k {
+        // Bring the pivot to `(k, k)`, recording the orders and the sign of each exchange.
+        if prow != k {
             for col in 0..n {
-                lu.swap(k * n + col, pivot * n + col);
+                lu.swap(k * n + col, prow * n + col);
+            }
+
+            if let Some(perm) = perm.as_deref_mut() {
+                perm.swap(k, prow);
             }
 
             sign = -sign;
         }
 
-        // Eliminate entries below the pivot while storing the multipliers in the lower triangle.
-        let pivot_value = lu[k * n + k];
+        if pcol != k {
+            for row in 0..n {
+                lu.swap(row * n + k, row * n + pcol);
+            }
+
+            if let Some(perm) = perm.as_deref_mut() {
+                perm.swap(n + k, n + pcol);
+            }
+
+            sign = -sign;
+        }
+
+        // Eliminate below the pivot, keeping the multipliers in the strict lower triangle.
+        let pivot = lu[k * n + k];
 
         for row in (k + 1)..n {
-            let factor = lu[row * n + k] / pivot_value;
+            let factor = lu[row * n + k] / pivot;
             lu[row * n + k] = factor;
 
             for col in (k + 1)..n {
-                let pivot_entry = lu[k * n + col];
-                lu[row * n + col] -= factor * pivot_entry;
+                let entry = lu[k * n + col];
+                lu[row * n + col] -= factor * entry;
             }
         }
     }
 
-    // The determinant is the signed product of the upper-triangular diagonal.
-    let mut determinant = T::from_real(sign);
-
-    for i in 0..n {
-        determinant *= lu[i * n + i];
-    }
-
-    if determinant.abs().is_finite() {
-        Some(determinant)
-    } else {
-        None
-    }
+    Some(sign)
 }
 
 /// Compute independent determinants and cofactor matrices of packed compile-time `N x N` matrices
@@ -757,115 +682,137 @@ pub(crate) fn adjugate_transpose_const<
     unreachable!()
 }
 
-/// Compute a runtime-rank determinant and cofactor matrix using LU and SVD fallback.
+/// Compute a runtime-rank determinant and cofactor matrix by complete-pivot LU, exactly for
+/// singular matrices of any rank.
+/// With `P A Q = L U` and `U = D V`, `D` the diagonal of `U` and `V` unit upper,
+/// `adj A = \det P \det Q \; Q V^{-1} \Delta L^{-1} P` with `\Delta_i = \prod_{k \ne i} U_{kk}`.
+/// No pivot is divided by except in forming `V`, whose entries complete pivoting bounds by one,
+/// so the cofactors stay continuous as pivots vanish and need no singular-value threshold.
 /// This path evaluates one scalar matrix because packed lanes cannot share pivot decisions.
 /// The output convention is
 /// `cof[A]_{rc} = (-1)^{r+c} det A[r|c] = adj(A)_{cr}`.
 /// # Arguments:
 /// - `cof`: Row-major cofactor matrix to write.
-/// - `invs`: Scratch inverse singular values.
-/// - `lu`: Scratch matrix used by the LU path.
+/// - `perm`: Scratch row and column orders, `2 n` entries.
+/// - `lu`: Scratch matrix used by the factorisation.
 /// - `matrix`: Input row-major square matrix.
 /// - `n`: Runtime matrix rank.
-/// - `tol`: Threshold below which singular values are treated as zero.
 /// # Returns
-/// - `Option<T>`: Determinant when evaluation succeeds.
+/// - `Option<T>`: Determinant, or `None` for non-finite arithmetic.
 pub fn adjugate_transpose_dynamic<T: NOCIScalar>(
     cof: &mut [T],
-    invs: &mut [f64],
+    perm: &mut [usize],
     lu: &mut [T],
     matrix: &[T],
     n: usize,
-    tol: f64,
 ) -> Option<T> {
-    // Validate all caller-owned runtime scratch before creating matrix views.
+    // Validate all caller-owned runtime scratch before slicing.
     let nn = n.checked_mul(n)?;
 
-    if cof.len() < nn || invs.len() < n || lu.len() < nn || matrix.len() < nn {
+    if cof.len() < nn || perm.len() < 2 * n || lu.len() < nn || matrix.len() < nn {
         return None;
     }
 
-    // The order-zero determinant is one and has no cofactor entries.
+    // The order-zero determinant is one and has no cofactor entries, and the cofactor of a `1 x 1`
+    // matrix is the empty determinant.
     if n == 0 {
         return Some(T::from_real(1.0));
     }
 
-    // For a nonsingular matrix, `cof(A) = det(A) A^{-T}` gives determinant and cofactors from one
-    // Gauss-Jordan elimination.
-    lu[..nn].copy_from_slice(&matrix[..nn]);
-
-    if let Some(determinant) = inverse_in_place(&mut lu[..nn], &mut cof[..nn], n) {
-        // `cof` holds `A^{-1}`; transpose it in place and scale by the determinant.
-        for row in 0..n {
-            for col in (row + 1)..n {
-                cof.swap(row * n + col, col * n + row);
-            }
-        }
-
-        for value in &mut cof[..nn] {
-            *value *= determinant;
-        }
-
-        return Some(determinant);
+    if n == 1 {
+        cof[0] = T::from_real(1.0);
+        return matrix[0].abs().is_finite().then_some(matrix[0]);
     }
 
-    // If LU inversion fails, use the SVD so singular matrices still receive polynomially correct
-    // first cofactors.
-    cof[..nn].fill(T::from_real(0.0));
-    invs[..n].fill(0.0);
-    let view = ArrayView2::from_shape((n, n), &matrix[..nn]).ok()?;
-    let (u, singular, vt) = view.svd(true, true).ok()?;
-    let u = u?;
-    let vt = vt?;
-    let mut reduced_determinant = u.det().ok()? * vt.det().ok()?;
-    let mut determinant = reduced_determinant;
-    let mut nzero = 0usize;
-    let mut zero_index = 0usize;
+    // Factorise `P A Q = L U`, and take `\det A` before the diagonal is reused.
+    let lu = &mut lu[..nn];
+    lu.copy_from_slice(&matrix[..nn]);
+    let sign = lu_complete_in_place(lu, Some(&mut perm[..2 * n]), n)?;
+    let mut determinant = T::from_real(sign);
 
-    // Separate nonzero singular values from the null space while accumulating determinant factors.
-    for i in 0..n {
-        let value = singular[i];
-        determinant *= T::from_real(value);
-
-        if value.abs() > tol {
-            reduced_determinant *= T::from_real(value);
-            invs[i] = 1.0 / value;
-        } else {
-            nzero += 1;
-            zero_index = i;
-        }
+    for k in 0..n {
+        determinant *= lu[k * n + k];
     }
 
-    if nzero == 0 {
-        // Reconstruct `A^{-T}` from all singular triplets, then multiply by `det(A)`.
-        for i in 0..n {
-            let inverse = T::from_real(invs[i]);
+    // `V`, dividing each row of `U` right of the diagonal by its pivot. A zero pivot has a zero
+    // row, which stands for the unit row of `V`.
+    for k in 0..n {
+        let pivot = lu[k * n + k];
 
-            for row in 0..n {
-                let scale = inverse * u[(row, i)].conj();
-
-                for col in 0..n {
-                    cof[row * n + col] += scale * vt[(i, col)].conj();
-                }
-            }
-        }
-
-        for value in &mut cof[..nn] {
-            *value *= determinant;
-        }
-    } else if nzero == 1 {
-        // A one-dimensional null space has a nonzero rank-`N - 1` cofactor matrix formed from the
-        // omitted singular triplet and the product of retained singular values.
-        for row in 0..n {
-            let scale = reduced_determinant * u[(row, zero_index)].conj();
-
-            for col in 0..n {
-                cof[row * n + col] = scale * vt[(zero_index, col)].conj();
+        if pivot.abs() > 0.0 {
+            for col in (k + 1)..n {
+                lu[k * n + col] /= pivot;
             }
         }
     }
-    // Two or more zero singular values imply every first cofactor is zero; the initial fill already
-    // represents that result.
 
-    Some(determinant)
+    // `V^{-1}` over the strict upper triangle, rows from the bottom and each row from the right.
+    for i in (0..n).rev() {
+        for j in ((i + 1)..n).rev() {
+            let mut value = lu[i * n + j];
+
+            for k in (i + 1)..j {
+                value += lu[i * n + k] * lu[k * n + j];
+            }
+
+            lu[i * n + j] = -value;
+        }
+    }
+
+    // `L^{-1}` over the strict lower triangle, columns from the left and each column downward.
+    for j in 0..n {
+        for i in (j + 1)..n {
+            let mut value = lu[i * n + j];
+
+            for k in (j + 1)..i {
+                value += lu[i * n + k] * lu[k * n + j];
+            }
+
+            lu[i * n + j] = -value;
+        }
+    }
+
+    // `V^{-1} \Delta`: column `k` scaled by `\Delta_k`, the product of the pivots before `k`, still
+    // on the diagonal, times the product of those after it, which the diagonal no longer holds.
+    let mut after = T::from_real(1.0);
+
+    for k in (0..n).rev() {
+        let mut delta = after;
+
+        for i in 0..k {
+            delta *= lu[i * n + i];
+        }
+
+        after *= lu[k * n + k];
+        lu[k * n + k] = delta;
+
+        for j in 0..k {
+            lu[j * n + k] *= delta;
+        }
+    }
+
+    // `cof_{perm_b, perm_{n + a}} = \det P \det Q (V^{-1} \Delta L^{-1})_{ab}`, the unit diagonal of
+    // `L^{-1}` implied.
+    for a in 0..n {
+        for b in 0..n {
+            let mut value = T::from_real(0.0);
+
+            for k in a.max(b)..n {
+                let lower = if k == b {
+                    T::from_real(1.0)
+                } else {
+                    lu[k * n + b]
+                };
+                value += lu[a * n + k] * lower;
+            }
+
+            cof[perm[b] * n + perm[n + a]] = T::from_real(sign) * value;
+        }
+    }
+
+    if determinant.abs().is_finite() {
+        Some(determinant)
+    } else {
+        None
+    }
 }

@@ -35,15 +35,14 @@ use super::guess::FollowedStates;
 use super::{CandidatePool, PT2Guess, PT2ProjectedOperator, SNOCIPT2Result, SNOCIState};
 #[cfg(feature = "gpu")]
 use super::{
-    DevicePT2Projection, DevicePreconditioner, apply_device_factorised_shifted_omega_m,
-    apply_device_factorised_shifted_omega_m_mpi,
+    DevicePT2Projection, DevicePreconditioner, apply_factorised_shifted_omega_m_device,
+    apply_factorised_shifted_omega_m_mpi_device,
 };
 use super::{
     apply_factorised_omega_s, apply_factorised_shifted_omega_m,
     apply_factorised_shifted_omega_m_mpi, apply_omega_s, apply_omega_s_mpi, apply_shifted_omega_m,
     apply_shifted_omega_m_mpi, build_candidate_m, build_candidate_m_diag, build_candidate_m_disk,
-    build_candidate_s_diag, build_factorised_candidate_diags, build_preconditioner,
-    build_snoci_couplings, select_candidates,
+    build_candidate_s_diag, build_preconditioner, build_snoci_couplings, select_candidates,
 };
 
 /// Hamiltonian, overlap and spin-squared blocks between the selected determinants, in
@@ -435,11 +434,7 @@ where
         SNOCIPreconditioner::None => (None, None),
         SNOCIPreconditioner::Diag | SNOCIPreconditioner::Woodbury => {
             if let Some(one_body) = one_body.as_ref() {
-                let (m_diag, s_diag) = build_factorised_candidate_diags(
-                    &op,
-                    one_body,
-                    T::from_real(-op.projection.e0),
-                );
+                let (m_diag, s_diag) = one_body.one_body_diagonals(T::from_real(-op.projection.e0));
                 (Some(m_diag), Some(s_diag))
             } else {
                 (Some(build_candidate_m_diag(&op, m_slice)), None)
@@ -523,7 +518,7 @@ where
                 .expect("GPU one-body buffers are allocated with the operator");
             let apply = |x: &CudaSlice<R::Device>| {
                 if world.size() > 1 {
-                    apply_device_factorised_shifted_omega_m_mpi(
+                    apply_factorised_shifted_omega_m_mpi_device(
                         space,
                         projection,
                         one_body,
@@ -534,7 +529,7 @@ where
                         imag_shift,
                     )
                 } else {
-                    apply_device_factorised_shifted_omega_m(
+                    apply_factorised_shifted_omega_m_device(
                         space,
                         projection,
                         one_body,

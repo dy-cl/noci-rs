@@ -597,7 +597,6 @@ pub(super) fn mix_dets_same_const<V: Copy, const L: usize, const D: usize>(
 /// - `scratch`: Mixed determinant, cofactor and work storage for both spin spaces.
 /// - `deta`: `Alpha-spin all-m_i = 0 and all-m_i = 1 endpoint determinants.`
 /// - `detb`: `Beta-spin all-m_i = 0 and all-m_i = 1 endpoint determinants.`
-/// - `tol`: Singular-value threshold used by the determinant and cofactor evaluation.
 /// - `f`: Receives both complete assignments, scratch storage and the two determinant values.
 /// # Returns
 /// - `()`: Calls `f` for every pair of distributions whose determinants evaluate successfully.
@@ -608,7 +607,6 @@ pub(super) fn get_det_adjt_diff<T: NOCIScalar>(
     scratch: &mut WickScratch<T>,
     deta: DetBranches<'_, T>,
     detb: DetBranches<'_, T>,
-    tol: f64,
     mut f: impl FnMut(u64, u64, &mut WickScratch<T>, T, T),
 ) {
     let (la, lb) = rank;
@@ -631,7 +629,6 @@ pub(super) fn get_det_adjt_diff<T: NOCIScalar>(
                 scratch.adjt_deta.as_mut_slice(),
                 scratch.deta_mix.as_slice(),
                 la,
-                tol,
             ) {
                 // For each retained alpha-spin distribution, independently enumerate
                 // `m_{\beta 0} + \sum_y m_{\beta y} = m_\beta`.
@@ -651,7 +648,6 @@ pub(super) fn get_det_adjt_diff<T: NOCIScalar>(
                         scratch.adjt_detb.as_mut_slice(),
                         scratch.detb_mix.as_slice(),
                         lb,
-                        tol,
                     ) {
                         f(bits_a, bits_b, scratch, det_a, det_b);
                     }
@@ -671,7 +667,6 @@ pub(super) fn get_det_adjt_diff<T: NOCIScalar>(
 /// - `minor`: `Full dimension and removed row \eta and column z.`
 /// - `minorb`: `Scratch storage for \mathbf D[\eta|z].`
 /// - `adjtb`: `Scratch storage for \operatorname{cof}[\mathbf D[\eta|z]].`
-/// - `tol`: Singular-value threshold used by the determinant and cofactor evaluation.
 /// - `f`: Receives the minor dimension, entries, cofactor matrix and determinant.
 /// # Returns
 /// - `()`: Calls `f` when the minor determinant evaluates successfully.
@@ -681,7 +676,6 @@ pub(super) fn minor_adjt<T: NOCIScalar>(
     minor: Minor,
     minorb: &mut Vec2<T>,
     adjtb: &mut Vec2<T>,
-    tol: f64,
     mut f: impl FnMut(usize, &[T], &[T], T),
 ) {
     // First Laplace minor `\mathbf M = \mathbf D[\eta|z]`, of rank `L-1`.
@@ -691,7 +685,7 @@ pub(super) fn minor_adjt<T: NOCIScalar>(
     // `\operatorname{cof}[\mathbf M]_{\xi' y'} = (-1)^{\xi'+y'}\det\mathbf M[\xi'|y']`
     // supplies the second Laplace expansion; the caller supplies `(-1)^{\eta+z}`.
     if let Some(det_minor) =
-        adjugate_transpose_generic(adjtb.as_mut_slice(), minorb.as_slice(), lm1, tol)
+        adjugate_transpose_generic(adjtb.as_mut_slice(), minorb.as_slice(), lm1)
     {
         f(lm1, minorb.as_slice(), adjtb.as_slice(), det_minor);
     }
@@ -704,19 +698,16 @@ pub(super) fn minor_adjt<T: NOCIScalar>(
 /// - `adjt`: Row-major cofactor matrix to write.
 /// - `full`: Input row-major square matrix.
 /// - `n`: Runtime matrix rank.
-/// - `tol`: Singular-value threshold used by the SVD fallback.
 /// # Returns
-/// - `Option<T>`: Determinant, or `None` when the evaluation fails.
+/// - `Option<T>`: Determinant, or `None` for non-finite arithmetic.
 #[inline(always)]
 pub(super) fn adjugate_transpose_generic<T: NOCIScalar>(
     adjt: &mut [T],
     full: &[T],
     n: usize,
-    tol: f64,
 ) -> Option<T> {
-    // `C = \det(\mathbf D)(\mathbf D^{-1})^T` on the nonsingular path. The shared
-    // SVD fallback also evaluates `C` when the inverse does not exist; no adjoint is used.
-    let mut invs = vec![0.0; n];
+    // The complete-pivot factorisation gives `C` for singular and nonsingular `\mathbf D` alike.
+    let mut perm = vec![0; 2 * n];
     let mut lu = vec![T::from_real(0.0); n * n];
-    adjugate_transpose_dynamic(adjt, &mut invs, &mut lu, full, n, tol)
+    adjugate_transpose_dynamic(adjt, &mut perm, &mut lu, full, n)
 }

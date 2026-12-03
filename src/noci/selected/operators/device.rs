@@ -14,7 +14,7 @@ use crate::NOCIScalar;
 use crate::elements::nonorthogonalwicks::DeviceWicks;
 use crate::maths::gmres::{DeviceKrylov, KrylovSpace};
 use crate::mpiutils::all_reduce_array1;
-use crate::noci::{DeviceOneBody, DeviceOneBodyScratch};
+use crate::noci::{DeviceOneBodyFactorisation, DeviceOneBodyScratch};
 
 // Parent/sibling imports.
 use super::super::DevicePT2Projection;
@@ -31,7 +31,7 @@ use super::super::DevicePT2Projection;
 /// - `imag_shift`: Imaginary shift `i \epsilon`.
 /// # Returns:
 /// - `()`: Corrects `y` in place.
-fn apply_device_projection_correction<R: NOCIScalar>(
+fn apply_projection_correction_device<R: NOCIScalar>(
     space: &DeviceKrylov<R>,
     y: &mut CudaSlice<R::Device>,
     p: &DevicePT2Projection<R>,
@@ -59,10 +59,10 @@ fn apply_device_projection_correction<R: NOCIScalar>(
 /// - `CudaSlice<R::Device>`: Matrix-vector product `(M^\Omega + i \epsilon Q) x`.
 /// # Panics
 /// - If the GPU one-body product fails.
-pub(in crate::noci::selected) fn apply_device_factorised_shifted_omega_m<T, R>(
+pub(in crate::noci::selected) fn apply_factorised_shifted_omega_m_device<T, R>(
     space: &DeviceKrylov<R>,
     p: &DevicePT2Projection<R>,
-    one_body: &DeviceOneBody<T>,
+    one_body: &DeviceOneBodyFactorisation<T>,
     wicks: Option<&DeviceWicks<T>>,
     scratch: &mut DeviceOneBodyScratch<R>,
     x: &CudaSlice<R::Device>,
@@ -84,7 +84,7 @@ where
         .expect("GPU one-body product failed");
 
     // Projection terms with the contractions taken before the product.
-    apply_device_projection_correction(space, &mut y, p, sx, fx, R::from_imag(imag_shift));
+    apply_projection_correction_device(space, &mut y, p, sx, fx, R::from_imag(imag_shift));
 
     y
 }
@@ -107,10 +107,10 @@ where
 /// # Panics
 /// - If the GPU one-body product fails.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::noci::selected) fn apply_device_factorised_shifted_omega_m_mpi<T, R>(
+pub(in crate::noci::selected) fn apply_factorised_shifted_omega_m_mpi_device<T, R>(
     space: &DeviceKrylov<R>,
     p: &DevicePT2Projection<R>,
-    one_body: &DeviceOneBody<T>,
+    one_body: &DeviceOneBodyFactorisation<T>,
     wicks: Option<&DeviceWicks<T>>,
     scratch: &mut DeviceOneBodyScratch<R>,
     x: &CudaSlice<R::Device>,
@@ -139,7 +139,7 @@ where
     let mut y = space.upload(y.as_slice().expect("reduced vector is contiguous"));
 
     // Projection terms with the contractions taken before the product.
-    apply_device_projection_correction(space, &mut y, p, sx, fx, R::from_imag(imag_shift));
+    apply_projection_correction_device(space, &mut y, p, sx, fx, R::from_imag(imag_shift));
 
     y
 }

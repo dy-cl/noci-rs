@@ -23,17 +23,12 @@ use super::prepare::construct_determinant_indices;
 /// The same-spin one-body factor family: the overlap together with the generalised-Fock matrix
 /// element `\langle{}^x\Psi_{i\cdots}^{a\cdots}|\hat f|{}^w\Psi_{j\cdots}^{b\cdots}\rangle`.
 /// This type selects `SpinFactor<2>` for both pair batches and factorised Fock applications.
-/// Its tolerance configures the runtime determinant/cofactor fallback; the fixed-rank packed
-/// evaluator needs no tolerance. Keeping it here lets both paths use the same row scaffold.
-pub(crate) struct OneBodyFactor {
-    /// Numerical tolerance used by scalar determinant and adjugate evaluation.
-    pub(crate) tol: f64,
-}
+pub(crate) struct OneBodyFactor;
 
 impl SpinFactor<2> for OneBodyFactor {
     /// Evaluate one same-spin overlap and generalised-Fock pair through the prepared scalar path.
     /// # Arguments:
-    /// - `self`: One-body factor family and its tolerance.
+    /// - `self`: One-body factor family.
     /// - `w`: Same-spin reference-pair Wick intermediates.
     /// - `pair`: Bra and ket determinants, oriented as the reference pair `(x,w)`.
     /// - `scratch`: Reusable same-spin Wick workspace.
@@ -46,7 +41,7 @@ impl SpinFactor<2> for OneBodyFactor {
         scratch: &mut WickScratch<T>,
     ) -> [T; 2] {
         let (x, wdet) = pair;
-        let (s, f) = xw_onebody_prepared(w, &x.excitation, &wdet.excitation, scratch, self.tol);
+        let (s, f) = xw_onebody_prepared(w, &x.excitation, &wdet.excitation, scratch);
         [s, f]
     }
 
@@ -226,7 +221,6 @@ impl SpinFactor<2> for OneBodyFactor {
 /// - `x_ex`: Excitation defining the bra determinant.
 /// - `w_ex`: Excitation defining the ket determinant.
 /// - `scratch`: Reusable Wick workspace.
-/// - `tol`: Numerical tolerance used by runtime cofactor evaluation.
 /// # Returns
 /// - `(T, T)`: Same-spin overlap and generalised-Fock matrix element.
 #[inline(always)]
@@ -235,14 +229,13 @@ pub(crate) fn xw_onebody_prepared<T: NOCIScalar>(
     x_ex: &ExcitationSpin,
     w_ex: &ExcitationSpin,
     scratch: &mut WickScratch<T>,
-    tol: f64,
 ) -> (T, T) {
     time_call!(crate::timers::nonorthogonalwicks::add_xw_onebody, {
         // A spin sector with near-zero orbital pairs is the sum of its branches.
         if w.nbranches() > 1 {
             let zero = <T as From<f64>>::from(0.0);
             return (0..w.nbranches()).fold((zero, zero), |(s, f), k| {
-                let (sk, fk) = xw_onebody_prepared(&w.branch(k), x_ex, w_ex, scratch, tol);
+                let (sk, fk) = xw_onebody_prepared(&w.branch(k), x_ex, w_ex, scratch);
                 (s + sk, f + fk)
             });
         }
@@ -250,9 +243,9 @@ pub(crate) fn xw_onebody_prepared<T: NOCIScalar>(
         // With `m = 0`, one determinant and its cofactors suffice. Nonzero nullity requires the
         // constrained sum over binary fundamental-contraction assignments.
         if w.m == 0 {
-            xw_onebody_m0_prepared(w, x_ex, w_ex, scratch, tol)
+            xw_onebody_m0_prepared(w, x_ex, w_ex, scratch)
         } else {
-            xw_onebody_m_prepared(w, x_ex, w_ex, scratch, tol)
+            xw_onebody_m_prepared(w, x_ex, w_ex, scratch)
         }
     })
 }
@@ -268,7 +261,6 @@ pub(crate) fn xw_onebody_prepared<T: NOCIScalar>(
 /// - `x_ex`: Excitation defining the bra determinant.
 /// - `w_ex`: Excitation defining the ket determinant.
 /// - `scratch`: Scratch storage for determinant labels and generic work arrays.
-/// - `tol`: Numerical tolerance used when evaluating determinants and adjugate-transpose matrices.
 /// # Returns
 /// - `(T, T)`: Same-spin `(overlap, generalised-Fock matrix element)` for `m = 0`.
 #[inline(always)]
@@ -277,7 +269,6 @@ fn xw_onebody_m0_prepared<T: NOCIScalar>(
     x_ex: &ExcitationSpin,
     w_ex: &ExcitationSpin,
     scratch: &mut WickScratch<T>,
-    tol: f64,
 ) -> (T, T) {
     time_call!(crate::timers::nonorthogonalwicks::add_xw_onebody_m0, {
         // `L = R_x + R_w` chooses empty, generated fixed-rank, or runtime-rank evaluation.
@@ -302,7 +293,7 @@ fn xw_onebody_m0_prepared<T: NOCIScalar>(
                     };
                     (s, f)
                 },
-                xw_onebody_m0_gen_prepared(w, x_ex, w_ex, scratch, rx + rw, tol),
+                xw_onebody_m0_gen_prepared(w, x_ex, w_ex, scratch, rx + rw),
             )
         }
     })
@@ -321,7 +312,6 @@ fn xw_onebody_m0_prepared<T: NOCIScalar>(
 /// - `w_ex`: Excitation defining the ket determinant.
 /// - `scratch`: Scratch storage receiving the contraction determinant and its cofactors.
 /// - `l`: Total excitation rank `L = L_x + L_w`.
-/// - `tol`: Numerical tolerance used when evaluating the determinant and adjugate-transpose matrix.
 /// # Returns
 /// - `(T, T)`: Same-spin `(overlap, generalised-Fock matrix element)` for arbitrary `L` and `m = 0`.
 #[inline(always)]
@@ -331,7 +321,6 @@ fn xw_onebody_m0_gen_prepared<T: NOCIScalar>(
     w_ex: &ExcitationSpin,
     scratch: &mut WickScratch<T>,
     l: usize,
-    tol: f64,
 ) -> (T, T) {
     time_call!(crate::timers::nonorthogonalwicks::add_xw_onebody_m0_gen, {
         // Build `\mathbf D_{\text{ov}}(0,\ldots,0)` once for both S and F.
@@ -366,11 +355,10 @@ fn xw_onebody_m0_gen_prepared<T: NOCIScalar>(
         // Reuse `\operatorname{cof}(D)` for each replacement column.
         if let Some(det_det) = adjugate_transpose_dynamic(
             scratch.adjt_det.as_mut_slice(),
-            scratch.invs.as_mut_slice(),
+            &mut scratch.perm,
             scratch.lu.as_mut_slice(),
             det0,
             l,
-            tol,
         ) {
             // Scalar class: `F_0^{(0)}\det\mathbf D`, before column replacements.
             let mut contrib = det_det * w.f0f[0];
@@ -408,7 +396,6 @@ fn xw_onebody_m0_gen_prepared<T: NOCIScalar>(
 /// - `x_ex`: Excitation defining the bra determinant.
 /// - `w_ex`: Excitation defining the ket determinant.
 /// - `scratch`: Scratch storage for the runtime distribution sum.
-/// - `tol`: Numerical tolerance used by the runtime determinant and adjugate evaluation.
 /// # Returns
 /// - `(T, T)`: Same-spin `(overlap, generalised-Fock matrix element)` for `m > 0`.
 #[inline(always)]
@@ -417,7 +404,6 @@ fn xw_onebody_m_prepared<T: NOCIScalar>(
     x_ex: &ExcitationSpin,
     w_ex: &ExcitationSpin,
     scratch: &mut WickScratch<T>,
-    tol: f64,
 ) -> (T, T) {
     // Fixed ranks evaluate the packed kernel with one lane, the ket as its varying determinant.
     let rx = x_ex.holes.count_ones() as usize;
@@ -432,7 +418,7 @@ fn xw_onebody_m_prepared<T: NOCIScalar>(
             };
             (s, f)
         },
-        xw_onebody_gen_prepared(w, x_ex, w_ex, scratch, tol),
+        xw_onebody_gen_prepared(w, x_ex, w_ex, scratch),
     )
 }
 
@@ -450,7 +436,6 @@ fn xw_onebody_m_prepared<T: NOCIScalar>(
 /// - `x_ex`: Excitation defining the bra determinant.
 /// - `w_ex`: Excitation defining the ket determinant.
 /// - `scratch`: Scratch storage for endpoint and mixed contraction determinants, cofactors and work buffers.
-/// - `tol`: Numerical tolerance used when evaluating determinants and adjugate-transpose matrices.
 /// # Returns
 /// - `(T, T)`: Same-spin `(overlap, generalised-Fock matrix element)` summed over all distributions.
 #[inline(always)]
@@ -459,7 +444,6 @@ fn xw_onebody_gen_prepared<T: NOCIScalar>(
     x_ex: &ExcitationSpin,
     w_ex: &ExcitationSpin,
     scratch: &mut WickScratch<T>,
-    tol: f64,
 ) -> (T, T) {
     time_call!(crate::timers::nonorthogonalwicks::add_xw_onebody_gen, {
         // For `m > 0`, sum the one-body expression over
@@ -517,7 +501,6 @@ fn xw_onebody_gen_prepared<T: NOCIScalar>(
                 scratch.adjt_det.as_mut_slice(),
                 scratch.det_mix.as_slice(),
                 l,
-                tol,
             ) {
                 // With `m_1 = 0`, this is also a term of `\sum_{\sum_z m_z=m}\det\mathbf D`.
                 if mi == 0 {
