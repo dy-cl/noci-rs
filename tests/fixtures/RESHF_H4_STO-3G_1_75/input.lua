@@ -43,7 +43,8 @@ wicks = {
 }
 
 reshf = {
-    n = 6,
+    -- Include both spin singles to avoid the unstable six-determinant optimisation.
+    n = 8,
     weights = {1.0},
     cutoff = 1e-8,
 }
