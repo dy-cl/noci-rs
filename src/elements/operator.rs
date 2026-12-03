@@ -467,14 +467,7 @@ impl<T: NOCIScalar> PairOperator<T> for HamiltonianOverlap {
                 .iter()
                 .map(|&(output, pair)| (output, pair.bra.data(parents), pair.ket.data(parents)))
                 .collect();
-            xw_hamiltonian_overlap_prepared_batched(
-                w,
-                &states,
-                data.ao.enuc,
-                scratch,
-                data.tol,
-                out,
-            );
+            xw_hamiltonian_overlap_prepared_batched(w, &states, data.ao.enuc, scratch, out);
         });
     }
 
