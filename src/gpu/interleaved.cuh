@@ -28,4 +28,13 @@ struct Interleaved {
     __device__ Interleaved operator+(long long i) const {
         return {base + i * stride, stride};
     }
+
+    /// @brief The same elements viewed as type `U`, each element `i` of the view the first `U` of
+    /// element `i` here, so one thread's elements stay apart from every other thread's.
+    /// @tparam U Element type of the view, no larger than `V`.
+    /// @return The reinterpreted view.
+    template <typename U>
+    __device__ Interleaved<U> reinterpret() const {
+        return {reinterpret_cast<U *>(base), stride * (sizeof(V) / sizeof(U))};
+    }
 };

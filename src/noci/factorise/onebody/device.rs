@@ -1,6 +1,6 @@
 // noci/factorise/onebody/device.rs
-//! `DeviceOneBody`, the GPU counterpart of `OneBodyFactorisation` in `onebody.rs`, with its kernels
-//! in `device.cu`. Each type and method mirrors the host one of the same name: `DeviceOneBodyBlock`
+//! `DeviceOneBodyFactorisation`, the GPU counterpart of `OneBodyFactorisation` in `onebody.rs`,
+//! with its kernels in `device.cu`. Each type and method mirrors the host one of the same name: `DeviceOneBodyBlock`
 //! for `OneBodyBlock`, with `DeviceFactorisedOneBodyBlock`, `DeviceTransientOneBodyBlock` and
 //! `DeviceOrthogonalOneBodyBlock` for its forms, `DeviceOneBodyScratch` for `OneBodyScratch`, and
 //! `apply_one_body`, `apply_one_body_factorised`, `apply_one_body_transient` and
@@ -186,7 +186,7 @@ struct DeviceOneBodyKernels {
 }
 
 /// The spin-factorised one-body operator on a GPU.
-pub(crate) struct DeviceOneBody<T: NOCIScalar> {
+pub(crate) struct DeviceOneBodyFactorisation<T: NOCIScalar> {
     /// GPU and the stream every transfer and launch is issued on.
     pub(crate) device: Device,
     /// Parent pairs in the host factorisation's order.
@@ -285,7 +285,7 @@ impl DeviceOneBodyLayout {
     }
 }
 
-impl<T: NOCIScalar> DeviceOneBody<T> {
+impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// Upload a one-body factorisation to this rank's GPU. Returns `None` when the factorisation
     /// cannot run there, with transient pairs but without the Wick intermediates on the GPU.
     /// # Arguments:
@@ -293,8 +293,8 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
     /// - `data`: Shared NOCI data over the determinant space the factorisation was built on.
     /// - `fock`: Fock data the factorisation was built from.
     /// # Returns:
-    /// - `Option<Result<DeviceOneBody<T>, DriverError>>`: The device operator, a driver error, or
-    ///   `None` when the factorisation stays on the host.
+    /// - `Option<Result<DeviceOneBodyFactorisation<T>, DriverError>>`: The device operator, a driver
+    ///   error, or `None` when the factorisation stays on the host.
     pub(super) fn new(
         one_body: &OneBodyFactorisation<T>,
         data: &NOCIData<'_, T>,
@@ -321,7 +321,7 @@ impl<T: NOCIScalar> DeviceOneBody<T> {
     /// - `data`: Shared NOCI data over the determinant space the factorisation was built on.
     /// - `fock`: Fock data the factorisation was built from.
     /// # Returns:
-    /// - `Result<DeviceOneBody<T>, DriverError>`: The device operator.
+    /// - `Result<DeviceOneBodyFactorisation<T>, DriverError>`: The device operator.
     fn upload(
         one_body: &OneBodyFactorisation<T>,
         data: &NOCIData<'_, T>,

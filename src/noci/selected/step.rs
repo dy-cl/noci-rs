@@ -35,8 +35,8 @@ use super::guess::FollowedStates;
 use super::{CandidatePool, PT2Guess, PT2ProjectedOperator, SNOCIPT2Result, SNOCIState};
 #[cfg(feature = "gpu")]
 use super::{
-    DevicePT2Projection, DevicePreconditioner, apply_device_factorised_shifted_omega_m,
-    apply_device_factorised_shifted_omega_m_mpi,
+    DevicePT2Projection, DevicePreconditioner, apply_factorised_shifted_omega_m_device,
+    apply_factorised_shifted_omega_m_mpi_device,
 };
 use super::{
     apply_factorised_omega_s, apply_factorised_shifted_omega_m,
@@ -518,7 +518,7 @@ where
                 .expect("GPU one-body buffers are allocated with the operator");
             let apply = |x: &CudaSlice<R::Device>| {
                 if world.size() > 1 {
-                    apply_device_factorised_shifted_omega_m_mpi(
+                    apply_factorised_shifted_omega_m_mpi_device(
                         space,
                         projection,
                         one_body,
@@ -529,7 +529,7 @@ where
                         imag_shift,
                     )
                 } else {
-                    apply_device_factorised_shifted_omega_m(
+                    apply_factorised_shifted_omega_m_device(
                         space,
                         projection,
                         one_body,

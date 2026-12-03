@@ -6,7 +6,7 @@ mod device;
 
 // Crate-visible type re-exports.
 #[cfg(feature = "gpu")]
-pub(crate) use device::{DeviceOneBody, DeviceOneBodyScratch};
+pub(crate) use device::{DeviceOneBodyFactorisation, DeviceOneBodyScratch};
 
 // Standard library imports.
 use std::ops::Range;
@@ -150,7 +150,7 @@ pub(crate) struct OneBodyFactorisation<T: NOCIScalar> {
     diagonals: (Vec<T>, Vec<T>),
     /// The same operator resident on a GPU, when every pair is supported there.
     #[cfg(feature = "gpu")]
-    pub(crate) device: Option<DeviceOneBody<T>>,
+    pub(crate) device: Option<DeviceOneBodyFactorisation<T>>,
 }
 
 impl<T: NOCIScalar> OneBodyFactorisation<T> {
@@ -249,7 +249,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         // Upload the finished host operator, keeping it on the host if no GPU can take it.
         #[cfg(feature = "gpu")]
         let one_body = {
-            let device = match DeviceOneBody::new(&one_body, data, fock) {
+            let device = match DeviceOneBodyFactorisation::new(&one_body, data, fock) {
                 Some(Ok(device)) => Some(device),
                 Some(Err(e)) => {
                     if rank == 0 {

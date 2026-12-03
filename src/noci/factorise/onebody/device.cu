@@ -1,5 +1,5 @@
 // noci/factorise/onebody/device.cu
-// CUDA kernels of `DeviceOneBody` in `device.rs`, the GPU counterpart of `OneBodyFactorisation` in
+// CUDA kernels of `DeviceOneBodyFactorisation` in `device.rs`, the GPU counterpart of `OneBodyFactorisation` in
 // `onebody.rs`. `build/build.rs` compiles this file to a fatbin, and every kernel has C linkage so
 // the host looks it up by name. Parameters carry the names of the `device.rs` fields passed to
 // them.

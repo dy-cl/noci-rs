@@ -6,7 +6,7 @@ mod device;
 // Restricted function re-exports.
 #[cfg(feature = "gpu")]
 pub(in crate::noci::selected) use device::{
-    apply_device_factorised_shifted_omega_m, apply_device_factorised_shifted_omega_m_mpi,
+    apply_factorised_shifted_omega_m_device, apply_factorised_shifted_omega_m_mpi_device,
 };
 
 // Standard library imports.
@@ -138,7 +138,7 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
             #[cfg(feature = "gpu")]
             if let Some(device) = device.as_ref() {
                 return device
-                    .contract_fock_rows(data, left, selected_space, coeffs, op.shift)
+                    .contract_noci_rows_fock(data, left, selected_space, coeffs, op.shift)
                     .expect("GPU Fock rows failed");
             }
 
@@ -160,7 +160,12 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
             #[cfg(feature = "gpu")]
             if let Some(device) = device.as_ref() {
                 let (v, s) = device
-                    .contract_hamiltonian_overlap_rows(data, candidates, selected_space, coeffs)
+                    .contract_noci_rows_hamiltonian_overlap(
+                        data,
+                        candidates,
+                        selected_space,
+                        coeffs,
+                    )
                     .expect("GPU Hamiltonian rows failed");
                 return v.into_iter().zip(s).collect();
             }
