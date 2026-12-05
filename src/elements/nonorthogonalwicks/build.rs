@@ -14,7 +14,7 @@ use crate::determinant::Bits;
 use crate::determinant::ParentDeterminant;
 use crate::elements::occ_coeffs;
 use crate::input::Spin;
-use crate::maths::{ERIAO2MOScratch, adjoint, eri_ao2mo_hermitian_into, real2_as};
+use crate::maths::{ERITransform, adjoint, real2_as};
 
 /// `Nonzero occupied-orbital singular values {}^{xw}\tilde S_k below this value are near-zero.`
 /// A near-zero pair would put `\tilde S_k^{-1}` into the fundamental contractions, and the large
@@ -135,7 +135,8 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
     /// the number of electrons and basis functions, but still depends on excitation rank and
     /// the distributions satisfying `\sum_i m_i = m`.
     /// # Arguments:
-    /// - `ao`: AO overlap matrix and one- and two-electron integrals.
+    /// - `ao`: AO overlap matrix and one-electron integrals.
+    /// - `eri`: AO two-electron integrals, on the host or a GPU.
     /// - `g`: `Ket reference determinant |{}^w\Psi\rangle.`
     /// - `l`: `Reference determinant forming the bra \langle{}^x\Psi|.`
     /// - `spin`: Spin block for which the intermediates are constructed.
@@ -147,13 +148,13 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
     /// - Panics if `spin` is `Spin::Both` instead of a single spin sector.
     pub fn new(
         ao: &AoData,
+        eri: &dyn ERITransform<T>,
         g: &ParentDeterminant<T>,
         l: &ParentDeterminant<T>,
         spin: Spin,
         tol: f64,
         branch: usize,
     ) -> Self {
-        let eri = &ao.eri_coul;
         let h_munu = &ao.h;
         let s_munu = &ao.s;
 
@@ -254,8 +255,8 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
             Array2::<T>::zeros((nbas, nbas)),
         ];
         for mi in 0..2 {
-            let j = Self::build_j_coulomb(eri, &mao[mi]);
-            let k = Self::build_k_exchange(eri, &mao[mi]);
+            let j = eri.build_j_coulomb(&mao[mi]);
+            let k = eri.build_k_exchange(&mao[mi]);
             jkao[mi] = &j - &k;
         }
 
@@ -348,39 +349,31 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
         let xc_conj = [xc[0].mapv(|z| z.conj()), xc[1].mapv(|z| z.conj())];
         let j: Vec<(usize, Array4<T>)> = combos
             .into_par_iter()
-            .map_init(
-                || ERIAO2MOScratch::new(eri, nmo, nmo, nmo),
-                |scratch, (slot, (mi, mj, mk, ml))| {
-                    let mut blk = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
-                    let mut exch = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
-                    // Transform the direct two-electron contribution.
-                    eri_ao2mo_hermitian_into(
-                        eri,
-                        &cx[mi],
-                        &xc[mj],
-                        &cx[mk],
-                        &xc[ml],
-                        blk.view_mut(),
-                        scratch,
-                    );
-                    // Transform the exchange contribution with the second pair of excitation indices interchanged.
-                    eri_ao2mo_hermitian_into(
-                        eri,
-                        &cx[mi],
-                        &cx_conj[mk],
-                        &xc_conj[mj],
-                        &xc[ml],
-                        exch.view_mut(),
-                        scratch,
-                    );
-                    // Antisymmetrise the transformed integrals to give the same-spin
-                    // direct-minus-exchange intermediate, `blk_{pqrs} -= exch_{prqs}`.
-                    Zip::from(&mut blk)
-                        .and(&exch.view().permuted_axes([0, 2, 1, 3]))
-                        .par_for_each(|b, &e| *b -= e);
-                    (slot, blk)
-                },
-            )
+            .map(|(slot, (mi, mj, mk, ml))| {
+                let mut blk = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
+                let mut exch = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
+
+                // Transform the direct two-electron contribution.
+                eri.eri_ao2mo_hermitian_into(&cx[mi], &xc[mj], &cx[mk], &xc[ml], blk.view_mut());
+
+                // Transform the exchange contribution with the second pair of excitation indices
+                // interchanged.
+                eri.eri_ao2mo_hermitian_into(
+                    &cx[mi],
+                    &cx_conj[mk],
+                    &xc_conj[mj],
+                    &xc[ml],
+                    exch.view_mut(),
+                );
+
+                // Antisymmetrise the transformed integrals to give the same-spin
+                // direct-minus-exchange intermediate, `blk_{pqrs} -= exch_{prqs}`.
+                Zip::from(&mut blk)
+                    .and(&exch.view().permuted_axes([0, 2, 1, 3]))
+                    .par_for_each(|b, &e| *b -= e);
+
+                (slot, blk)
+            })
             .collect();
 
         Self {
@@ -708,72 +701,6 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
 
         (f0, ff)
     }
-
-    /// Construct the Coulomb contraction required by the same-spin and different-spin two-body intermediates.
-    /// The AO contraction is:
-    /// `J_{st}^{(m_i)} = \sum_{\mu\nu}(st|\mu\nu){}^{xw}M_{\mu\nu}^{(m_i)}.`
-    /// # Arguments:
-    /// - `eri`: Non-antisymmetrised AO two-electron integrals.
-    /// - `m`: `AO fundamental contraction {}^{xw}M^{(m_i)}.`
-    /// # Returns
-    /// - `Array2<T>`: `Coulomb contraction J^{(m_i)}.`
-    fn build_j_coulomb(
-        eri: &Array4<f64>,
-        m: &Array2<T>,
-    ) -> Array2<T> {
-        let n = m.nrows();
-        let mut j = Array2::<T>::zeros((n, n));
-
-        // Each row of `J^{(m_i)}` is independent and may be evaluated in parallel.
-        j.axis_iter_mut(Axis(0))
-            .into_par_iter()
-            .enumerate()
-            .for_each(|(s, mut row)| {
-                for t in 0..n {
-                    let mut acc = <T as From<f64>>::from(0.0);
-                    for mu in 0..n {
-                        for nu in 0..n {
-                            acc += <T as From<f64>>::from(eri[(s, t, mu, nu)]) * m[(mu, nu)];
-                        }
-                    }
-                    row[t] = acc;
-                }
-            });
-        j
-    }
-
-    /// Construct the exchange contraction required by the same-spin two-body intermediates.
-    /// The AO contraction is:
-    /// `K_{st}^{(m_i)} = \sum_{\mu\nu}(s\mu|\nu t){}^{xw}M_{\mu\nu}^{(m_i)}.`
-    /// # Arguments:
-    /// - `eri`: Non-antisymmetrised AO two-electron integrals.
-    /// - `m`: `AO fundamental contraction {}^{xw}M^{(m_i)}.`
-    /// # Returns
-    /// - `Array2<T>`: `Exchange contraction K^{(m_i)}.`
-    fn build_k_exchange(
-        eri: &Array4<f64>,
-        m: &Array2<T>,
-    ) -> Array2<T> {
-        let n = m.nrows();
-        let mut k = Array2::<T>::zeros((n, n));
-
-        // Each row of `K^{(m_i)}` is independent and may be evaluated in parallel.
-        k.axis_iter_mut(Axis(0))
-            .into_par_iter()
-            .enumerate()
-            .for_each(|(s, mut row)| {
-                for t in 0..n {
-                    let mut acc = <T as From<f64>>::from(0.0);
-                    for mu in 0..n {
-                        for nu in 0..n {
-                            acc += <T as From<f64>>::from(eri[(s, mu, nu, t)]) * m[(mu, nu)];
-                        }
-                    }
-                    row[t] = acc;
-                }
-            });
-        k
-    }
 }
 
 /// `Distribution (m_{\alpha 0},m_{\alpha z},m_{\beta 0},m_{\beta y}) associated with a stored`
@@ -817,7 +744,8 @@ impl<T: NOCIScalar> DiffSpinBuild<T> {
     /// `m_{\beta 0} + \sum_y m_{\beta y} = m_\beta.`
     /// No exchange term occurs between the alpha- and beta-spin operator pairs.
     /// # Arguments:
-    /// - `ao`: AO overlap matrix and two-electron integrals.
+    /// - `ao`: AO overlap matrix.
+    /// - `eri`: AO two-electron integrals, on the host or a GPU.
     /// - `g`: `Ket reference determinant |{}^w\Psi\rangle.`
     /// - `l`: `Bra reference determinant \langle{}^x\Psi|.`
     /// - `tol`: `Singular values satisfying |{}^{xw}\tilde S_{\sigma i}| \leq \mathtt{tol} are treated as zero.`
@@ -827,13 +755,13 @@ impl<T: NOCIScalar> DiffSpinBuild<T> {
     /// - `DiffSpinBuild<T>`: Different-spin two-body intermediates for the reference determinant pair.
     pub fn new(
         ao: &AoData,
+        eri: &dyn ERITransform<T>,
         g: &ParentDeterminant<T>,
         l: &ParentDeterminant<T>,
         tol: f64,
         branch_a: usize,
         branch_b: usize,
     ) -> Self {
-        let eri = &ao.eri_coul;
         let s_munu = &ao.s;
 
         // Extract the alpha- and beta-spin MO coefficients for the ket reference
@@ -894,14 +822,8 @@ impl<T: NOCIScalar> DiffSpinBuild<T> {
 
         // Construct the alpha- and beta-spin Coulomb contractions. There is no exchange
         // contribution between different spin spaces.
-        let ja = [
-            SameSpinBuild::build_j_coulomb(eri, mao_a[0]),
-            SameSpinBuild::build_j_coulomb(eri, mao_a[1]),
-        ];
-        let jb = [
-            SameSpinBuild::build_j_coulomb(eri, mao_b[0]),
-            SameSpinBuild::build_j_coulomb(eri, mao_b[1]),
-        ];
+        let ja = [eri.build_j_coulomb(mao_a[0]), eri.build_j_coulomb(mao_a[1])];
+        let jb = [eri.build_j_coulomb(mao_b[0]), eri.build_j_coulomb(mao_b[1])];
 
         // Construct the scalar different-spin intermediate
         // `{}^x V_{\alpha\beta,0}^{(m_{\alpha 0},m_{\beta 0})}`
@@ -1004,22 +926,18 @@ impl<T: NOCIScalar> DiffSpinBuild<T> {
         // Transform the AO two-electron integrals for each allowed distribution of zero-overlap orbital pairs.
         let iiab: Vec<IIABBlock<T>> = combos
             .into_par_iter()
-            .map_init(
-                || ERIAO2MOScratch::new(eri, nmo, nmo, nmo),
-                |scratch, (ma0, maz, mb0, mby)| {
-                    let mut blk = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
-                    eri_ao2mo_hermitian_into(
-                        eri,
-                        cx_a[ma0],
-                        xc_a[maz],
-                        cx_b[mb0],
-                        xc_b[mby],
-                        blk.view_mut(),
-                        scratch,
-                    );
-                    ((ma0, maz, mb0, mby), blk)
-                },
-            )
+            .map(|(ma0, maz, mb0, mby)| {
+                let mut blk = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
+                eri.eri_ao2mo_hermitian_into(
+                    cx_a[ma0],
+                    xc_a[maz],
+                    cx_b[mb0],
+                    xc_b[mby],
+                    blk.view_mut(),
+                );
+
+                ((ma0, maz, mb0, mby), blk)
+            })
             .collect();
 
         Self {

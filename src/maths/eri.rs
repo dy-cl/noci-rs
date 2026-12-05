@@ -1,5 +1,12 @@
 // maths/eri.rs
 
+#[cfg(feature = "gpu")]
+mod device;
+
+// Crate-visible type re-exports.
+#[cfg(feature = "gpu")]
+pub(crate) use device::DeviceERIs;
+
 // External crate imports.
 use ndarray::linalg::general_mat_mul;
 use ndarray::{Array2, Array4, ArrayView2, ArrayViewMut2, ArrayViewMut4, Axis};
@@ -7,6 +14,56 @@ use rayon::prelude::*;
 
 // Crate-root imports.
 use crate::StateScalar;
+
+/// AO two-electron integrals on which the Wick intermediates are built: host arrays, or a copy
+/// resident on a GPU. Every AO-to-MO transformation and AO contraction of the integrals the build
+/// performs goes through this trait; the small orbital products around them stay on the host.
+pub trait ERITransform<T: StateScalar>: Sync {
+    /// Transform the AO integrals into the MO integrals of Hermitian matrix elements,
+    /// `(pq|rs) = \sum_{\mu\nu\lambda\sigma} C^*_{\mu p} C_{\nu q} C^*_{\lambda r} C_{\sigma s} (\mu\nu|\lambda\sigma)`,
+    /// as the free function `eri_ao2mo_hermitian_into` does.
+    /// # Arguments:
+    /// - `self`: AO integrals.
+    /// - `c_mu_p`: `MO coefficients C_{\mu,p}, conjugated in the transform.`
+    /// - `c_nu_q`: `MO coefficients C_{\nu,q}.`
+    /// - `c_lam_r`: `MO coefficients C_{\lambda,r}, conjugated in the transform.`
+    /// - `c_sig_s`: `MO coefficients C_{\sigma,s}.`
+    /// - `out`: Output ERIs in `[p, q, r, s]` order.
+    /// # Returns
+    /// - `()`: Writes the `[p, q, r, s]` tensor into `out`.
+    fn eri_ao2mo_hermitian_into(
+        &self,
+        c_mu_p: &Array2<T>,
+        c_nu_q: &Array2<T>,
+        c_lam_r: &Array2<T>,
+        c_sig_s: &Array2<T>,
+        out: ArrayViewMut4<'_, T>,
+    );
+
+    /// Construct the Coulomb contraction of an AO matrix,
+    /// `J_{st} = \sum_{\mu\nu}(st|\mu\nu) M_{\mu\nu}.`
+    /// # Arguments:
+    /// - `self`: AO integrals.
+    /// - `m`: `AO matrix M.`
+    /// # Returns
+    /// - `Array2<T>`: `Coulomb contraction J.`
+    fn build_j_coulomb(
+        &self,
+        m: &Array2<T>,
+    ) -> Array2<T>;
+
+    /// Construct the exchange contraction of an AO matrix,
+    /// `K_{st} = \sum_{\mu\nu}(s\mu|\nu t) M_{\mu\nu}.`
+    /// # Arguments:
+    /// - `self`: AO integrals.
+    /// - `m`: `AO matrix M.`
+    /// # Returns
+    /// - `Array2<T>`: `Exchange contraction K.`
+    fn build_k_exchange(
+        &self,
+        m: &Array2<T>,
+    ) -> Array2<T>;
+}
 
 /// Reusable buffers for AO-to-MO ERI transformations.
 pub struct ERIAO2MOScratch<T> {
@@ -37,6 +94,96 @@ impl<T: StateScalar> ERIAO2MOScratch<T> {
             worka: vec![T::zero(); nbas * nbas * nmor * nmos],
             workb: vec![T::zero(); nbas * nmoq * nmor * nmos],
         }
+    }
+}
+
+impl<T: StateScalar> ERITransform<T> for Array4<f64> {
+    /// Transform the AO integrals on the host with fresh transformation buffers.
+    /// # Arguments:
+    /// - `self`: AO integrals.
+    /// - `c_mu_p`: `MO coefficients C_{\mu,p}, conjugated in the transform.`
+    /// - `c_nu_q`: `MO coefficients C_{\nu,q}.`
+    /// - `c_lam_r`: `MO coefficients C_{\lambda,r}, conjugated in the transform.`
+    /// - `c_sig_s`: `MO coefficients C_{\sigma,s}.`
+    /// - `out`: Output ERIs in `[p, q, r, s]` order.
+    /// # Returns
+    /// - `()`: Writes the `[p, q, r, s]` tensor into `out`.
+    fn eri_ao2mo_hermitian_into(
+        &self,
+        c_mu_p: &Array2<T>,
+        c_nu_q: &Array2<T>,
+        c_lam_r: &Array2<T>,
+        c_sig_s: &Array2<T>,
+        out: ArrayViewMut4<'_, T>,
+    ) {
+        let mut scratch =
+            ERIAO2MOScratch::new(self, c_nu_q.ncols(), c_lam_r.ncols(), c_sig_s.ncols());
+
+        eri_ao2mo_hermitian_into(self, c_mu_p, c_nu_q, c_lam_r, c_sig_s, out, &mut scratch);
+    }
+
+    /// Construct the Coulomb contraction on the host.
+    /// # Arguments:
+    /// - `self`: AO integrals.
+    /// - `m`: `AO matrix M.`
+    /// # Returns
+    /// - `Array2<T>`: `Coulomb contraction J.`
+    fn build_j_coulomb(
+        &self,
+        m: &Array2<T>,
+    ) -> Array2<T> {
+        let n = m.nrows();
+        let mut j = Array2::<T>::zeros((n, n));
+
+        // Each row of `J` is independent and may be evaluated in parallel.
+        j.axis_iter_mut(Axis(0))
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(s, mut row)| {
+                for t in 0..n {
+                    let mut acc = T::zero();
+                    for mu in 0..n {
+                        for nu in 0..n {
+                            acc += T::from_real(self[(s, t, mu, nu)]) * m[(mu, nu)];
+                        }
+                    }
+                    row[t] = acc;
+                }
+            });
+
+        j
+    }
+
+    /// Construct the exchange contraction on the host.
+    /// # Arguments:
+    /// - `self`: AO integrals.
+    /// - `m`: `AO matrix M.`
+    /// # Returns
+    /// - `Array2<T>`: `Exchange contraction K.`
+    fn build_k_exchange(
+        &self,
+        m: &Array2<T>,
+    ) -> Array2<T> {
+        let n = m.nrows();
+        let mut k = Array2::<T>::zeros((n, n));
+
+        // Each row of `K` is independent and may be evaluated in parallel.
+        k.axis_iter_mut(Axis(0))
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(s, mut row)| {
+                for t in 0..n {
+                    let mut acc = T::zero();
+                    for mu in 0..n {
+                        for nu in 0..n {
+                            acc += T::from_real(self[(s, mu, nu, t)]) * m[(mu, nu)];
+                        }
+                    }
+                    row[t] = acc;
+                }
+            });
+
+        k
     }
 }
 
