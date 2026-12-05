@@ -40,9 +40,9 @@ use super::{
 };
 use super::{
     apply_factorised_omega_s, apply_factorised_shifted_omega_m,
-    apply_factorised_shifted_omega_m_mpi, apply_omega_s, apply_omega_s_mpi, apply_shifted_omega_m,
-    apply_shifted_omega_m_mpi, build_candidate_m, build_candidate_m_diag, build_candidate_m_disk,
-    build_candidate_s_diag, build_preconditioner, build_snoci_couplings, select_candidates,
+    apply_factorised_shifted_omega_m_mpi, apply_shifted_omega_m, build_candidate_m,
+    build_candidate_m_diag, build_candidate_s_diag, build_preconditioner, build_snoci_couplings,
+    projected_fock, projected_overlap, select_candidates,
 };
 
 /// Hamiltonian, overlap and spin-squared blocks between the selected determinants, in
@@ -405,26 +405,17 @@ where
         None
     };
 
-    let m = match opts.full_m {
-        SNOCIStorage::None => None,
-        SNOCIStorage::RAM => {
-            if world.rank() == 0 {
-                print_build_candidate_m::<T>(op.candidates.len());
-            }
-            Some(build_candidate_m(&op))
+    let mut m = if matches!(opts.full_m, SNOCIStorage::None) {
+        None
+    } else {
+        if world.rank() == 0 {
+            print_build_candidate_m::<T>(op.candidates.len());
         }
-        SNOCIStorage::Disk => {
-            if world.rank() == 0 {
-                print_build_candidate_m::<T>(op.candidates.len());
-            }
+        let path = matches!(opts.full_m, SNOCIStorage::Disk).then(|| {
             let cache = input.wicks.cachedir.as_deref().unwrap_or(".");
-            let path = std::path::Path::new(cache).join(format!(
-                "snoci_m_rank{}_iter{}.bin",
-                world.rank(),
-                it
-            ));
-            Some(build_candidate_m_disk(&op, &path))
-        }
+            std::path::Path::new(cache).join(format!("snoci_m_rank{}_iter{}.bin", world.rank(), it))
+        });
+        Some(build_candidate_m(&op, path.as_deref(), world.size() == 1))
     };
 
     let m_slice = m.as_ref().map(|m| m.as_slice());
@@ -464,6 +455,14 @@ where
     let mut one_body_scratch: Option<OneBodyScratch<R>> = one_body
         .as_ref()
         .map(|factorisation| factorisation.scratch());
+
+    // Factorised solves never need explicit overlap rows. Prepare them on the first explicit
+    // product and reuse them for every GMRES iteration and imaginary shift in this solve.
+    let mut apply_m = projected_fock(&op, &krylov_projection, m.as_mut(), world);
+    let mut overlap = None;
+    let mut apply_q = |x: &Array1<R>| {
+        overlap.get_or_insert_with(|| projected_overlap(&op, &krylov_projection, world))(x)
+    };
 
     // GMRES runs on the GPU that holds the one-body operator, so no Krylov vector leaves it during
     // the solve except to sum the ranks' partial products.
@@ -609,17 +608,8 @@ where
                                 imag_shift,
                             )
                         }
-                    } else if world.size() > 1 {
-                        apply_shifted_omega_m_mpi(
-                            &op,
-                            &krylov_projection,
-                            x,
-                            m_slice,
-                            world,
-                            imag_shift,
-                        )
                     } else {
-                        apply_shifted_omega_m(&op, &krylov_projection, x, m_slice, imag_shift)
+                        apply_shifted_omega_m(x, imag_shift, &mut apply_m, &mut apply_q)
                     }
                 };
 
@@ -675,10 +665,8 @@ where
                     imag_shift,
                 )
             }
-        } else if world.size() > 1 {
-            apply_shifted_omega_m_mpi(&op, &krylov_projection, &a.x, m_slice, world, imag_shift)
         } else {
-            apply_shifted_omega_m(&op, &krylov_projection, &a.x, m_slice, imag_shift)
+            apply_shifted_omega_m(&a.x, imag_shift, &mut apply_m, &mut apply_q)
         };
 
         let ama =
@@ -703,10 +691,8 @@ where
             (one_body.as_ref(), one_body_scratch.as_mut())
         {
             apply_factorised_omega_s(&op, &krylov_projection, one_body, scratch, &a.x, world)
-        } else if world.size() > 1 {
-            apply_omega_s_mpi(&op, &krylov_projection, &a.x, world)
         } else {
-            apply_omega_s(&op, &krylov_projection, &a.x)
+            apply_q(&a.x)
         };
         let aqa =
             a.x.iter()

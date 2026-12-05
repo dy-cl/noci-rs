@@ -30,7 +30,8 @@
 /// @param value This thread's value.
 /// @param shared Block-shared buffer of `THREADS` entries.
 /// @return The block sum, in thread zero.
-__device__ T reduce(T value, T *shared) {
+template <typename Scalar>
+__device__ Scalar reduce(Scalar value, Scalar *shared) {
     shared[threadIdx.x] = value;
     __syncthreads();
 
@@ -45,10 +46,9 @@ __device__ T reduce(T value, T *shared) {
     return shared[0];
 }
 
-/// @brief Contract generalised-Fock rows, `y_l = \sum_r (F_{lr} - shift S_{lr}) c_r`, over the
-/// GPU-evaluated reference pairs. As `calculate_fs_pairs_wicks` does, each block first evaluates
-/// the bra's factor row over the distinct ket spin strings once, then combines every Wick-routed
-/// ket from its alpha and beta factors; kets that `route` sends to the orthogonal rules use those.
+/// @brief Evaluate shifted Fock rows by reusing factors over distinct ket spin strings, as
+/// `calculate_fs_pairs_wicks` does. Each bra row either contributes to a contraction or writes
+/// its upper-triangular elements into a packed band.
 ///
 /// @param pairs Location of each ordered reference pair's combinations, `nref x nref`.
 /// @param combinations Wick intermediates of every combination.
@@ -59,7 +59,7 @@ __device__ T reduce(T value, T *shared) {
 /// @param scratch Scratch of every thread of the grid.
 /// @param lmax Largest contraction order of either spin over the call.
 /// @param left Bra determinants, one row each.
-/// @param nleft Number of bra determinants.
+/// @param nleft End of the bra rows to evaluate.
 /// @param right Ket determinants, the order of `c`.
 /// @param c Coefficients of the ket determinants.
 /// @param nright Number of ket determinants.
@@ -69,8 +69,10 @@ __device__ T reduce(T value, T *shared) {
 /// @param slots Alpha and beta spin-string positions of each ket.
 /// @param factors Overlap and Fock factors of every spin string, one row per block.
 /// @param shift Overlap shift of the Fock operator.
-/// @param y Contracted rows to write, one per bra.
-extern "C" __global__ void contract_fock_rows(
+/// @param first First bra row to evaluate.
+/// @param y Contracted rows or packed upper-triangular elements.
+template <bool Packed>
+__device__ __forceinline__ void fock_rows(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
     unsigned long long nref,
@@ -90,6 +92,7 @@ extern "C" __global__ void contract_fock_rows(
     const unsigned long long *slots,
     T *factors,
     double shift,
+    unsigned long long first,
     T *y
 ) {
     // Shared memory holds no type with a constructor, so the buffer is raw storage for `T`.
@@ -105,7 +108,7 @@ extern "C" __global__ void contract_fock_rows(
     T *row = factors + blockIdx.x * 2 * nstring;
 
     // Each block takes bra rows `l` in a fixed stride of the grid.
-    for (unsigned long long l = blockIdx.x; l < nleft; l += gridDim.x) {
+    for (unsigned long long l = first + blockIdx.x; l < nleft; l += gridDim.x) {
         const DeviceDeterminant bra = left[l];
 
         // The bra's factor row: `(S_\sigma, F_\sigma)` of every distinct ket spin string that
@@ -130,13 +133,20 @@ extern "C" __global__ void contract_fock_rows(
 
         // This thread's share of the row, kets in a fixed stride.
         T sum = 0.0;
-        for (unsigned long long r = threadIdx.x; r < nright; r += THREADS) {
+        const unsigned long long column = Packed ? l : 0;
+        // Relative start of packed row l in the band beginning at row first.
+        const unsigned long long offset =
+            Packed ? (l - first) * (2 * nright - l - first + 1) / 2 : 0;
+        for (unsigned long long r = column + threadIdx.x; r < nright; r += THREADS) {
             const DeviceDeterminant ket = right[r];
 
             // `F_{lr}` and `S_{lr}` by the engine `route` chooses.
             T f, s;
             switch (route(bra, ket, 1, orthonormal)) {
                 case RouteZero:
+                    if constexpr (Packed) {
+                        y[offset + r - l] = 0.0;
+                    }
                     continue;
                 case RouteOrthogonal:
                     xw_fock_orthogonal(parents[bra.parent], integrals, bra, ket, &f, &s);
@@ -151,18 +161,167 @@ extern "C" __global__ void contract_fock_rows(
                 }
             }
 
-            // `(F_{lr} - shift S_{lr}) c_r`.
-            sum = multiply_add(f - shift * s, c[r], sum);
+            const T element = f - shift * s;
+            if constexpr (Packed) {
+                y[offset + r - l] = element;
+            } else {
+                sum = multiply_add(element, c[r], sum);
+            }
         }
 
         // `y_l` as the block sum of the threads' shares, written by thread zero.
-        T total = reduce(sum, shared);
-        if (threadIdx.x == 0) {
-            y[l] = total;
+        if constexpr (!Packed) {
+            T total = reduce(sum, shared);
+            if (threadIdx.x == 0) {
+                y[l] = total;
+            }
         }
 
         // Every thread is done with this bra's factor row and `shared` before the next bra.
         __syncthreads();
+    }
+}
+
+/// @brief Contract generalised-Fock rows, `y_l = \sum_r (F_{lr} - shift S_{lr}) c_r`.
+extern "C" __global__ void contract_fock_rows(
+    const DeviceWicksPair *pairs,
+    const DeviceWicksCombination *combinations,
+    unsigned long long nref,
+    const T *slab,
+    const DeviceOrthogonalParent *parents,
+    const T *integrals,
+    T *scratch,
+    unsigned long long lmax,
+    const DeviceDeterminant *left,
+    unsigned long long nleft,
+    const DeviceDeterminant *right,
+    const T *c,
+    unsigned long long nright,
+    const DeviceSpinString *strings,
+    unsigned long long nalpha,
+    unsigned long long nstring,
+    const unsigned long long *slots,
+    T *factors,
+    double shift,
+    T *y
+) {
+    fock_rows<false>(pairs, combinations, nref, slab, parents, integrals, scratch, lmax,
+        left, nleft, right, c, nright, strings, nalpha, nstring, slots, factors, shift, 0, y);
+}
+
+/// @brief Build a band of the row-major packed upper triangle of `F - shift S`.
+/// The candidates stay in caller order. The destination begins at the diagonal of row `first`,
+/// and the band ends before row `end`. Each thread writes its own elements, including zeros.
+extern "C" __global__ void build_packed_fock_rows(
+    const DeviceWicksPair *pairs,
+    const DeviceWicksCombination *combinations,
+    unsigned long long nref,
+    const T *slab,
+    const DeviceOrthogonalParent *parents,
+    const T *integrals,
+    T *scratch,
+    unsigned long long lmax,
+    const DeviceDeterminant *candidates,
+    unsigned long long n,
+    unsigned long long first,
+    unsigned long long end,
+    const DeviceSpinString *strings,
+    unsigned long long nalpha,
+    unsigned long long nstring,
+    const unsigned long long *slots,
+    T *factors,
+    double shift,
+    T *y
+) {
+    fock_rows<true>(pairs, combinations, nref, slab, parents, integrals, scratch, lmax,
+        candidates, end, candidates, nullptr, n, strings, nalpha, nstring, slots, factors,
+        shift, first, y);
+}
+
+/// @brief Apply the rank-owned upper triangle of the candidate overlap. Each block has its
+/// own partial vector, so the conjugate update needs no atomics. Only the final vector leaves
+/// the GPU. The spin factors include the same excitation phases as the packed Fock build.
+extern "C" __global__ void contract_symmetric_overlap_rows(
+    const DeviceWicksPair *pairs, const DeviceWicksCombination *combinations,
+    unsigned long long nref, const T *slab, const unsigned char *orthogonal,
+    T *scratch, unsigned long long lmax, const DeviceDeterminant *candidates,
+    unsigned long long n, unsigned long long first, unsigned long long stride,
+    const DeviceSpinString *strings, unsigned long long nalpha, unsigned long long nstring,
+    const unsigned long long *slots, T *factors, const R *x, R *partial
+) {
+    __shared__ alignas(R) unsigned char storage[THREADS * sizeof(R)];
+    R *shared = reinterpret_cast<R *>(storage);
+    unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
+    WickScratch w = wick_scratch(scratch, thread, (unsigned long long)gridDim.x * THREADS, lmax);
+    T *row = factors + blockIdx.x * nstring;
+    R *y = partial + blockIdx.x * n;
+
+    for (unsigned long long b = threadIdx.x; b < n; b += THREADS) {
+        y[b] = 0.0;
+    }
+    __syncthreads();
+
+    for (unsigned long long a = first + blockIdx.x * stride; a < n; a += gridDim.x * stride) {
+        const DeviceDeterminant bra = candidates[a];
+        const bool ortho = orthogonal[bra.parent];
+        const DeviceSpinString bras[2] = {spin_string(bra, 0), spin_string(bra, 1)};
+        for (unsigned long long j = threadIdx.x; j < nstring; j += THREADS) {
+            const DeviceSpinString ket = strings[j];
+            if (ortho && bra.parent == ket.parent) {
+                continue;
+            }
+            const int spin = j < nalpha ? 0 : 1;
+            T overlap, fock;
+            xw_spin_factor(pairs[bra.parent * nref + ket.parent], combinations, slab,
+                bras[spin], ket, spin, w, &overlap, &fock);
+            row[j] = overlap;
+        }
+        __syncthreads();
+
+        R sum = 0.0;
+        const R xa = x[a];
+        for (unsigned long long b = a + threadIdx.x; b < n; b += THREADS) {
+            const R xb = x[b];
+            if (xa == R(0.0) && xb == R(0.0)) {
+                continue;
+            }
+            T element;
+            switch (route(bra, candidates[b], 0, ortho)) {
+                case RouteZero:
+                    continue;
+                case RouteOrthogonal:
+                    element = 1.0;
+                    break;
+                case RouteWicks:
+                    element = row[slots[2 * b]] * row[slots[2 * b + 1]];
+                    break;
+            }
+            if (xb != R(0.0)) {
+                sum = multiply_add(element, xb, sum);
+            }
+            if (a != b && xa != R(0.0)) {
+                y[b] = multiply_add(conjugate(element), xa, y[b]);
+            }
+        }
+        const R total = reduce(sum, shared);
+        if (threadIdx.x == 0) {
+            y[a] += total;
+        }
+        __syncthreads();
+    }
+}
+
+/// @brief Sum the private vectors in block order to give this rank's partial product.
+extern "C" __global__ void sum_overlap_rows(
+    const R *partial, unsigned long long n, unsigned int blocks, R *y
+) {
+    unsigned long long b = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b < n) {
+        R sum = 0.0;
+        for (unsigned int k = 0; k < blocks; ++k) {
+            sum += partial[k * n + b];
+        }
+        y[b] = sum;
     }
 }
 
