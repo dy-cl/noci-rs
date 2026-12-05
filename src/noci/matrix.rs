@@ -5,7 +5,7 @@ mod device;
 
 // Crate-visible type re-exports.
 #[cfg(feature = "gpu")]
-pub(crate) use device::DeviceNOCIRows;
+pub(crate) use device::{DeviceNOCIRows, DeviceOverlapRows};
 
 // Standard library imports.
 use std::time::{Duration, Instant};
@@ -27,6 +27,16 @@ use crate::maths::general_evp;
 use crate::time_call;
 use crate::utils::print_array2_indexed;
 use crate::write::write_hs_matrices;
+
+/// Return the start of a row in a row-major packed upper triangle, including the diagonal.
+/// # Arguments:
+/// - `n`: Order of the square matrix.
+/// - `row`: Row index, or `n` for the end of the packed storage.
+/// # Returns:
+/// - `usize`: Offset in scalars.
+pub(crate) fn packed_upper_row(n: usize, row: usize) -> usize {
+    row * (2 * n - row + 1) / 2
+}
 
 /// Evaluate an arbitrary determinant-pair quantity given a closure `o`
 /// which computes `U` for a batch of pairs. The closure may evaluate, for example,
