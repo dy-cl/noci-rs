@@ -456,7 +456,7 @@ fn solve_pt2_state<T, R, C>(
     }
 
     let rhs = v_omega_krylov.mapv(|x| -x);
-    let mut one_body_scratch: Option<OneBodyScratch<R>> = one_body
+    let mut one_body_scratch: Option<OneBodyScratch<T, R>> = one_body
         .as_ref()
         .map(|factorisation| factorisation.scratch());
 

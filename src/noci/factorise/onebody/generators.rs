@@ -21,9 +21,10 @@ use rayon::prelude::*;
 use crate::NOCIScalar;
 use crate::determinant::{NOCIIndex, NOCISpace};
 use crate::elements::{FockData, NOCIData};
+use crate::hash::FastMap;
 
 // Parent/sibling imports.
-use super::super::contracted::{CONTRACTRANK, ContractedPair, contractible};
+use super::super::contracted::{CONTRACTRANK, ContractedPair, ContractionCache, contractible};
 use super::super::{SpinFactorisation, ordered_parent_pair};
 use super::memory::OneBodyMemory;
 use super::{OneBodyBlock, OrbitalPairs, TransientOneBodyBlock};
@@ -34,6 +35,8 @@ pub(super) struct GeneratorPairs {
     ranges: Vec<Range<usize>>,
     /// Selected determinants belonging to each orbital frame.
     frames: Vec<Vec<usize>>,
+    /// Identity of each spin occupation in its original frame.
+    pub(super) ids: Vec<[usize; 2]>,
     /// Source frames requiring local references for each target frame.
     pairs: Vec<Vec<usize>>,
     /// Rank and number of ranks sharing the ordered products.
@@ -198,6 +201,9 @@ pub(super) struct GeneratorContractions<T: NOCIScalar> {
     pub(super) references: NOCISpace<T>,
     /// String slots, phases and candidate indices relative to each generator.
     pub(super) spin: SpinFactorisation,
+    /// Common source order across the rows, restricted to the actual pairs on upload.
+    #[cfg(feature = "gpu")]
+    pub(super) order: Vec<usize>,
     /// Ordered pairs owned by this rank, grouped by target generator.
     pub(super) rows: Vec<Vec<ContractedPair<T>>>,
 }
@@ -306,7 +312,18 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
             }
         }
 
+        // Equal occupations share orbitals only within the same frame and spin.
+        let mut ids = vec![[0; 2]; parents.len()];
+        for groups in &frames {
+            let mut seen = FastMap::default();
+            for &g in groups {
+                for (k, occ) in [parents[g].oa, parents[g].ob].into_iter().enumerate() {
+                    ids[g][k] = *seen.entry((k, occ)).or_insert(g);
+                }
+            }
+        }
         let plan = GeneratorPairs {
+            ids,
             ranges: groups.into_iter().map(|(_, range)| range).collect(),
             frames,
             pairs,
@@ -344,16 +361,20 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
             chosen[t].extend(plan.sources(q, t).take(count));
             count -= chosen[t].len();
         }
+        let cache = ContractionCache::new(&plan.ids, &chosen);
         let mut rows = chosen
             .into_par_iter()
             .enumerate()
             .map(|(t, sources)| {
                 sources
                     .into_iter()
-                    .filter_map(|s| ContractedPair::new((t, s), &spin, &local_data, Some(fock)))
+                    .filter_map(|s| {
+                        ContractedPair::build((t, s), &spin, &local_data, Some(fock), Some(&cache))
+                    })
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
+        drop(cache);
         let requested = data.input.snoci.as_ref().unwrap().factor_tables;
         let replace =
             |b: &TransientOneBodyBlock| plan.pairs[b.target_parent].contains(&b.source_parent);
@@ -395,6 +416,8 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
                 *memory = remaining;
                 return (local != 0).then_some(Self {
                     references,
+                    #[cfg(feature = "gpu")]
+                    order: plan.frames.into_iter().flatten().collect(),
                     spin,
                     rows,
                 });
