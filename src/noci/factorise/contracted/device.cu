@@ -77,7 +77,7 @@ extern "C" __global__ void gather_string_amplitudes(
     unsigned long long a = slot.particles[0];
     unsigned long long b = slot.particles[1];
 
-    // `c_0[n]`, `c_{ina}`, or `c_{pab} = -c_{pba}` of pair `p = j(j-1)/2 + i` by rank.
+    // `C_0[n]`, `C_{ina}`, or `C_{pab} = -C_{pba}` of pair `p = j(j-1)/2 + i` by rank.
     if (slot.rank == 0) {
         c0[n] += value;
     } else if (slot.rank == 1) {
@@ -127,16 +127,16 @@ extern "C" __global__ void contraction_traced(
 }
 
 /// @brief Fold the single-vector doubles contraction `z = zy[:, :o]^T` into the singles and the
-/// reference of vector zero: `r_0[0] += \frac12 \sum_{kb} z_{kb} \alpha_{kb}` and
-/// `t_{k0b} += z_{kb}`, as `ContractionPoint::apply` does. One thread.
+/// reference of vector zero: `\bar C_0[0] += \frac12 \sum_{kb} z_{kb} \alpha_{kb}` and
+/// `(C')_{k0b} += z_{kb}`, as `ContractionPoint::apply` does. One thread.
 /// @param zy Doubles contraction `v x width`.
 /// @param width Columns of `zy`.
 /// @param alpha Matrix `\alpha`, `o x v`.
 /// @param o Number of occupied orbitals.
 /// @param nb Number of vectors.
 /// @param v Number of virtual orbitals.
-/// @param r0 Reference amplitudes to update.
-/// @param t1 Singles `o x nb x v` to update.
+/// @param bar_c0 Reference amplitudes to update.
+/// @param c1_prime Singles `o x nb x v` to update.
 extern "C" __global__ void contraction_fold(
     const T *zy,
     unsigned long long width,
@@ -144,14 +144,14 @@ extern "C" __global__ void contraction_fold(
     unsigned long long o,
     unsigned long long nb,
     unsigned long long v,
-    T *r0,
-    T *t1
+    T *bar_c0,
+    T *c1_prime
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) {
         return;
     }
 
-    // `r_0[0] += \frac12 \sum_{kb} z_{kb} \alpha_{kb}`.
+    // `\bar C_0[0] += \frac12 \sum_{kb} z_{kb} \alpha_{kb}`.
     T sum = 0.0;
 
     for (unsigned long long k = 0; k < o; ++k) {
@@ -160,44 +160,43 @@ extern "C" __global__ void contraction_fold(
         }
     }
 
-    r0[0] += 0.5 * sum;
+    bar_c0[0] += 0.5 * sum;
 
-    // `t_{k0b} += z_{kb}`.
+    // `(C')_{k0b} += z_{kb}`.
     for (unsigned long long k = 0; k < o; ++k) {
         for (unsigned long long b = 0; b < v; ++b) {
-            t1[(k * nb + 0) * v + b] += zy[b * width + k];
+            c1_prime[(k * nb + 0) * v + b] += zy[b * width + k];
         }
     }
 }
 
-/// @brief One-body sigma of the orthogonal rules on the lowered amplitudes, the counterpart of
-/// `sigma` in `ContractionPoint::apply`, with the products already formed by cuBLAS:
-/// `s_0[n] = e_0 r_0[n] + traced(r_1, f_{ov})` comes in through `s0`, and here
-/// `s_{ina} = f_{ai} r_0[n] + e_0 r_{ina} + vv_{ina} - oo_{ina} + [n = 0] y_{ia}`, one thread per
-/// element.
-/// @param r0 Reference amplitudes.
-/// @param r1 Singles `o x nb x v`.
-/// @param fvo Block `f_{vo}`, `v x o`.
-/// @param e0 Trace of `f_{oo}`.
-/// @param vv Product `r_1 f_{vv}^T`, `o x nb x v`.
-/// @param oo Product `f_{oo}^T r_1`, `o x nb x v`.
+/// @brief Form the singles of `bar_sigma` in `ContractionPoint::apply`. The trace kernel
+/// has formed `\bar\sigma_0`. Each thread forms one element of
+/// `\bar\sigma_{ina} = \bar f_{ai} \bar C_0[n] + \bar e_0 \bar C_{ina}
+///  + vv_{ina} - oo_{ina} + [n = 0] y_{ia}` from the cuBLAS products.
+/// @param bar_c0 Reference amplitudes.
+/// @param bar_c1 Singles `o x nb x v`.
+/// @param bar_f_vo Block `\bar f_{vo}`, `v x o`.
+/// @param bar_e0 Trace of `\bar f_{oo}`.
+/// @param vv Product `\bar C_1 \bar f_{vv}^T`, `o x nb x v`.
+/// @param oo Product `\bar f_{oo}^T \bar C_1`, `o x nb x v`.
 /// @param y Doubles contribution to vector zero, `o x v`, or null.
 /// @param o Number of occupied orbitals.
 /// @param nb Number of vectors.
 /// @param v Number of virtual orbitals.
-/// @param s1 Sigma singles to write.
+/// @param bar_sigma1 Sigma singles to write.
 extern "C" __global__ void contraction_sigma(
-    const T *r0,
-    const T *r1,
-    const T *fvo,
-    T e0,
+    const T *bar_c0,
+    const T *bar_c1,
+    const T *bar_f_vo,
+    T bar_e0,
     const T *vv,
     const T *oo,
     const T *y,
     unsigned long long o,
     unsigned long long nb,
     unsigned long long v,
-    T *s1
+    T *bar_sigma1
 ) {
     unsigned long long k = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (k >= o * nb * v) {
@@ -209,13 +208,13 @@ extern "C" __global__ void contraction_sigma(
     unsigned long long n = (k / v) % nb;
     unsigned long long a = k % v;
 
-    // `s_{ina} = f_{ai} r_0[n] + e_0 r_{ina} + vv_{ina} - oo_{ina} + [n = 0] y_{ia}`.
-    T value = fvo[a * o + i] * r0[n] + e0 * r1[k] + vv[k] - oo[k];
+    // `\bar\sigma_{ina} = \bar f_{ai} \bar C_0[n] + \bar e_0 \bar C_{ina} + vv_{ina} - oo_{ina} + [n = 0] y_{ia}`.
+    T value = bar_f_vo[a * o + i] * bar_c0[n] + bar_e0 * bar_c1[k] + vv[k] - oo[k];
 
     if (y != nullptr && n == 0) {
         value += y[i * v + a];
     }
-    s1[k] = value;
+    bar_sigma1[k] = value;
 }
 
 /// @brief Raise lowered amplitudes into an output through `\beta`, weighted by a point's scale, the
@@ -225,7 +224,7 @@ extern "C" __global__ void contraction_sigma(
 /// @param x0 Lowered reference amplitudes.
 /// @param x1 Lowered singles `o x nb x v`.
 /// @param beta Matrix `\beta`, `v x o`.
-/// @param scale Lagrange weight of the point times `\det M_0`.
+/// @param scale Lagrange weight of the point times `\det {}^{xw}S_{oo}`.
 /// @param o Number of occupied orbitals.
 /// @param nb Number of vectors.
 /// @param v Number of virtual orbitals.
@@ -263,46 +262,46 @@ extern "C" __global__ void contraction_raise(
 
 /// @brief Pass B of `ContractionPoint::apply` at the target strings: the raised doubles of each
 /// target `(k, a, b)` of hole pair `p = (i, j)`,
-/// `w^S = r_{ab} + P(ij)P(ab) r_{ia} \beta_{bj}
-///       + r_0 (\beta_{ai}\beta_{bj} - \beta_{aj}\beta_{bi})`
-/// and, for `F c`,
-/// `w^F = qm_{ab} + vv_{ab} - vv_{ba} + P(ij)P(ab) r_{ia} f_{bj} + P(ij)P(ab) s_{ia} \beta_{bj}
-///       + s_0 (\beta_{ai}\beta_{bj} - \beta_{aj}\beta_{bi})`, added into `d2` weighted by the
+/// `w^S = \bar C_{ab} + P(ij)P(ab) \bar C_{ia} \beta_{bj}
+///       + \bar C_0 (\beta_{ai}\beta_{bj} - \beta_{aj}\beta_{bi})`
+/// and, for `F C`,
+/// `w^F = qm_{ab} + vv_{ab} - vv_{ba} + P(ij)P(ab) \bar C_{ia} \bar f_{bj} + P(ij)P(ab) \bar\sigma_{ia} \beta_{bj}
+///       + \bar\sigma_0 (\beta_{ai}\beta_{bj} - \beta_{aj}\beta_{bi})`, added into `d2` weighted by the
 /// point's scale. Tiles of the pairs are `v x v` at stride `v^2`. One thread per target; each
 /// target string appears once, so the additions never collide.
 /// @param targets Target strings of every pair, as `(k, a, b)` triples.
 /// @param pair Hole pair of each target.
 /// @param ntarget Number of targets.
 /// @param holes Hole positions `(i, j)` of each pair.
-/// @param r Tiles `Q t_p Q^T`, or null when the source has no doubles.
+/// @param bar_c2 Tiles `Q (C')_p Q^T`, or null when the source has no doubles.
 /// @param qm Tiles `Q m_p Q^T`, or null.
-/// @param vv Tiles `r_p f_{vv}^T`, or null.
-/// @param r0 Lowered reference amplitude of vector zero.
-/// @param r1 Lowered singles of vector zero, `o x v` within the batch at stride `nb v`.
-/// @param s0 Sigma reference of vector zero, or null without `F c`.
-/// @param s1 Sigma singles of vector zero, or null without `F c`.
+/// @param vv Tiles `\bar C_p \bar f_{vv}^T`, or null.
+/// @param bar_c0 Lowered reference amplitude of vector zero.
+/// @param bar_c1 Lowered singles of vector zero, `o x v` within the batch at stride `nb v`.
+/// @param bar_sigma0 Sigma reference of vector zero, or null without `F C`.
+/// @param bar_sigma1 Sigma singles of vector zero, or null without `F C`.
 /// @param beta Matrix `\beta`, `v x o`.
-/// @param fvo Block `f_{vo}`, `v x o`, or null without `F c`.
+/// @param bar_f_vo Block `\bar f_{vo}`, `v x o`, or null without `F C`.
 /// @param o Number of occupied orbitals.
 /// @param v Number of virtual orbitals.
-/// @param nb Number of vectors of `r1` and `s1`.
-/// @param scale Lagrange weight of the point times `\det M_0`.
+/// @param nb Number of vectors of `bar_c1` and `bar_sigma1`.
+/// @param scale Lagrange weight of the point times `\det {}^{xw}S_{oo}`.
 /// @param ds Overlap doubles to add into, by target string.
-/// @param df Fock doubles to add into, by target string, or null without `F c`.
+/// @param df Fock doubles to add into, by target string, or null without `F C`.
 extern "C" __global__ void contraction_doubles(
     const unsigned long long *targets,
     const unsigned long long *pair,
     unsigned long long ntarget,
     const unsigned long long *holes,
-    const T *r,
+    const T *bar_c2,
     const T *qm,
     const T *vv,
-    const T *r0,
-    const T *r1,
-    const T *s0,
-    const T *s1,
+    const T *bar_c0,
+    const T *bar_c1,
+    const T *bar_sigma0,
+    const T *bar_sigma1,
     const T *beta,
-    const T *fvo,
+    const T *bar_f_vo,
     unsigned long long o,
     unsigned long long v,
     unsigned long long nb,
@@ -340,35 +339,35 @@ extern "C" __global__ void contraction_doubles(
     // `\beta_{ai}\beta_{bj} - \beta_{aj}\beta_{bi}`, shared by `w^S` and `w^F`.
     T pairing = beta[a * io + i] * beta[b * io + j] - beta[a * io + j] * beta[b * io + i];
 
-    // `w^S = r_{ab} + P(ij)P(ab) r_{ia} \beta_{bj} + r_0 pairing`, from tile `r_p` when present.
-    const T *rp = r != nullptr ? r + p * v * v : nullptr;
-    T ws = (rp != nullptr ? rp[a * iv + b] : 0.0) + outer(r1, beta) + r0[0] * pairing;
+    // `w^S = \bar C_{ab} + P(ij)P(ab) \bar C_{ia} \beta_{bj} + \bar C_0 pairing`, from tile `\bar C_p` when present.
+    const T *bar_c2_p = bar_c2 != nullptr ? bar_c2 + p * v * v : nullptr;
+    T ws = (bar_c2_p != nullptr ? bar_c2_p[a * iv + b] : 0.0) + outer(bar_c1, beta) + bar_c0[0] * pairing;
     ds[k] += scale * ws;
 
-    // `w^F` for `F c`, from tiles `qm_p` and `vv_p` when present.
+    // `w^F` for `F C`, from tiles `qm_p` and `vv_p` when present.
     if (df != nullptr) {
         const T *qp = qm != nullptr ? qm + p * v * v : nullptr;
         const T *vp = vv != nullptr ? vv + p * v * v : nullptr;
 
         T wf = (qp != nullptr ? qp[a * iv + b] : 0.0)
-            + (vp != nullptr ? vp[a * iv + b] - vp[b * iv + a] : 0.0) + outer(r1, fvo)
-            + outer(s1, beta) + s0[0] * pairing;
+            + (vp != nullptr ? vp[a * iv + b] - vp[b * iv + a] : 0.0) + outer(bar_c1, bar_f_vo)
+            + outer(bar_sigma1, beta) + bar_sigma0[0] * pairing;
         df[k] += scale * wf;
     }
 }
 
-/// @brief Contraction of the transformed doubles with `\alpha` and, for `F c`, `\tilde f`, the
+/// @brief Contraction of the transformed doubles with `\alpha` and, for `F C`, `(\bar f_{ov}Q)`, the
 /// counterpart of `contracted` in `ContractionPoint::apply`:
-/// `zy_{aw} = \sum_{pb} t_{pab} e_{pbw}`, where row `(p, b)` of `e` holds `E_p x_b`. One thread per
+/// `zy_{aw} = \sum_{pb} (C')_{pab} e_{pbw}`, where row `(p, b)` of `e` holds `E_p x_b`. One thread per
 /// element.
-/// @param t2 Transformed doubles `npair x v x v`.
+/// @param c2_prime Transformed doubles `npair x v x v`.
 /// @param e Rows `E_p x_b`, `npair x v x width`.
 /// @param npair Number of occupied pairs.
 /// @param v Number of virtual orbitals.
-/// @param width Columns of `e`: `o`, or `2 o` with `\tilde f`.
+/// @param width Columns of `e`: `o`, or `2 o` with `(\bar f_{ov}Q)`.
 /// @param zy Contraction to write, `v x width`.
 extern "C" __global__ void contraction_lowered(
-    const T *t2,
+    const T *c2_prime,
     const T *e,
     unsigned long long npair,
     unsigned long long v,
@@ -380,21 +379,21 @@ extern "C" __global__ void contraction_lowered(
         return;
     }
 
-    // `zy_{aw} = \sum_{pb} t_{pab} e_{pbw}` at element `k = (a, w)`.
+    // `zy_{aw} = \sum_{pb} (C')_{pab} e_{pbw}` at element `k = (a, w)`.
     unsigned long long a = k / width;
     unsigned long long w = k % width;
     T sum = 0.0;
 
     for (unsigned long long p = 0; p < npair; ++p) {
         for (unsigned long long b = 0; b < v; ++b) {
-            sum = multiply_add(t2[(p * v + a) * v + b], e[(p * v + b) * width + w], sum);
+            sum = multiply_add(c2_prime[(p * v + a) * v + b], e[(p * v + b) * width + w], sum);
         }
     }
 
     zy[k] = sum;
 }
 
-/// @brief Weighted sum of a batch into a single vector, `x_{i0a} = \sum_c c_{ica} w_c`, the singles
+/// @brief Weighted sum of a batch into a single vector, `x_{i0a} = \sum_c C_{ica} w_c`, the singles
 /// of `weighted` in `ContractedPair::apply_pair`. One thread per element.
 /// @param c Batch of singles `o x ncol x v`.
 /// @param w Weight of each vector.
@@ -415,7 +414,7 @@ extern "C" __global__ void weighted_string_amplitudes(
         return;
     }
 
-    // `x_{i0a} = \sum_c c_{ica} w_c` at element `k = (i, a)`.
+    // `x_{i0a} = \sum_c C_{ica} w_c` at element `k = (i, a)`.
     unsigned long long i = k / v;
     unsigned long long a = k % v;
     T sum = 0.0;
@@ -455,7 +454,7 @@ extern "C" __global__ void scatter_reference_row(
 }
 
 /// @brief Read string amplitudes of vector `n` at every string, the counterpart of
-/// `StringAmplitudes::read`: `c_0`, `c_{ia}` or the applied double `d_2` of the string, times its
+/// `StringAmplitudes::read`: `C_0`, `C_{ia}` or the applied double `d_2` of the string, times its
 /// phase, written into field `field` of a record of `stride` entries per string. One thread per
 /// string.
 /// @param slots String slot of each string.
@@ -487,7 +486,7 @@ extern "C" __global__ void read_string_amplitudes(
         return;
     }
 
-    // `c_0[n]`, `c_{ina}` or `d_2` of the string by rank, times its phase.
+    // `C_0[n]`, `C_{ina}` or `d_2` of the string by rank, times its phase.
     const DeviceStringSlot &slot = slots[k];
     T value;
 
@@ -502,7 +501,7 @@ extern "C" __global__ void read_string_amplitudes(
     records[k * stride + field] = value * slot.phase;
 }
 
-/// @brief The single rows of a batch, `m_{cr} = c_{i_r c a_r} \phi_r` for every vector `c` and
+/// @brief The single rows of a batch, `m_{cr} = C_{i_r c a_r} \phi_r` for every vector `c` and
 /// every target single `r`, the matrices of `singles` in `ContractedPair::apply_pair`. One thread
 /// per element.
 /// @param c Batch of singles `o x ncol x v`.
@@ -526,7 +525,7 @@ extern "C" __global__ void read_single_rows(
         return;
     }
 
-    // `m_{nr} = c_{i_r n a_r} \phi_r` at element `k = (n, r)`.
+    // `m_{nr} = C_{i_r n a_r} \phi_r` at element `k = (n, r)`.
     unsigned long long n = k / nsingle;
     unsigned long long r = k % nsingle;
     const DeviceStringSlot &slot = slots[ids[r]];
