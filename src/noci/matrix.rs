@@ -34,7 +34,10 @@ use crate::write::write_hs_matrices;
 /// - `row`: Row index, or `n` for the end of the packed storage.
 /// # Returns:
 /// - `usize`: Offset in scalars.
-pub(crate) fn packed_upper_row(n: usize, row: usize) -> usize {
+pub(crate) fn packed_upper_row(
+    n: usize,
+    row: usize,
+) -> usize {
     row * (2 * n - row + 1) / 2
 }
 
