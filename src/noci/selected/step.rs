@@ -244,6 +244,10 @@ fn print_snoci_iteration_result<T: NOCIScalar>(
         println!("  <Psi1|Psi1>:        {:.12}", r.norm);
         println!("  ErPT2:              {:.12}", r.rpt2);
         println!("  E + ErPT2:          {:.12}", r.e_noci + r.rpt2);
+        match r.delta_hyl {
+            Some(delta) => println!("  Delta_Hyl:          {:.12}", delta),
+            None => println!("  Delta_Hyl:          unavailable"),
+        }
         println!("  Max |a_i|:          {:.12}", r.max_abs_a);
         println!("  Max |v_i|:          {:.12}", r.max_abs_v);
         println!("  Max |a_i v_i|:      {:.12}", r.max_abs_av);
@@ -563,6 +567,13 @@ where
             .fold(R::from_real(0.0), |acc, (&v, &aa)| acc + v.conj() * aa);
         let ept2 = scalar_real(ama + av + va);
 
+        // Minimise the unshifted Hylleraas functional over complex multiples of the response.
+        // The imaginary shift drops out of `\operatorname{Re}(a^\dagger M(\epsilon) a)`.
+        let curvature = scalar_real(ama);
+        let delta_hyl = (curvature > 0.0 && curvature.is_finite())
+            .then(|| av.abs().powi(2) / curvature)
+            .filter(|delta| delta.is_finite());
+
         // `\langle\Psi^{(1)}|\Psi^{(1)}\rangle = a^\dagger Q a` renormalises the correction,
         // `E^{(2)}_{\text{r}} = E^{(2)} / (1 + \langle\Psi^{(1)}|\Psi^{(1)}\rangle)`.
         let qa = if let (Some(one_body), Some(scratch)) =
@@ -600,6 +611,7 @@ where
             ept2,
             norm,
             rpt2,
+            delta_hyl,
             candidate_scores,
             rhs: rhs.mapv(Into::into),
             max_abs_a,

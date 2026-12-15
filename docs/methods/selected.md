@@ -128,6 +128,41 @@ $$
 which reduces to $E_\text{PT2}^{(k)}$ at $\epsilon = 0$. The shift removes the divergences at the
 cost of a small shift-dependent bias. `snoci.imag_shift` sets the shifts $\epsilon$ to solve for.
 
+### Projected Hylleraas lowering
+
+For each NOCI state and shift, `Delta_Hyl` gives the lowering obtained by minimising the
+unshifted Hylleraas functional along the computed response $a = a(\epsilon)$. At a fixed
+iteration, write
+
+$$
+D = \operatorname{Re}\big[a^\dagger M(\epsilon)a\big] = a^\dagger M(0)a,
+\qquad z = a^\dagger V.
+$$
+
+The shift contributes only an imaginary term because $a^\dagger S a$ is real. For $D>0$
+and a complex scalar $c$, completing the square gives
+
+$$
+J(ca) = D|c|^2 + 2\operatorname{Re}(c^*z)
+      = D\left|c+\frac{z}{D}\right|^2 - \frac{|z|^2}{D},
+\qquad
+\Delta_{\text{Hyl}} = -\min_c J(ca) = \frac{|z|^2}{D}.
+$$
+
+For an exact solve, $M(\epsilon)a=-V$ gives $z=-D-i\epsilon N$ with
+$N=a^\dagger S a=\langle\Psi^{(1)}|\Psi^{(1)}\rangle$. Hence $p=-E_\text{PT2}(\epsilon)=D$
+and $\Delta_{\text{Hyl}}=p+(\epsilon N)^2/p$ for $p>0$. At zero shift this reduces to $p$.
+At finite GMRES tolerance this identity is approximate, so the code uses $D$ and $z$ directly
+from the PT2 energy evaluation. It prints `unavailable` for nonpositive curvature or if
+either the curvature or the lowering is nonfinite.
+
+To extrapolate, fit the variational energies $E^{(k)}$ against $\Delta_{\text{Hyl}}^{(k)}$
+at successive converged SNOCI steps for the same state and shift. The intercept at zero
+estimates the energy in the complete space. Linearity is an assumption. Check that the
+lowering decreases towards zero and that the intercept is stable as the fit window changes.
+The fit is performed in post-processing. Selection and convergence still use the original
+PT2 amplitudes and energy.
+
 ### First-order interacting space
 
 Arbitrary excitation orders are accepted, but the rigorous NOCI-PT2 first-order interacting space
