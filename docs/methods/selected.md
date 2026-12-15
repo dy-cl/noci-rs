@@ -74,6 +74,17 @@ available:
   {cite}`woodbury1950`, capturing the projection against $|\Psi^{(k)}\rangle$ that the diagonal
   misses.
 
+When all $P$ MPI ranks use the GPU operator and there are $N\geq P$ candidates,
+each rank stores at most $\lceil N/P\rceil$ rows of each Arnoldi vector. With one
+rank per GPU and restart dimension $m$, the complex double precision basis
+therefore needs at most $16(m+1)\lceil N/P\rceil$ bytes per GPU. Real vectors
+use half that space. The operator, preconditioner and full working vectors need
+additional memory. CPU and mixed CPU/GPU solves keep a full basis on each rank.
+
+Both Gram–Schmidt passes sum the projection coefficients across ranks. MPI
+gathers each direction before preconditioning and the combined correction
+once per restart. These transfers use host memory and work without CUDA-aware MPI.
+
 In a geometry scan, GMRES starts from the converged amplitudes of the previous geometry. The
 candidates are matched by parent reference and occupation, which the orbital alignment after the
 SCF ([SCF](scf.md)) keeps comparable, and candidates new to this geometry start from zero. The NOCI
