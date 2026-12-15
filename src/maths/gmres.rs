@@ -8,10 +8,14 @@
 
 #[cfg(feature = "gpu")]
 mod device;
+#[cfg(feature = "gpu")]
+mod distributed;
 
 // Crate-visible type re-exports.
 #[cfg(feature = "gpu")]
 pub(crate) use device::DeviceKrylov;
+#[cfg(feature = "gpu")]
+pub(crate) use distributed::ArnoldiRows;
 
 // Standard library imports.
 use std::time::Instant;
