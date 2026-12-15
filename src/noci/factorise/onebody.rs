@@ -44,14 +44,13 @@ use super::storage::{OneBodyFactorStorage, OneBodyStoragePlan};
 use super::{SpinFactorisation, ordered_parent_pair};
 
 /// Ordered, nonempty cross-frame orbital transformations for one NOCI-PT2 solve.
-/// A block uses either its original references or every pair of its local references.
 #[derive(Default)]
 struct OrbitalPairs {
     /// Required pairs, including any that need the original factor rows.
     total: usize,
-    /// Pairs covered, or the estimated capacity when a memory check declined the set.
+    /// Pairs actually covered across all ranks.
     fit: usize,
-    /// Limiting memory pool and rank, if applicable.
+    /// Reason for incomplete coverage, including the limiting rank where applicable.
     limit: Option<String>,
 }
 
@@ -65,10 +64,10 @@ impl OrbitalPairs {
         }
         let (fit, total) = (self.fit, self.total);
         let label = "  Biorthogonalised all orbitals:";
-        if let Some(reason) = &self.limit {
-            println!("{label} false (estimated {fit}/{total} pairs fit, {reason})");
-        } else if fit == total {
+        if fit == total {
             println!("{label} true");
+        } else if let Some(reason) = &self.limit {
+            println!("{label} false ({fit}/{total} pairs, {reason})");
         } else {
             println!("{label} false ({fit}/{total} pairs, orbital transformation unavailable)");
         }
@@ -113,12 +112,48 @@ struct FactorisedOneBodyBlock<T: NOCIScalar> {
 
 /// Nonpersistent spin-factorised parent pair `QP`.
 struct TransientOneBodyBlock {
+    /// Canonical Wick pair and orientation in the original orbital frames.
+    wick: (usize, usize, bool),
     /// Target parent `Q`.
     target_parent: usize,
     /// Source parent `P`.
     source_parent: usize,
     /// Selected dense contraction order for this parent pair.
     contraction: OneBodyContraction,
+}
+
+impl TransientOneBodyBlock {
+    /// Choose the spin order for a whole frame pair or one uncovered rectangle.
+    /// # Arguments:
+    /// - `spin`: Original and compact spin layouts.
+    /// - `target_parent`: Target layout.
+    /// - `source_parent`: Source layout.
+    /// - `wick`: Canonical original frame pair and bra orientation.
+    /// # Returns:
+    /// - `Self`: Factor row plan for this rectangle.
+    fn new(
+        spin: &SpinFactorisation,
+        target_parent: usize,
+        source_parent: usize,
+        wick: (usize, usize, bool),
+    ) -> Self {
+        let target = &spin.parents[target_parent];
+        let source = &spin.parents[source_parent];
+        let contraction = select_one_body_contraction(
+            target.areps.len(),
+            target.breps.len(),
+            source.areps.len(),
+            source.breps.len(),
+            target.entries.len(),
+            source.entries.len(),
+        );
+        Self {
+            target_parent,
+            source_parent,
+            wick,
+            contraction,
+        }
+    }
 }
 
 /// Actual determinant target in one orthogonal occupation group.
@@ -185,6 +220,10 @@ pub(crate) struct OneBodyFactorisation<T: NOCIScalar> {
     blocks: Vec<OneBodyBlock<T>>,
     /// Number of parent references.
     nparent: usize,
+    /// Workers that own the residual spin-factorised products.
+    factor_partition: (usize, usize),
+    /// Uncompressed size of the residual factor tables across all workers.
+    factor_bytes: usize,
     /// Diagonals `F_{II}` and `S_{II}` of every determinant.
     diagonals: (Vec<T>, Vec<T>),
     /// The same operator resident on a GPU, when every pair is supported there.
@@ -221,7 +260,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         iteration: usize,
         storage: SNOCIStorage,
     ) -> Option<Self> {
-        let spin = SpinFactorisation::new(data);
+        let mut spin = SpinFactorisation::new(data);
         let nparent = spin.parents.len();
         let rank = world.rank();
         let mut blocks = Vec::with_capacity(nparent * nparent);
@@ -254,77 +293,90 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                         &fock.fock_mocache[target_parent],
                     )));
                 } else {
-                    let target = &spin.parents[target_parent];
-                    let source = &spin.parents[source_parent];
-                    let contraction = select_one_body_contraction(
-                        target.areps.len(),
-                        target.breps.len(),
-                        source.areps.len(),
-                        source.breps.len(),
-                        target.entries.len(),
-                        source.entries.len(),
-                    );
-
-                    blocks.push(OneBodyBlock::Transient(TransientOneBodyBlock {
+                    let wick = ordered_parent_pair(&spin, target_parent, source_parent);
+                    blocks.push(OneBodyBlock::Transient(TransientOneBodyBlock::new(
+                        &spin,
                         target_parent,
                         source_parent,
-                        contraction,
-                    }));
+                        wick,
+                    )));
                 }
             }
         }
 
         let mut memory = OneBodyMemory::new::<T, R>(data, &spin, &blocks, world);
-        let generators = GeneratorContractions::new(
+        let generators = GeneratorContractions::new::<R>(
             data,
             fock,
-            &spin,
+            (&mut spin, &mut blocks),
             selected,
             world,
             &mut memory,
             &mut orbitals,
         );
-        if rank == 0 {
-            orbitals.print();
-        }
-        blocks.retain(|block| match block {
-            OneBodyBlock::Transient(b) => !generators
-                .as_ref()
-                .is_some_and(|g| g.covered[b.target_parent][b.source_parent]),
-            _ => true,
-        });
 
-        // The original representation also has to fit. A transient block regenerates exactly
-        // the same rows from the Wick intermediates without keeping the dense tables.
-        if blocks
+        let mut factor_partition = (rank as usize, world.size() as usize);
+        let mut factor_bytes = 0;
+        // Every rank applies its own transformed pairs. Only ranks with room for the
+        // remaining Wick rows share the corresponding first-spin contraction.
+        let mut transient = blocks
             .iter()
-            .any(|b| matches!(b, OneBodyBlock::Transient(_)))
-        {
-            if !data.input.wicks.enabled || data.wicks.is_none() {
+            .filter_map(|block| match block {
+                OneBodyBlock::Transient(b) => Some(b),
+                _ => None,
+            })
+            .peekable();
+        if transient.peek().is_some() {
+            let cost = memory.factor_memory::<T, R>(&spin, nparent, transient, storage);
+            let wicks = data.input.wicks.enabled && data.wicks.is_some();
+            let allocation = if wicks {
+                memory.factor_storage(&cost, storage, world)
+            } else {
+                None
+            };
+            let Some((storage, partition)) = allocation else {
+                // Direct evaluation discards the entire plan, including original SD pairs.
+                if rank == 0 {
+                    orbitals.fit = 0;
+                    orbitals.limit = Some(if wicks {
+                        "insufficient memory for spin intermediates".to_owned()
+                    } else {
+                        "Wick intermediates unavailable".to_owned()
+                    });
+                    orbitals.print();
+                }
                 return None;
+            };
+            factor_bytes =
+                usize::try_from(cost.tables).expect("one-body factor byte size overflow");
+            if let Some(partition) = partition {
+                factor_partition = partition;
+            } else {
+                blocks.retain(|block| !matches!(block, OneBodyBlock::Transient(_)));
+                spin.parents.truncate(nparent);
             }
-            let storage = memory.factor_storage::<T, R>(&spin, &blocks, storage, world)?;
             if !matches!(storage, SNOCIStorage::None) {
                 let mut plan = OneBodyStoragePlan::new(cache, rank, iteration, storage);
                 for block in &mut blocks {
                     if let OneBodyBlock::Transient(b) = block {
                         *block = OneBodyBlock::Factorised(build_one_body_factor_tables(
-                            &spin,
-                            data,
-                            &mut plan,
-                            b.target_parent,
-                            b.source_parent,
+                            &spin, data, &mut plan, b,
                         ));
                     }
                 }
             }
         }
 
+        if rank == 0 {
+            orbitals.print();
+        }
         let one_body = Self {
             spin,
             generators,
             blocks,
             nparent,
+            factor_partition,
+            factor_bytes,
             diagonals: (Vec::new(), Vec::new()),
             #[cfg(feature = "gpu")]
             device: None,
@@ -399,56 +451,27 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         fock: &FockData<'_, T>,
         operator: Option<&Self>,
     ) -> usize {
-        let original;
-        let spin = if let Some(operator) = operator {
-            &operator.spin
-        } else {
-            original = SpinFactorisation::new(data);
-            &original
-        };
-        // Count the actual blocks when the operator is available. A low-rank pair can still
-        // need tables if the occupied or virtual transformation was singular.
-        let mut nentries = 0usize;
-        let mut count = |q: usize, p: usize| {
-            let (target, source) = (&spin.parents[q], &spin.parents[p]);
-            let alpha = target
-                .areps
-                .len()
-                .checked_mul(source.areps.len())
-                .expect("alpha one-body factor length overflow");
-            let beta = target
-                .breps
-                .len()
-                .checked_mul(source.breps.len())
-                .expect("beta one-body factor length overflow");
-            let entries = alpha
-                .checked_add(beta)
-                .and_then(|n| n.checked_mul(2))
-                .expect("one-body factor length overflow");
-            nentries = nentries
-                .checked_add(entries)
-                .expect("one-body factor total length overflow");
-        };
-
         if let Some(operator) = operator {
-            for block in &operator.blocks {
-                match block {
-                    OneBodyBlock::Factorised(b) => count(b.target_parent, b.source_parent),
-                    OneBodyBlock::Transient(b) => count(b.target_parent, b.source_parent),
-                    OneBodyBlock::Contracted(_) | OneBodyBlock::Orthogonal(_) => {}
+            return operator.factor_bytes;
+        }
+        // With a stored operator estimate the alternative from the original frames.
+        let spin = SpinFactorisation::new(data);
+        let mut nentries = 0usize;
+        for q in 0..spin.nparents() {
+            for p in 0..spin.nparents() {
+                if (q == p && fock.fock_mocache[q].orthogonal_slater_condon)
+                    || contractible(&spin, (q, p))
+                {
+                    continue;
                 }
-            }
-        } else {
-            // With a stored operator estimate the alternative from the original frames.
-            for q in 0..spin.nparents() {
-                for p in 0..spin.nparents() {
-                    if (q == p && fock.fock_mocache[q].orthogonal_slater_condon)
-                        || contractible(spin, (q, p))
-                    {
-                        continue;
-                    }
-                    count(q, p);
-                }
+                let (ta, tb) = spin.parent_component_counts(q);
+                let (sa, sb) = spin.parent_component_counts(p);
+                nentries = ta
+                    .checked_mul(sa)
+                    .and_then(|a| a.checked_add(tb.checked_mul(sb)?))
+                    .and_then(|n| n.checked_mul(2))
+                    .and_then(|n| nentries.checked_add(n))
+                    .expect("one-body factor total length overflow");
             }
         }
         nentries
@@ -517,7 +540,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     &mut y,
                     lambda,
                     scratch,
-                    (worker, nworker),
+                    self.factor_partition,
                 ),
                 // Contracted parent pairs are applied together below.
                 OneBodyBlock::Contracted(_) => {}
@@ -528,7 +551,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                         data,
                         lambda,
                         scratch,
-                        (worker, nworker),
+                        self.factor_partition,
                     ),
                     OneBodyContraction::BFirst => self.apply_one_body_transient_b_first(
                         block,
@@ -536,7 +559,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                         data,
                         lambda,
                         scratch,
-                        (worker, nworker),
+                        self.factor_partition,
                     ),
                 },
             }
@@ -555,9 +578,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         }
 
         // Source amplitudes of each parent, built once for all its pairs.
-        let sources = self
-            .spin
-            .parents
+        let sources = self.spin.parents[..self.nparent]
             .par_iter()
             .map(|parent| {
                 parent
@@ -569,9 +590,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             .collect::<Vec<_>>();
 
         // Target rows of each parent, built once for all its pairs.
-        let targets = self
-            .spin
-            .parents
+        let targets = self.spin.parents[..self.nparent]
             .par_iter()
             .map(|parent| {
                 parent
@@ -685,9 +704,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         let mut s_diag = vec![zero; ndet];
 
         // Every determinant of every parent, in parent order.
-        let dets = self
-            .spin
-            .parents
+        let dets = self.spin.parents[..self.nparent]
             .iter()
             .flat_map(|parent| parent.entries.iter().map(|e| e.det))
             .collect::<Vec<_>>();
@@ -1022,8 +1039,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
 
         let (worker, nworker) = partition;
 
-        let (lp, gp, target_left) =
-            ordered_parent_pair(&self.spin, block.target_parent, block.source_parent);
+        let (lp, gp, target_left) = block.wick;
 
         let pair = data
             .wicks
@@ -1121,8 +1137,9 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     target.entries_by_b[tb]
                         .par_iter()
                         .with_min_len(DOTCHUNK)
-                        .filter_map(|&det| {
-                            let ta = data.space.spin_string_pair(NOCIIndex(det)).aid.0;
+                        .filter_map(|&k| {
+                            let entry = target.entries[k];
+                            let (det, ta) = (entry.det, entry.a);
                             if ta % nworker != worker {
                                 return None;
                             }
@@ -1191,8 +1208,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
 
         let (worker, nworker) = partition;
 
-        let (lp, gp, target_left) =
-            ordered_parent_pair(&self.spin, block.target_parent, block.source_parent);
+        let (lp, gp, target_left) = block.wick;
 
         let pair = data
             .wicks
@@ -1287,8 +1303,9 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     target.entries_by_a[ta]
                         .par_iter()
                         .with_min_len(DOTCHUNK)
-                        .filter_map(|&det| {
-                            let tb = data.space.spin_string_pair(NOCIIndex(det)).bid.0;
+                        .filter_map(|&k| {
+                            let entry = target.entries[k];
+                            let (det, tb) = (entry.det, entry.b);
                             if tb % nworker != worker {
                                 return None;
                             }
@@ -1324,17 +1341,16 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
 /// - `spin`: Shared determinant-space factorisation.
 /// - `data`: Shared NOCI data containing Wick intermediates.
 /// - `storage_plan`: Selected RAM or disk allocation plan for factor tables.
-/// - `target_parent`: Target parent `Q`.
-/// - `source_parent`: Source parent `P`.
+/// - `block`: Target and source layouts and original Wick pair.
 /// # Returns
 /// - `FactorisedOneBodyBlock<T>`: Cached row-major factor tables for this parent pair.
 fn build_one_body_factor_tables<T: NOCIScalar>(
     spin: &SpinFactorisation,
     data: &NOCIData<'_, T>,
     storage_plan: &mut OneBodyStoragePlan,
-    target_parent: usize,
-    source_parent: usize,
+    block: &TransientOneBodyBlock,
 ) -> FactorisedOneBodyBlock<T> {
+    let (target_parent, source_parent) = (block.target_parent, block.source_parent);
     // Resolve ordered target/source parent topologies and spin-string dimensions.
     let target = &spin.parents[target_parent];
     let source = &spin.parents[source_parent];
@@ -1346,7 +1362,7 @@ fn build_one_body_factor_tables<T: NOCIScalar>(
     let nsb = source.breps.len();
 
     // Map `Q <- P` to the canonical Wick pair and remember whether Q is the left reference.
-    let (lp, gp, target_left) = ordered_parent_pair(spin, target_parent, source_parent);
+    let (lp, gp, target_left) = block.wick;
 
     let pair = data
         .wicks

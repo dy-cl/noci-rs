@@ -9,9 +9,11 @@ mod device;
 pub(super) use device::DeviceGeneratorContractions;
 
 // Standard library imports.
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 // External crate imports.
+use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::topology::Communicator;
 use rayon::prelude::*;
 
@@ -21,10 +23,173 @@ use crate::determinant::{NOCIIndex, NOCISpace};
 use crate::elements::{FockData, NOCIData};
 
 // Parent/sibling imports.
-use super::super::SpinFactorisation;
 use super::super::contracted::{CONTRACTRANK, ContractedPair, contractible};
-use super::OrbitalPairs;
-use super::memory::{OneBodyMemory, unanimous};
+use super::super::{SpinFactorisation, ordered_parent_pair};
+use super::memory::OneBodyMemory;
+use super::{OneBodyBlock, OrbitalPairs, TransientOneBodyBlock};
+
+/// Candidate ranges and the order shared by memory accounting, setup and MPI.
+pub(super) struct GeneratorPairs {
+    /// Candidate indices in the original vector, grouped by selected determinant.
+    ranges: Vec<Range<usize>>,
+    /// Selected determinants belonging to each orbital frame.
+    frames: Vec<Vec<usize>>,
+    /// Source frames requiring local references for each target frame.
+    pairs: Vec<Vec<usize>>,
+    /// Rank and number of ranks sharing the ordered products.
+    partition: (usize, usize),
+}
+
+impl GeneratorPairs {
+    /// Visit the target groups in frame order.
+    /// # Arguments:
+    /// - `self`: Assignment of selected determinants to frames.
+    /// # Returns:
+    /// - Frame and target generator indices.
+    pub(super) fn targets(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.frames
+            .iter()
+            .enumerate()
+            .flat_map(|(q, ts)| ts.iter().map(move |&t| (q, t)))
+    }
+
+    /// Visit this rank's sources in the order used for the memory limit.
+    /// # Arguments:
+    /// - `self`: Assignment of ordered pairs to ranks.
+    /// - `q`: Target orbital frame.
+    /// - `t`: Target generator.
+    /// # Returns:
+    /// - Local source generator indices.
+    pub(super) fn sources(
+        &self,
+        q: usize,
+        t: usize,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let (worker, nworker) = self.partition;
+        self.pairs[q]
+            .iter()
+            .flat_map(|&p| &self.frames[p])
+            .copied()
+            .filter(move |&s| (t * self.ranges.len() + s) % nworker == worker)
+    }
+
+    /// Reuse the original frame when all its groups are needed. Otherwise share
+    /// one compact layout between every Wick product using this subset.
+    /// # Arguments:
+    /// - `self`: Original candidate ranges.
+    /// - `original`: Original frames followed by any compact layouts.
+    /// - `layouts`: Previously constructed subsets.
+    /// - `parent`: Original orbital frame.
+    /// - `subset`: Selected determinants whose candidates participate.
+    /// # Returns:
+    /// - Index of the layout in `original`.
+    fn layout(
+        &self,
+        original: &mut SpinFactorisation,
+        layouts: &mut BTreeMap<Vec<usize>, usize>,
+        parent: usize,
+        subset: Vec<usize>,
+    ) -> usize {
+        if subset.len() == self.frames[parent].len() {
+            return parent;
+        }
+        // Generator indices are unique across frames and every subset is nonempty.
+        *layouts.entry(subset).or_insert_with_key(|groups| {
+            let frame = &original.parents[parent];
+            let compact = frame.factor_subset(groups.iter().flat_map(|&g| {
+                let range = &self.ranges[g];
+                let start = frame.entries.partition_point(|e| e.det < range.start);
+                frame.entries[start..start + range.len()].iter().copied()
+            }));
+            let next = original.nparents();
+            original.parents.push(compact);
+            next
+        })
+    }
+
+    /// Construct the complement of the successful contractions in the original frames.
+    /// # Arguments:
+    /// - `self`: Required ordered pairs and their candidate ranges.
+    /// - `original`: Original strings and any new compact layouts.
+    /// - `rows`: Biorthogonal contractions owned by this rank.
+    /// - `world`: Ranks sharing the operator.
+    /// # Returns:
+    /// - Wick products to apply on the CPU or GPU.
+    fn complement<T: NOCIScalar>(
+        &self,
+        original: &mut SpinFactorisation,
+        rows: &[Vec<ContractedPair<T>>],
+        world: &impl Communicator,
+    ) -> Vec<TransientOneBodyBlock> {
+        let mut fallback = Vec::new();
+        let mut layouts = BTreeMap::new();
+        let mut positions = vec![(0, 0); self.ranges.len()];
+        for (p, sources) in self.frames.iter().enumerate() {
+            for (i, &s) in sources.iter().enumerate() {
+                positions[s] = (p, i);
+            }
+        }
+        for (q, targets) in self.frames.iter().enumerate() {
+            for &p in &self.pairs[q] {
+                let wick = ordered_parent_pair(original, q, p);
+                let source = (p, self.frames[p].as_slice());
+                for (ss, ts) in Self::uncovered(rows, targets, source, &positions, world) {
+                    let target = self.layout(original, &mut layouts, q, ts);
+                    let source = self.layout(original, &mut layouts, p, ss);
+                    fallback.push(TransientOneBodyBlock::new(original, target, source, wick));
+                }
+            }
+        }
+        fallback
+    }
+
+    /// Group targets with identical uncovered sources. Each rectangle can then use
+    /// ordinary spin factorisation without adding any of the biorthogonal terms twice.
+    /// # Arguments:
+    /// - `rows`: Successfully constructed pairs on this rank, grouped by target.
+    /// - `targets`: Target generators in one original frame.
+    /// - `source`: Source frame and its generators.
+    /// - `positions`: Frame and within-frame position of each source generator.
+    /// - `world`: Ranks sharing the product.
+    /// # Returns:
+    /// - Disjoint target groups keyed by the source generators still required.
+    fn uncovered<T: NOCIScalar>(
+        rows: &[Vec<ContractedPair<T>>],
+        targets: &[usize],
+        source: (usize, &[usize]),
+        positions: &[(usize, usize)],
+        world: &impl Communicator,
+    ) -> BTreeMap<Vec<usize>, Vec<usize>> {
+        let (p, sources) = source;
+        let width = sources.len();
+        let mut groups = BTreeMap::<Vec<usize>, Vec<usize>>::new();
+        // Bound the temporary MPI mask even when the number of pairs is large.
+        for chunk in targets.chunks((65536 / width).max(1)) {
+            let mut local = vec![0u8; chunk.len() * width];
+            for (&t, row) in chunk.iter().zip(local.chunks_mut(width)) {
+                for pair in &rows[t] {
+                    let (frame, i) = positions[pair.source_parent];
+                    if frame == p {
+                        row[i] = 1;
+                    }
+                }
+            }
+            let mut covered = vec![0u8; local.len()];
+            world.all_reduce_into(&local[..], &mut covered[..], SystemOperation::max());
+            for (&t, row) in chunk.iter().zip(covered.chunks(width)) {
+                let missing = sources
+                    .iter()
+                    .zip(row)
+                    .filter_map(|(&s, &done)| (done == 0).then_some(s))
+                    .collect::<Vec<_>>();
+                if !missing.is_empty() {
+                    groups.entry(missing).or_default().push(t);
+                }
+            }
+        }
+        groups
+    }
+}
 
 /// Local references for cross-frame blocks that exceed the original contraction rank.
 /// Only the occupations used to describe the replacements change.
@@ -35,8 +200,6 @@ pub(super) struct GeneratorContractions<T: NOCIScalar> {
     pub(super) spin: SpinFactorisation,
     /// Ordered pairs owned by this rank, grouped by target generator.
     pub(super) rows: Vec<Vec<ContractedPair<T>>>,
-    /// Original frame pairs replaced in full, on every rank.
-    pub(super) covered: Vec<Vec<bool>>,
 }
 
 impl<T: NOCIScalar> GeneratorContractions<T> {
@@ -85,23 +248,24 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
     /// # Arguments:
     /// - `data`: Candidate basis in the original frames.
     /// - `fock`: Generalised Fock matrix of the corrected state.
-    /// - `original`: Spin strings in the original frames.
+    /// - `original`: Original spin strings and products to restrict to the uncovered pairs.
     /// - `selected`: Full determinant space and selected indices in promotion order.
     /// - `world`: Ranks sharing the generator pairs.
     /// - `memory`: Remaining host and device memory for the one-body operator.
     /// - `orbitals`: Global count of cross-frame orbital pairs for the solve.
     /// # Returns:
-    /// - The local contraction plan, or `None` when no original frame pair can use it.
-    pub(super) fn new(
+    /// - The local contraction plan, or `None` when no ordered pair can use it.
+    pub(super) fn new<R: NOCIScalar>(
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
-        original: &SpinFactorisation,
+        original: (&mut SpinFactorisation, &mut Vec<OneBodyBlock<T>>),
         selected: (&NOCISpace<T>, &[NOCIIndex]),
         world: &impl Communicator,
         memory: &mut OneBodyMemory,
         orbitals: &mut OrbitalPairs,
     ) -> Option<Self> {
         // Original SD blocks and same-frame Slater–Condon products have their own plans.
+        let (original, blocks) = original;
         let nframe = original.nparents();
         if original
             .parents
@@ -130,30 +294,37 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
 
         let eligible = |q, p| q != p && !contractible(original, (q, p));
         let mut pairs = vec![Vec::new(); nframe];
+        let mut total = 0;
         for (q, targets) in frames.iter().enumerate() {
             for (p, sources) in frames.iter().enumerate() {
                 if !targets.is_empty() && !sources.is_empty() && eligible(q, p) {
                     pairs[q].push(p);
                     // Replace the original ordered pair by its local reference pairs.
+                    total += targets.len() * sources.len();
                     orbitals.total += targets.len() * sources.len() - 1;
                 }
             }
         }
 
-        // The shared candidate layout must fit before even one local pair can be stored.
-        let entries = data.space.len() as u128;
+        let plan = GeneratorPairs {
+            ranges: groups.into_iter().map(|(_, range)| range).collect(),
+            frames,
+            pairs,
+            partition: (world.rank() as usize, world.size() as usize),
+        };
+
+        // A rank that cannot hold the local layout still participates in the reduction.
+        // Its original candidate ranges suffice to identify the outstanding Wick rows.
         let temporary = size_of_val(&data.space.pairs[..]) as u128
             + size_of_val(&data.space.labels[..]) as u128;
-        if let Err(reason) = memory.check(world, temporary, 48 * entries) {
-            orbitals.limit = Some(reason);
-            return None;
-        }
-
+        let minimum = (temporary, 48 * data.space.len() as u128);
         let mut local = NOCISpace::from_parents(parents);
-        for (g, (_, range)) in groups.into_iter().enumerate() {
-            for det in range {
-                let (a, b) = data.space.occupations(NOCIIndex(det));
-                local.push(g, a, b, String::new());
+        if memory.fits(minimum.0, minimum.1) {
+            for (g, range) in plan.ranges.iter().enumerate() {
+                for det in range.clone() {
+                    let (a, b) = data.space.occupations(NOCIIndex(det));
+                    local.push(g, a, b, String::new());
+                }
             }
         }
         let spin =
@@ -161,66 +332,94 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
         let references = local.subset(&[]);
         drop(local);
 
-        // Size exactly the same ordered pairs as this rank will build and apply.
         let local_data = NOCIData::new(data.ao, &references, data.input, data.tol, None);
-        let (worker, nworker) = (world.rank() as usize, world.size() as usize);
-        let owned = |t: usize, s: usize| (t * spin.nparents() + s) % nworker == worker;
-        let mut remaining = *memory;
-        if let Err((fit, reason)) =
-            remaining.reserve_generators(&local_data, &spin, &frames, &pairs, owned, world)
-        {
-            orbitals.fit += fit;
-            orbitals.limit = Some(reason);
-            return None;
+        let budget = memory.reserve_generators(&local_data, &spin, &plan, minimum, world);
+        orbitals.limit = budget.limit.clone();
+        let (mut count, mut remaining) = budget.take((0, 0));
+        let mut chosen = vec![Vec::new(); spin.nparents()];
+        for (q, t) in plan.targets() {
+            if count == 0 {
+                break;
+            }
+            chosen[t].extend(plan.sources(q, t).take(count));
+            count -= chosen[t].len();
         }
+        let mut rows = chosen
+            .into_par_iter()
+            .enumerate()
+            .map(|(t, sources)| {
+                sources
+                    .into_iter()
+                    .filter_map(|s| ContractedPair::new((t, s), &spin, &local_data, Some(fock)))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let requested = data.input.snoci.as_ref().unwrap().factor_tables;
+        let replace =
+            |b: &TransientOneBodyBlock| plan.pairs[b.target_parent].contains(&b.source_parent);
 
-        // Every rank must agree on coverage, including ranks that own no pairs in a block.
-        // A singular pairing beyond the deformation order invalidates the whole frame block.
-        let mut covered = vec![vec![false; nframe]; nframe];
-        let mut rows = (0..spin.nparents()).map(|_| Vec::new()).collect::<Vec<_>>();
-        for (q, targets) in frames.iter().enumerate() {
-            for &p in &pairs[q] {
-                let sources = &frames[p];
-                let block = targets
-                    .par_iter()
-                    .map(|&t| {
-                        let mut row = Vec::new();
-                        for &s in sources {
-                            if owned(t, s) {
-                                row.push(ContractedPair::new(
-                                    (t, s),
-                                    &spin,
-                                    &local_data,
-                                    Some(fock),
-                                )?);
-                            }
-                        }
-                        Some((t, row))
-                    })
-                    .collect::<Option<Vec<_>>>();
+        // First try all affordable pairs. If the remaining Wick product has no worker,
+        // release pairs from the end of the same rows to make room for its buffers.
+        loop {
+            let local = rows.iter().map(Vec::len).sum::<usize>();
+            let mut fit = 0usize;
+            world.all_reduce_into(&local, &mut fit, SystemOperation::sum());
+            if fit == 0 {
+                return None;
+            }
+            if local == 0 {
+                remaining = *memory;
+            }
+            let fallback = if fit == total {
+                Vec::new()
+            } else if data.input.wicks.enabled && data.wicks.is_some() {
+                plan.complement(original, &rows, world)
+            } else {
+                return None;
+            };
 
-                if unanimous(world, block.is_some())
-                    && let Some(block) = block
-                {
-                    covered[q][p] = true;
-                    orbitals.fit += targets.len() * sources.len();
-                    for (t, row) in block {
-                        rows[t].extend(row);
+            let fixed = blocks.iter().filter_map(|block| match block {
+                OneBodyBlock::Transient(b) if !replace(b) => Some(b),
+                _ => None,
+            });
+            let cost = remaining.factor_memory::<T, R>(
+                original,
+                nframe,
+                fixed.chain(&fallback),
+                requested,
+            );
+            if remaining.factor_storage(&cost, requested, world).is_some() {
+                blocks.retain(|block| !matches!(block, OneBodyBlock::Transient(b) if replace(b)));
+                blocks.extend(fallback.into_iter().map(OneBodyBlock::Transient));
+                orbitals.fit += fit;
+                *memory = remaining;
+                return (local != 0).then_some(Self {
+                    references,
+                    spin,
+                    rows,
+                });
+            }
+
+            original.parents.truncate(nframe);
+            let (mut keep, available) = budget.take(cost.work);
+            remaining = available;
+            // A failed transformation occupies a position in the budget but has no
+            // stored pair. Trim by source index so failures cannot shift the cutoff.
+            for (q, t) in plan.targets() {
+                let mut n = 0;
+                for s in plan.sources(q, t).take(keep) {
+                    keep -= 1;
+                    if rows[t].get(n).is_some_and(|pair| pair.source_parent == s) {
+                        n += 1;
                     }
                 }
+                rows[t].truncate(n);
+            }
+            let changed = rows.iter().map(Vec::len).sum::<usize>() < local;
+            if super::memory::unanimous(world, !changed) {
+                return None;
             }
         }
-
-        if !covered.iter().flatten().any(|&v| v) {
-            return None;
-        }
-        *memory = remaining;
-        Some(Self {
-            references,
-            spin,
-            rows,
-            covered,
-        })
     }
 
     /// Accumulate the rank's cross-frame products at the original candidate indices.
