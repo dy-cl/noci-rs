@@ -59,8 +59,13 @@ With `full_m = "none"`, the same memory check runs on CPU and GPU for each
 NOCI-PT2 solve. If a rank cannot store its generator pairs, all ranks use the original
 references. If the requested factor tables would exceed the remaining memory, the
 operator regenerates rows from the Wick intermediates. Even `"none"` needs space
-for the GMRES basis and operator work arrays. The log identifies the limiting memory
-pool and, for MPI runs, the rank.
+for the GMRES basis and operator work arrays.
+
+For a solve with multiple orbital frames, `Biorthogonalised all orbitals` is `true`
+when every required pair uses biorthogonal occupied and virtual orbitals. A `false`
+entry gives the pair count and reason. A count marked `estimated` describes how many
+pairs would fit in memory. SNOCI still uses the original references if the full set
+does not fit.
 
 ## Saving a solve
 

@@ -23,6 +23,7 @@ use crate::elements::{FockData, NOCIData};
 // Parent/sibling imports.
 use super::super::SpinFactorisation;
 use super::super::contracted::{CONTRACTRANK, ContractedPair, contractible};
+use super::OrbitalPairs;
 use super::memory::{OneBodyMemory, unanimous};
 
 /// Local references for cross-frame blocks that exceed the original contraction rank.
@@ -88,6 +89,7 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
     /// - `selected`: Full determinant space and selected indices in promotion order.
     /// - `world`: Ranks sharing the generator pairs.
     /// - `memory`: Remaining host and device memory for the one-body operator.
+    /// - `orbitals`: Global count of cross-frame orbital pairs for the solve.
     /// # Returns:
     /// - The local contraction plan, or `None` when no original frame pair can use it.
     pub(super) fn new(
@@ -97,6 +99,7 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
         selected: (&NOCISpace<T>, &[NOCIIndex]),
         world: &impl Communicator,
         memory: &mut OneBodyMemory,
+        orbitals: &mut OrbitalPairs,
     ) -> Option<Self> {
         // Original SD blocks and same-frame Slater–Condon products have their own plans.
         let nframe = original.nparents();
@@ -114,19 +117,6 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
         // Re-intern each physical occupation relative to its selected generator. The normal
         // spin-string constructor supplies the phases of the new hole and particle order.
         let groups = Self::groups(data, selected)?;
-        // Check the temporary candidate copy before re-interning millions of occupations.
-        let entries = data.space.len() as u128;
-        let temporary = size_of_val(&data.space.pairs[..]) as u128
-            + size_of_val(&data.space.labels[..]) as u128;
-        if !memory.check(
-            world,
-            temporary,
-            48 * entries,
-            "Generator pairs:",
-            "using original frames",
-        ) {
-            return None;
-        }
         let (space, _) = selected;
         let mut frames = vec![Vec::new(); nframe];
         let mut parents = Vec::with_capacity(groups.len());
@@ -136,6 +126,27 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
             (parent.oa, parent.ob) = space.occupations(index);
             parents.push(parent);
             frames[frame].push(g);
+        }
+
+        let eligible = |q, p| q != p && !contractible(original, (q, p));
+        let mut pairs = vec![Vec::new(); nframe];
+        for (q, targets) in frames.iter().enumerate() {
+            for (p, sources) in frames.iter().enumerate() {
+                if !targets.is_empty() && !sources.is_empty() && eligible(q, p) {
+                    pairs[q].push(p);
+                    // Replace the original ordered pair by its local reference pairs.
+                    orbitals.total += targets.len() * sources.len() - 1;
+                }
+            }
+        }
+
+        // The shared candidate layout must fit before even one local pair can be stored.
+        let entries = data.space.len() as u128;
+        let temporary = size_of_val(&data.space.pairs[..]) as u128
+            + size_of_val(&data.space.labels[..]) as u128;
+        if let Err(reason) = memory.check(world, temporary, 48 * entries) {
+            orbitals.limit = Some(reason);
+            return None;
         }
 
         let mut local = NOCISpace::from_parents(parents);
@@ -154,17 +165,12 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
         let local_data = NOCIData::new(data.ao, &references, data.input, data.tol, None);
         let (worker, nworker) = (world.rank() as usize, world.size() as usize);
         let owned = |t: usize, s: usize| (t * spin.nparents() + s) % nworker == worker;
-        let eligible = |q, p| q != p && !contractible(original, (q, p));
-        let mut pairs = vec![Vec::new(); nframe];
-        for (q, targets) in frames.iter().enumerate() {
-            for (p, sources) in frames.iter().enumerate() {
-                if !targets.is_empty() && !sources.is_empty() && eligible(q, p) {
-                    pairs[q].push(p);
-                }
-            }
-        }
         let mut remaining = *memory;
-        if !remaining.reserve_generators(&local_data, &spin, &frames, &pairs, owned, world) {
+        if let Err((fit, reason)) =
+            remaining.reserve_generators(&local_data, &spin, &frames, &pairs, owned, world)
+        {
+            orbitals.fit += fit;
+            orbitals.limit = Some(reason);
             return None;
         }
 
@@ -197,6 +203,7 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
                     && let Some(block) = block
                 {
                     covered[q][p] = true;
+                    orbitals.fit += targets.len() * sources.len();
                     for (t, row) in block {
                         rows[t].extend(row);
                     }

@@ -179,7 +179,7 @@ impl SpinStorage {
         }
     }
 
-    /// Count interpolation points when the bounds straddle the memory limit.
+    /// Count interpolation points per pair when the upper bound exceeds the memory limit.
     /// Use the same orbital ordering, SVD and singular-value cutoff as `ContractionPoint`.
     /// # Arguments:
     /// - `data`: Generator references with the original AO overlap.
@@ -187,26 +187,29 @@ impl SpinStorage {
     /// - `target`: Bra generator.
     /// - `sources`: Ket generators owned by this rank.
     /// # Returns:
-    /// - `u128`: Total points, capped at the supported order for singular pairs.
+    /// - `Vec<u8>`: Points in source order, capped at the supported interpolation order.
     fn points<T: NOCIScalar>(
         data: &NOCIData<'_, T>,
         alpha: bool,
         target: usize,
         sources: impl Iterator<Item = usize>,
-    ) -> u128 {
+    ) -> Vec<u8> {
         let occupied = |g: usize| {
             let p = &data.space.parents()[g];
             let (c, occ) = if alpha { (&p.ca, p.oa) } else { (&p.cb, p.ob) };
             c.select(Axis(1), &occ.ones().collect::<Vec<_>>())
         };
         let bra = occupied(target);
+        if bra.ncols() == 0 {
+            return sources.map(|_| 1).collect();
+        }
         sources
             .map(|s| {
                 let (sv, ..) =
                     SameSpinBuild::perform_ortho_and_svd_and_rotate(&data.ao.s, &bra, &occupied(s));
-                (1 + sv.iter().filter(|&&v| v < SINGULARTOL).count()).min(EPSNODES.len()) as u128
+                (1 + sv.iter().filter(|&&v| v < SINGULARTOL).count()).min(EPSNODES.len()) as u8
             })
-            .sum()
+            .collect()
     }
 
     /// Count host reference products, grouped doubles and orbital transformations.
@@ -358,25 +361,20 @@ impl OneBodyMemory {
         host <= self.host && self.device.is_none_or(|free| device <= free)
     }
 
-    /// Agree on storage before any rank allocates it. Report the limiting pool and
-    /// rank once, in the same columns as the other SNOCI diagnostics.
+    /// Agree on storage before any rank allocates it.
     /// # Arguments:
     /// - `self`: Available storage on this rank.
     /// - `world`: Ranks sharing the operator.
     /// - `host`: Additional host bytes.
     /// - `device`: Additional device bytes.
-    /// - `label`: Name of the affected part of the calculation.
-    /// - `fallback`: Representation used if the proposed allocation is declined.
     /// # Returns:
-    /// - `bool`: Whether the allocation fits on every rank.
+    /// - `Result<(), String>`: Success or the first limiting memory pool and rank.
     pub(super) fn check(
         &self,
         world: &impl Communicator,
         host: u128,
         device: u128,
-        label: &str,
-        fallback: &str,
-    ) -> bool {
+    ) -> Result<(), String> {
         let rank = |short| if short { world.rank() } else { world.size() };
         let local = [
             rank(host > self.host),
@@ -386,19 +384,16 @@ impl OneBodyMemory {
         world.all_reduce_into(&local[..], &mut first[..], SystemOperation::min());
         let limited = first[0].min(first[1]);
         if limited == world.size() {
-            return true;
+            return Ok(());
         }
 
-        if world.rank() == 0 {
-            let pool = if limited == first[0] { "host" } else { "GPU" };
-            let location = if world.size() > 1 {
-                format!(" on rank {limited}")
-            } else {
-                String::new()
-            };
-            println!("  {label:<20}{fallback} (insufficient {pool} memory{location})");
-        }
-        false
+        let pool = if limited == first[0] { "host" } else { "GPU" };
+        let location = if world.size() > 1 {
+            format!(" on rank {limited}")
+        } else {
+            String::new()
+        };
+        Err(format!("insufficient {pool} memory{location}"))
     }
 
     /// Check the local generator products before allocating any pair transformations.
@@ -411,7 +406,7 @@ impl OneBodyMemory {
     /// - `owned`: Distribution of ordered generator pairs.
     /// - `world`: Ranks sharing the product.
     /// # Returns:
-    /// - `bool`: Whether all ranks can keep their generator pairs.
+    /// - Success or the estimated number of pairs that fit across all ranks and the reason.
     pub(super) fn reserve_generators<T: NOCIScalar>(
         &mut self,
         data: &NOCIData<'_, T>,
@@ -420,7 +415,7 @@ impl OneBodyMemory {
         pairs: &[Vec<usize>],
         owned: impl Fn(usize, usize) -> bool + Sync + Copy,
         world: &impl Communicator,
-    ) -> bool {
+    ) -> Result<(), (usize, String)> {
         let parents = data.space.parents();
         let mut host = 0;
         let mut device = 0;
@@ -450,8 +445,7 @@ impl OneBodyMemory {
                 let groups = 2 * size_of::<Vec<usize>>() + 6 * size_of::<usize>();
                 host += (size_of::<StringSlot>() + size_of::<SpinStringData>() + groups) as u128
                     * strings
-                    + 4 * size_of::<FactorEntry>() as u128 * entries
-                    + count * size_of::<ContractedPair<T>>() as u128;
+                    + 4 * size_of::<FactorEntry>() as u128 * entries;
                 device += layout_bytes_device(p);
                 // Reserve ten doubles-sized arrays for the overlapping amplitude
                 // transformations and same-spin products of a worker.
@@ -466,48 +460,66 @@ impl OneBodyMemory {
         host += scratch * rayon::current_num_threads().min(spin.nparents()) as u128;
         device += scratch;
 
-        // Most decisions require no SVD. Bound each spin between one point and the
-        // maximum interpolation order. Only resolve the actual multiplicities near the limit.
-        let estimate = |bound: Option<u128>| {
-            rows.par_iter()
-                .map(|&(q, t, ref spins, count)| {
-                    let mut ram = 0;
-                    let mut vram = 0;
-                    for (i, shape) in spins.iter().enumerate() {
-                        let points = if let Some(m) = bound {
-                            count * m
-                        } else {
-                            SpinStorage::points(data, i == 0, t, sources(q, t))
-                        };
-                        ram += shape.storage_bytes::<T>(count, points);
-                        vram += shape.storage_bytes_device::<T>(count, points);
-                    }
-                    (ram, vram)
-                })
-                .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+        // When the upper bound fits, the count needs no SVD. Both backends use
+        // the same ordered pairs and interpolation multiplicities.
+        let cost = |spins: &[SpinStorage; 2], count: u128, points: [u128; 2]| {
+            let mut ram = count * size_of::<ContractedPair<T>>() as u128;
+            let mut vram = 0;
+            for (shape, n) in spins.iter().zip(points) {
+                ram += shape.storage_bytes::<T>(count, n);
+                vram += shape.storage_bytes_device::<T>(count, n);
+            }
+            (ram, vram)
         };
+        let (mut ram, mut vram) = (host, device);
+        let mut fit = 0usize;
+        for (_, _, spins, count) in &rows {
+            let (h, d) = cost(spins, *count, [*count * EPSNODES.len() as u128; 2]);
+            ram += h;
+            vram += d;
+            fit += *count as usize;
+        }
 
-        let (mut ram, mut vram) = estimate(Some(EPSNODES.len() as u128));
-        if !self.fits(host + ram, device + vram) {
-            (ram, vram) = estimate(Some(1));
-            if self.fits(host + ram, device + vram) {
-                (ram, vram) = estimate(None);
+        // For a tight budget count a prefix in target/source order on each rank.
+        // Limit the temporary point counts to one row per worker. Stop on the first
+        // pair that exceeds either budget, without constructing any pair matrices.
+        if !self.fits(ram, vram) {
+            (ram, vram) = (host, device);
+            fit = 0;
+            'budget: for chunk in rows.chunks(rayon::current_num_threads()) {
+                if !self.fits(ram, vram) {
+                    break;
+                }
+                let points = chunk
+                    .par_iter()
+                    .map(|&(q, t, _, _)| {
+                        [true, false]
+                            .map(|alpha| SpinStorage::points(data, alpha, t, sources(q, t)))
+                    })
+                    .collect::<Vec<_>>();
+                for ((_, _, spins, _), [alpha, beta]) in chunk.iter().zip(points) {
+                    for (a, b) in alpha.into_iter().zip(beta) {
+                        let (h, d) = cost(spins, 1, [a as u128, b as u128]);
+                        ram += h;
+                        vram += d;
+                        if !self.fits(ram, vram) {
+                            break 'budget;
+                        }
+                        fit += 1;
+                    }
+                }
             }
         }
-        if !self.check(
-            world,
-            host + ram,
-            device + vram,
-            "Generator pairs:",
-            "using original frames",
-        ) {
-            return false;
+        if let Err(reason) = self.check(world, ram, vram) {
+            let mut total = 0usize;
+            world.all_reduce_into(&fit, &mut total, SystemOperation::sum());
+            return Err((total, reason));
         }
-        self.host -= host + ram;
+        self.host -= ram;
         if let Some(free) = self.device.as_mut() {
-            *free -= device + vram;
+            *free -= vram;
         }
-        true
+        Ok(())
     }
 
     /// Check the first contraction buffers and then the optional persistent factor tables.
@@ -554,9 +566,7 @@ impl OneBodyMemory {
 
         let host = if self.device.is_some() { 0 } else { scratch };
         let device = scratch + indices;
-        if !self.check(world, host, device, "One-body product:", "direct") {
-            return None;
-        }
+        self.check(world, host, device).ok()?;
         if matches!(requested, SNOCIStorage::None) {
             return Some(requested);
         }
@@ -566,13 +576,10 @@ impl OneBodyMemory {
             0
         };
         let upload = if self.device.is_some() { staging } else { 0 };
-        if self.check(
-            world,
-            host + stored + upload,
-            device + tables,
-            "Factor tables:",
-            "regenerating rows",
-        ) {
+        if self
+            .check(world, host + stored + upload, device + tables)
+            .is_ok()
+        {
             Some(requested)
         } else {
             Some(SNOCIStorage::None)
