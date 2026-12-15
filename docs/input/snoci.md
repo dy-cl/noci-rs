@@ -49,7 +49,7 @@ snoci = {
 | `full_m` | string | `"none"` | Store the full candidate–candidate operator ${}^{xJ,wI}M^{(k)}$: `"none"`, `"ram"` or `"disk"`. With `"none"`, products are formed on demand, in contraction form or from the factorised tables; without Wick intermediates this requires every pair of different references to be in contraction form. |
 | `factor_tables` | string | `"ram"` | Storage of the spin-factorised one-body tables used when `full_m = "none"`: `"none"`, `"ram"` or `"disk"`. Pairs of references, the same one or two different ones, whose candidates have at most two replacements are applied in contraction form and need no tables, so the tables matter only for higher excitation orders. |
 | `gmres.max_iter` | integer | `100` | Maximum cumulative GMRES iterations per solve, including restored iterations. |
-| `gmres.restart` | integer | `200` | GMRES restart dimension. |
+| `gmres.restart` | integer | `200` | Total Krylov dimension. [GMRES-DR](../methods/selected.md#deflated-restarting) retains up to one quarter of these directions, capped at 24, after an unconverged full cycle. |
 | `gmres.res_tol` | number | `1e-8` | GMRES residual RMS tolerance. |
 
 Disk files for `full_m` and `factor_tables` are written to [`wicks.cachedir`](wicks.md). SNOCI

@@ -15,13 +15,14 @@ use std::sync::Arc;
 // External crate imports.
 use cudarc::driver::{CudaSlice, CudaStream, CudaView};
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use ndarray::Array2;
 
 // Crate-root imports.
 use crate::NOCIScalar;
 use crate::gpu::{Blas, Device, DeviceComplex, download, upload};
 
 // Parent/sibling imports.
-use super::{ArnoldiRows, KrylovSpace, RestartSpace};
+use super::{ArnoldiRows, CHUNK, KrylovSpace, RestartSpace};
 
 /// GMRES vectors of scalar `R` on a GPU.
 pub(crate) struct DeviceKrylov<R: NOCIScalar> {
@@ -211,6 +212,41 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
 }
 
 impl<R: NOCIScalar> RestartSpace<R> for DeviceKrylov<R> {
+    fn rotate(
+        &self,
+        q: &mut Self::Basis,
+        change: &Array2<R>,
+    ) {
+        // cuBLAS sees the local column-major Q as row-major Q^T. Rotate each strip
+        // into a small temporary before replacing its leading columns in place.
+        let (m, k) = change.dim();
+        let p = self.upload(&change.t().iter().copied().collect::<Vec<_>>());
+        let tile = (16 * CHUNK).min(q.n);
+        let mut block = self.zeros(tile * k);
+        for start in (0..q.n).step_by(tile) {
+            let size = tile.min(q.n - start);
+            self.blas.gemm(
+                (false, false),
+                (k, size, m),
+                (m, q.n, tile),
+                (&p, &q.q.slice(start..)),
+                (R::from_real(1.), R::from_real(0.)),
+                (1, [0; 3]),
+                &mut block,
+            );
+            for i in 0..k {
+                let pos = i * q.n + start;
+                self.stream
+                    .memcpy_dtod(
+                        &block.slice(i * tile..i * tile + size),
+                        &mut q.q.slice_mut(pos..pos + size),
+                    )
+                    .expect("failed to rotate an Arnoldi column");
+            }
+        }
+        q.count = k;
+    }
+
     fn rows(
         &self,
         n: usize,

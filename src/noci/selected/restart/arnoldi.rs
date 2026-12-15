@@ -19,6 +19,8 @@ use crate::maths::gmres::{ArnoldiCycle, RestartSpace, interval};
 pub(super) struct Pending {
     /// Columns of the reduced problem already built.
     pub(super) k: usize,
+    /// Columns carried over from the previous cycle. They cost no fresh operator applications.
+    pub(super) retained: usize,
     /// Rank groups in the saved file.
     ranks: usize,
     /// True residual RMS at the start of the interrupted cycle.
@@ -78,6 +80,15 @@ where
                 .with_data(&cycle.cs[..k])
                 .create("cosines")?;
             group.new_dataset_builder().with_data(&sn).create("sines")?;
+            if cycle.retained() != 0 {
+                let n = cycle.leading.nrows();
+                let leading =
+                    Array3::from_shape_fn((n, n, 2), |(i, j, l)| pair(cycle.leading[[i, j]])[l]);
+                group
+                    .new_dataset_builder()
+                    .with_data(&leading)
+                    .create("leading")?;
+            }
         }
 
         let rows = interval(n, rank, ranks);
@@ -124,7 +135,26 @@ impl Pending {
         let group = file.group("rank_0/arnoldi")?;
         let k = group.dataset("cosines")?.size();
         let (total, rms) = progress;
-        if k == 0 || k > total || k > opts.gmres.restart || total >= opts.gmres.max_iter {
+        let retained = if group.link_exists("leading") {
+            let dims = group.dataset("leading")?.shape();
+            if dims.len() != 3
+                || dims[0] < 2
+                || dims[0] != dims[1]
+                || dims[2] != 2
+                || dims[0] - 1 > k
+            {
+                return Err("Invalid saved GMRES-DR leading block".into());
+            }
+            dims[0] - 1
+        } else {
+            0
+        };
+        if k == 0
+            || k - retained > total
+            || k > opts.gmres.restart
+            || retained >= opts.gmres.restart
+            || total >= opts.gmres.max_iter
+        {
             return Err(format!("Saved {k} Arnoldi steps at iteration {total}. Set gmres.restart >= {k} and gmres.max_iter > {total}").into());
         }
         if group.dataset("preconditioner")?.read_raw::<u8>()?
@@ -134,6 +164,7 @@ impl Pending {
         }
         Ok(Some(Self {
             k,
+            retained,
             ranks,
             rms,
             phase: Complex64::new(1., 0.),
@@ -186,6 +217,16 @@ impl Pending {
                 .all(|v| v.is_finite())
         {
             return Err("Invalid saved Arnoldi least-squares problem".into());
+        }
+        if self.retained > 0 {
+            let left = group.dataset("leading")?.read::<f64, ndarray::Ix3>()?;
+            if !left.iter().all(|x| x.is_finite()) {
+                return Err("Nonfinite GMRES-DR rotation".into());
+            }
+            let n = self.retained + 1;
+            cycle.leading = Array2::from_shape_fn((n, n), |(i, j)| {
+                R::from_complex(Complex64::new(left[[i, j, 0]], left[[i, j, 1]]))
+            });
         }
         for i in 0..=k {
             cycle.g[i] = R::from_complex(Complex64::new(g[[i, 0]], g[[i, 1]]));

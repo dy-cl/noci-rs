@@ -23,7 +23,7 @@ use crate::elements::{
 use crate::input::{SNOCIPreconditioner, SNOCIStorage, StateType};
 #[cfg(feature = "gpu")]
 use crate::maths::gmres::{ArnoldiRows, DeviceKrylov, KrylovSpace};
-use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, gmres_with_restart};
+use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, deflate, gmres_with_restart};
 use crate::maths::{adjoint, general_evp};
 use crate::mpiutils::{broadcast, broadcast_array1};
 use crate::noci::{OneBodyFactorisation, OneBodyScratch, build_noci_hs};
@@ -564,6 +564,7 @@ fn solve_pt2_state<T, R, C>(
                     g.res_tol,
                     print,
                     start,
+                    |cycle, r| deflate(space, cycle, r, world),
                     |n, k, rms, x, stage| {
                         iteration.checkpoint(world, space, (n, k, rms), stage, || space.download(x))
                     },
@@ -631,6 +632,7 @@ fn solve_pt2_state<T, R, C>(
                         g.res_tol,
                         print,
                         start,
+                        |cycle, r| deflate(&HostKrylov, cycle, r, world),
                         |n, k, rms, x, stage| {
                             iteration.checkpoint(world, &HostKrylov, (n, k, rms), stage, || {
                                 x.as_slice().unwrap()

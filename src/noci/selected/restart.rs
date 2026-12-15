@@ -1,5 +1,5 @@
 // noci/selected/restart.rs
-//! Recover selected NOCI at a GMRES cycle boundary. The selected determinants regenerate the
+//! Recover selected NOCI during or between GMRES cycles. The selected determinants regenerate the
 //! native pool. Its ordered indices key the PT2 amplitudes in the same way as QMC populations.
 
 mod arnoldi;
@@ -237,7 +237,7 @@ impl Restart {
         let mut iterations = iterations;
         if let Some(saved) = &pending {
             // The amplitude vector is the one at the start of this cycle.
-            iterations[active] -= saved.k;
+            iterations[active] -= saved.k - saved.retained;
         }
         let coeffs = (0..roots.len())
             .map(|j| Ok(unpack(&c.read_slice_2d::<f64, _>(s![j, .., ..])?)))
@@ -363,6 +363,7 @@ impl<T: NOCIScalar + Into<Complex64>> Iteration<'_, T> {
         let nranks = world.size() as usize;
         let n = self.candidates.len();
         let active = self.results.len();
+        let boundary = matches!(stage, GMRESStage::Boundary(_));
         let partial = match stage {
             GMRESStage::Start(cycle) => {
                 if self.history.solves.is_empty()
@@ -376,17 +377,17 @@ impl<T: NOCIScalar + Into<Complex64>> Iteration<'_, T> {
                         println!(
                             "  Restored {} Arnoldi vectors through GMRES iteration {}.",
                             saved.k + 1,
-                            steps + saved.k
+                            steps + saved.k - saved.retained
                         );
                     }
                 }
                 return false;
             }
             GMRESStage::Step(cycle) => {
-                steps += cycle.kfinal;
+                steps += cycle.kfinal - cycle.retained();
                 Some(cycle)
             }
-            GMRESStage::Boundary => {
+            GMRESStage::Boundary(carried) => {
                 if self.history.solves.is_empty() {
                     // The initial guess can already pass a relaxed tolerance.
                     self.history.pending = None;
@@ -396,7 +397,7 @@ impl<T: NOCIScalar + Into<Complex64>> Iteration<'_, T> {
                 } else {
                     self.cycles[active] = cycles;
                 }
-                None
+                carried
             }
         };
 
@@ -412,16 +413,10 @@ impl<T: NOCIScalar + Into<Complex64>> Iteration<'_, T> {
         }
         let stop = stop_requested(rank, nranks, world);
         let due = write.write_restart_interval.is_some_and(|every| {
-            limit || (partial.is_none() && (converged || cycles.is_multiple_of(every)))
+            limit || (boundary && (converged || cycles.is_multiple_of(every)))
         });
-        if !due && !stop {
-            if limit && write.read_restart.is_some() {
-                if rank == 0 {
-                    println!("GMRES reached max_iter. Increase snoci.gmres.max_iter to resume.");
-                }
-                self.stopped = true;
-            }
-            return self.stopped;
+        if !(stop || due || limit && write.read_restart.is_some()) {
+            return false;
         }
 
         let path = write.write_restart.as_deref().unwrap_or("RESTART.H5");
