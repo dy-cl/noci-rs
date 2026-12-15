@@ -470,7 +470,7 @@ impl<T: NOCIScalar + Into<Complex64>> Iteration<'_, T> {
                     "GMRES reached max_iter, wrote {path}. Increase snoci.gmres.max_iter to resume."
                 );
             } else {
-                println!("  Wrote SNOCI restart {path} at GMRES iteration {steps}.");
+                println!("  Checkpoint:         {path}");
             }
         }
         broadcast(world, &mut error);
