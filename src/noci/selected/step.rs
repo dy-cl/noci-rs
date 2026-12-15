@@ -568,7 +568,7 @@ where
         let ept2 = scalar_real(ama + av + va);
 
         // Minimise the unshifted Hylleraas functional over complex multiples of the response.
-        // The imaginary shift drops out of `\operatorname{Re}(a^\dagger M(\epsilon) a)`.
+        // The imaginary shift drops out of `\mathrm{Re}(a^\dagger M(\epsilon) a)`.
         let curvature = scalar_real(ama);
         let delta_hyl = (curvature > 0.0 && curvature.is_finite())
             .then(|| av.abs().powi(2) / curvature)

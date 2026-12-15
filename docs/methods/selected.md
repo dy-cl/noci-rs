@@ -119,7 +119,7 @@ $$
 and the energy is the real part of the Hylleraas functional,
 
 $$
-E_\text{PT2}^{(k)}(\epsilon) = \operatorname{Re}\Big[
+E_\text{PT2}^{(k)}(\epsilon) = \mathrm{Re}\Big[
 \sum_{xJ,wI}a_{xJ}^{(k)*}(\epsilon)\,{}^{xJ,wI}M^{(k)}(\epsilon)\,a_{wI}^{(k)}(\epsilon)
 + \sum_{xJ}a_{xJ}^{(k)*}(\epsilon)\,{}^{xJ}V^{(k)}
 + \sum_{xJ}{}^{xJ}V^{(k)*}a_{xJ}^{(k)}(\epsilon)\Big],
@@ -135,7 +135,7 @@ unshifted Hylleraas functional along the computed response $a = a(\epsilon)$. At
 iteration, write
 
 $$
-D = \operatorname{Re}\big[a^\dagger M(\epsilon)a\big] = a^\dagger M(0)a,
+D = \mathrm{Re}\big[a^\dagger M(\epsilon)a\big] = a^\dagger M(0)a,
 \qquad z = a^\dagger V.
 $$
 
@@ -143,7 +143,7 @@ The shift contributes only an imaginary term because $a^\dagger S a$ is real. Fo
 and a complex scalar $c$, completing the square gives
 
 $$
-J(ca) = D|c|^2 + 2\operatorname{Re}(c^*z)
+J(ca) = D|c|^2 + 2\mathrm{Re}(c^*z)
       = D\left|c+\frac{z}{D}\right|^2 - \frac{|z|^2}{D},
 \qquad
 \Delta_{\text{Hyl}} = -\min_c J(ca) = \frac{|z|^2}{D}.
