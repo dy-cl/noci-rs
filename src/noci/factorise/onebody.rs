@@ -191,14 +191,16 @@ struct OrthogonalOneBodyBlock<T: NOCIScalar> {
 }
 
 /// Reusable dense one-body contraction buffers.
-pub(crate) struct OneBodyScratch<T: NOCIScalar> {
+pub(crate) struct OneBodyScratch<T: NOCIScalar, R: NOCIScalar> {
     /// Temporary `T^F_{\bar a b}` or `U^F_{a\bar b}` table.
-    first_f: Vec<T>,
+    first_f: Vec<R>,
     /// Temporary `T^S_{\bar a b}` or `U^S_{a\bar b}` table.
-    first_s: Vec<T>,
+    first_s: Vec<R>,
     /// First-contraction buffers on the GPU when the factorisation is resident there.
     #[cfg(feature = "gpu")]
-    pub(crate) device: Option<DeviceOneBodyScratch<T>>,
+    pub(crate) device: Option<DeviceOneBodyScratch<T, R>>,
+    #[cfg(not(feature = "gpu"))]
+    chemistry: std::marker::PhantomData<T>,
 }
 
 /// Dense one-body contraction order for one parent pair.
@@ -422,11 +424,13 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// # Arguments:
     /// - `self`: Cached one-body factorisation.
     /// # Returns:
-    /// - `OneBodyScratch<R>`: Empty reusable contraction buffers.
+    /// - `OneBodyScratch<T,R>`: Empty reusable contraction buffers.
     /// # Panics
     /// - If the GPU buffers cannot be allocated.
-    pub(crate) fn scratch<R: NOCIScalar>(&self) -> OneBodyScratch<R> {
+    pub(crate) fn scratch<R: NOCIScalar>(&self) -> OneBodyScratch<T, R> {
         OneBodyScratch {
+            #[cfg(not(feature = "gpu"))]
+            chemistry: std::marker::PhantomData,
             first_f: Vec::new(),
             first_s: Vec::new(),
             #[cfg(feature = "gpu")]
@@ -496,7 +500,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         x: &Array1<R>,
         data: &NOCIData<'_, T>,
         lambda: R,
-        scratch: &mut OneBodyScratch<R>,
+        scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) -> Array1<R>
     where
@@ -757,7 +761,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         x: &[R],
         y: &mut [R],
         lambda: R,
-        scratch: &mut OneBodyScratch<R>,
+        scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) where
         R: NOCIScalar + From<T>,
@@ -845,7 +849,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         x: &[R],
         y: &mut [R],
         lambda: R,
-        scratch: &mut OneBodyScratch<R>,
+        scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) where
         R: NOCIScalar + From<T>,
@@ -931,7 +935,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         x: &[R],
         y: &mut [R],
         lambda: R,
-        scratch: &mut OneBodyScratch<R>,
+        scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) where
         R: NOCIScalar + From<T>,
@@ -1019,7 +1023,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         vectors: (&[R], &mut [R]),
         data: &NOCIData<'_, T>,
         lambda: R,
-        scratch: &mut OneBodyScratch<R>,
+        scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) where
         R: NOCIScalar + From<T>,
@@ -1188,7 +1192,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         vectors: (&[R], &mut [R]),
         data: &NOCIData<'_, T>,
         lambda: R,
-        scratch: &mut OneBodyScratch<R>,
+        scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) where
         R: NOCIScalar + From<T>,

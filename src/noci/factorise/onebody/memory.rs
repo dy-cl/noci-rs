@@ -18,10 +18,13 @@ use crate::elements::NOCIData;
 use crate::elements::nonorthogonalwicks::{SINGULARTOL, SameSpinBuild};
 #[cfg(feature = "gpu")]
 use crate::gpu::Device;
+use crate::hash::FastMap;
 use crate::input::SNOCIStorage;
 
 // Parent/sibling imports.
 use super::super::contracted::{ContractedPair, ContractionPoint, EPSNODES};
+#[cfg(feature = "gpu")]
+use super::super::contracted::{ContractionSize, STAGING};
 use super::super::{FactorEntry, ParentSpinSpace, SpinFactorisation, StringSlot};
 use super::generators::GeneratorPairs;
 use super::{OneBodyBlock, OneBodyContraction, TransientOneBodyBlock};
@@ -201,14 +204,17 @@ fn available_memory_device(node: &impl Communicator) -> Option<(u128, usize)> {
     Some(((bytes / sharers) as u128, sms))
 }
 
-/// Count both views of each determinant, slots, single columns and index sentinels.
+/// The device pair record has eleven layout indices, two point offsets and a reference offset.
+const DEVICE_PAIR_BYTES: u128 = 14 * size_of::<u64>() as u128;
+
+/// Count the determinant entries, spin slots, single rows and empty-array sentinels.
 /// # Arguments:
 /// - `parent`: Original or local reference sharing its indices across pairs.
 /// # Returns:
 /// - `u128`: Device bytes for the shared contraction layout.
 fn layout_bytes_device(parent: &ParentSpinSpace) -> u128 {
     let strings = (parent.aslots.len() + parent.bslots.len()) as u128;
-    8 * (6 * parent.entries.len() as u128 + 9 * strings + 27)
+    8 * (3 * parent.entries.len() as u128 + 8 * strings + 3)
 }
 
 impl SpinStorage {
@@ -267,7 +273,14 @@ impl SpinStorage {
             .collect()
     }
 
-    /// Count host reference products, grouped doubles and orbital transformations.
+    /// Count the triples grouped by occupied pair once per target spin, allowing
+    /// for growth of the inner vectors.
+    fn indices(&self) -> u128 {
+        self.holes * size_of::<Vec<(usize, usize, usize)>>() as u128
+            + (2 * self.doubles + 3 * self.holes) * size_of::<(usize, usize, usize)>() as u128
+    }
+
+    /// Count host reference products and orbital transformations.
     /// # Arguments:
     /// - `self`: Target dimensions.
     /// - `pairs`: Number of source generators owned by this rank.
@@ -281,11 +294,8 @@ impl SpinStorage {
     ) -> u128 {
         let scalar = size_of::<T>() as u128;
         let n = self.o + self.v;
-        // A Vec of triples per hole pair, allowing for growth of the inner vectors.
-        let indices = self.holes * size_of::<Vec<(usize, usize, usize)>>() as u128
-            + (2 * self.doubles + 3 * self.holes) * size_of::<(usize, usize, usize)>() as u128;
         // G, alpha, beta and Q together have n^2 entries, as does the transformed Fock matrix.
-        pairs * (2 * scalar * self.strings + indices)
+        pairs * 2 * scalar * self.strings
             + points * (size_of::<ContractionPoint<T>>() as u128 + 2 * scalar * n * n)
     }
 
@@ -303,10 +313,9 @@ impl SpinStorage {
     ) -> u128 {
         let scalar = size_of::<T>() as u128;
         let n = self.o + self.v;
-        let indices = (4 * self.doubles + 2 * self.holes + 3) * size_of::<u64>() as u128;
-        // The device also retains the packed hole-pair products for cuBLAS.
-        let packed = 2 * self.holes * (self.holes + self.o * self.v);
-        pairs * (7 * scalar * self.strings + indices) + points * scalar * (2 * n * n + packed)
+        // Only F and S at the reference are pair-specific. The occupied products
+        // are expanded in the workspace, never stored for all pairs.
+        pairs * 2 * scalar * self.strings + points * scalar * (2 * n * n + self.o * self.v + 2)
     }
 }
 
@@ -360,6 +369,8 @@ impl OneBodyMemory {
             // Compressed same-frame rows are replicated. Upload one block at a time.
             let mut staging = 0;
             let mut layouts = vec![false; spin.nparents()];
+            #[cfg(feature = "gpu")]
+            let mut size = ContractionSize::default();
             for block in blocks {
                 if let OneBodyBlock::Orthogonal(b) = block {
                     let scalar = size_of::<T>() as u128;
@@ -382,15 +393,32 @@ impl OneBodyMemory {
                     let (na, nb) = pair.point_counts();
                     *bytes = bytes.saturating_sub(
                         alpha.storage_bytes_device::<T>(1, na as u128)
-                            + beta.storage_bytes_device::<T>(1, nb as u128),
+                            + beta.storage_bytes_device::<T>(1, nb as u128)
+                            + DEVICE_PAIR_BYTES,
                     );
                     layouts[t] = true;
                     layouts[pair.source_parent] = true;
                 }
             }
-            for (p, upload) in spin.parents.iter().zip(layouts) {
+            for ((p, parent), upload) in spin.parents.iter().zip(data.space.parents()).zip(layouts)
+            {
                 if upload {
                     *bytes = bytes.saturating_sub(layout_bytes_device(p));
+                    #[cfg(feature = "gpu")]
+                    for (occ, slots) in [(parent.oa, &p.aslots), (parent.ob, &p.bslots)] {
+                        let o = occ.count_ones() as usize;
+                        size.include(o, parent.ca.ncols() - o, slots);
+                    }
+                    #[cfg(not(feature = "gpu"))]
+                    let _ = parent;
+                }
+            }
+            #[cfg(feature = "gpu")]
+            {
+                let (_, work) = size.capacity::<T>(1);
+                *bytes = bytes.saturating_sub(work);
+                if work != 0 {
+                    staging = staging.max(5 * STAGING as u128);
                 }
             }
             host = host.saturating_sub(staging);
@@ -478,6 +506,8 @@ impl OneBodyMemory {
         let mut host = 0;
         let mut device = 0;
         let mut scratch = 0;
+        #[cfg(feature = "gpu")]
+        let mut size = ContractionSize::default();
         // The local spin layouts are shared by all pairs of a generator. The host
         // stores entries in both spin orders and gathers one amplitude for each entry.
         let mut rows = Vec::with_capacity(spin.nparents());
@@ -499,7 +529,12 @@ impl OneBodyMemory {
             device += layout_bytes_device(p);
             // Reserve ten doubles-sized arrays for the overlapping amplitude
             // transformations and same-spin products of a worker.
+            #[cfg(feature = "gpu")]
+            for (shape, slots) in spins.iter().zip([&p.aslots, &p.bslots]) {
+                size.include(shape.o as usize, shape.v as usize, slots);
+            }
             for shape in &spins {
+                host += shape.indices();
                 let ov = shape.o * shape.v;
                 scratch = scratch.max(10 * ov * ov * size_of::<T>() as u128);
             }
@@ -507,13 +542,18 @@ impl OneBodyMemory {
         }
         // Target rows run concurrently on the host and sequentially on one CUDA stream.
         host += scratch * rayon::current_num_threads().min(spin.nparents()) as u128;
-        device += scratch;
+        #[cfg(feature = "gpu")]
+        if self.device.is_some() {
+            host += 5 * STAGING as u128;
+            device += size.capacity::<T>(spin.nparents()).1;
+        }
 
         // When the upper bound fits, the count needs no SVD. Both backends use
         // the same ordered pairs and interpolation multiplicities.
         let cost = |spins: &[SpinStorage; 2], count: u128, points: [u128; 2]| {
-            let mut ram = count * size_of::<ContractedPair<T>>() as u128;
-            let mut vram = 0;
+            // Reserve space for the two cache keys, source lists and batch descriptors.
+            let mut ram = count * (size_of::<ContractedPair<T>>() as u128 + 512);
+            let mut vram = count * DEVICE_PAIR_BYTES;
             for (shape, n) in spins.iter().zip(points) {
                 ram += shape.storage_bytes::<T>(count, n);
                 vram += shape.storage_bytes_device::<T>(count, n);
@@ -553,6 +593,7 @@ impl OneBodyMemory {
         // Retain cumulative costs only up to the first pair that cannot fit. The
         // remaining memory for any shorter prefix is then available without a new SVD.
         let mut prefix = vec![(0, 0)];
+        let mut seen = FastMap::default();
         (ram, vram) = (0, 0);
         'budget: for chunk in rows.chunks(rayon::current_num_threads()) {
             let points = chunk
@@ -562,9 +603,19 @@ impl OneBodyMemory {
                         .map(|alpha| SpinStorage::points(data, alpha, t, plan.sources(q, t)))
                 })
                 .collect::<Vec<_>>();
-            for ((_, _, spins, _), [alpha, beta]) in chunk.iter().zip(points) {
-                for (a, b) in alpha.into_iter().zip(beta) {
-                    let (h, d) = cost(spins, 1, [a as u128, b as u128]);
+            for (&(q, t, ref spins, _), [alpha, beta]) in chunk.iter().zip(points) {
+                for ((a, b), s) in alpha.into_iter().zip(beta).zip(plan.sources(q, t)) {
+                    // Charge a shared transformation at its first use, so every
+                    // shorter prefix still includes all the points it needs.
+                    let nodes = [0, 1].map(|k| {
+                        let key = [k, plan.ids[t][k], plan.ids[s][k]];
+                        if seen.insert(key, ()).is_none() {
+                            [a, b][k] as u128
+                        } else {
+                            0
+                        }
+                    });
+                    let (h, d) = cost(spins, 1, nodes);
                     ram += h;
                     vram += d;
                     if !base.fits(ram, vram) {

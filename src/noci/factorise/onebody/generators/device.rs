@@ -11,13 +11,15 @@ use cudarc::driver::{CudaSlice, CudaStream, DriverError};
 use crate::NOCIScalar;
 
 // Parent/sibling imports.
-use super::super::super::contracted::{DeviceContractedKernels, DeviceContractedPair};
+use super::super::super::contracted::{
+    DeviceContractedKernels, DeviceContractedPairs, DeviceContractedScratch,
+};
 use super::GeneratorContractions;
 
 /// The same target rows and ordered source pairs as `GeneratorContractions` on this rank.
 pub(in crate::noci::factorise::onebody) struct DeviceGeneratorContractions<T: NOCIScalar> {
     /// Pair data on the GPU, sharing the string layout of each generator.
-    rows: Vec<Vec<DeviceContractedPair<T>>>,
+    pairs: DeviceContractedPairs<T>,
 }
 
 impl<T: NOCIScalar> DeviceGeneratorContractions<T> {
@@ -31,29 +33,29 @@ impl<T: NOCIScalar> DeviceGeneratorContractions<T> {
         stream: &Arc<CudaStream>,
         host: &GeneratorContractions<T>,
     ) -> Result<Self, DriverError> {
-        // Generator indices are independent of the original frame indices.
-        let mut layouts = vec![None; host.spin.nparents()];
-        let mut rows = Vec::with_capacity(host.rows.len());
-        for row in &host.rows {
-            let mut pairs = Vec::with_capacity(row.len());
-            for pair in row {
-                let ket = &host.references.parents()[pair.source_parent];
-                let dims = (
-                    ket.ca.ncols(),
-                    ket.oa.count_ones() as usize,
-                    ket.ob.count_ones() as usize,
-                );
-                pairs.push(DeviceContractedPair::new(
-                    stream,
-                    pair,
-                    &host.spin,
-                    &mut layouts,
-                    dims,
-                )?);
-            }
-            rows.push(pairs);
+        // Transpose the host traversal. Targets for one ket are disjoint,
+        // and sources still reach each target in the original frame order.
+        let mut groups = vec![Vec::new(); host.spin.nparents()];
+        for pair in host.rows.iter().flatten() {
+            groups[pair.source_parent].push(pair);
         }
-        Ok(Self { rows })
+        let groups = host
+            .order
+            .iter()
+            .map(|&s| std::mem::take(&mut groups[s]))
+            .filter(|g| !g.is_empty())
+            .collect();
+        Ok(Self {
+            pairs: DeviceContractedPairs::new(stream, &host.spin, groups)?,
+        })
+    }
+
+    /// Allocate one reusable set of intermediates for this rank's pairs.
+    pub(in crate::noci::factorise::onebody) fn scratch_device(
+        &self,
+        stream: &Arc<CudaStream>,
+    ) -> Result<DeviceContractedScratch<T>, DriverError> {
+        self.pairs.scratch_device(stream)
     }
 
     /// Accumulate `(F + \lambda S)x` as in `GeneratorContractions::apply`.
@@ -64,6 +66,7 @@ impl<T: NOCIScalar> DeviceGeneratorContractions<T> {
     /// - `x`: Replicated input amplitudes.
     /// - `y`: This rank's contributions at the original candidate indices.
     /// - `lambda`: Overlap coefficient.
+    /// - `scratch`: Workspace shared by all the generator pairs.
     /// # Returns:
     /// - A driver error if any pair cannot be applied.
     pub(in crate::noci::factorise::onebody) fn apply_device<R: NOCIScalar>(
@@ -73,12 +76,9 @@ impl<T: NOCIScalar> DeviceGeneratorContractions<T> {
         x: &CudaSlice<R::Device>,
         y: &mut CudaSlice<R::Device>,
         lambda: R,
+        scratch: &mut DeviceContractedScratch<T>,
     ) -> Result<(), DriverError> {
-        for row in &self.rows {
-            for pair in row {
-                pair.apply_pair_device(kernels, stream, (x, &mut *y), lambda)?;
-            }
-        }
-        Ok(())
+        self.pairs
+            .apply_device::<R>(kernels, stream, (x, y), lambda, scratch, None)
     }
 }
