@@ -3,6 +3,7 @@
 
 #[cfg(feature = "gpu")]
 mod device;
+mod generators;
 
 // Crate-visible type re-exports.
 #[cfg(feature = "gpu")]
@@ -34,6 +35,7 @@ use crate::hash::FastMap;
 use crate::input::SNOCIStorage;
 
 // Parent/sibling imports.
+use self::generators::GeneratorContractions;
 use super::contracted::{ContractedPair, DOTCHUNK, contractible};
 use super::storage::{OneBodyFactorStorage, OneBodyStoragePlan};
 use super::{SpinFactorisation, ordered_parent_pair};
@@ -142,7 +144,9 @@ enum OneBodyContraction {
 pub(crate) struct OneBodyFactorisation<T: NOCIScalar> {
     /// Shared determinant-space factorisation `I <-> (P,a_I,b_I)`.
     spin: SpinFactorisation,
-    /// Cached parent-pair factor blocks indexed as `Q * nparent + P`.
+    /// Cross-frame blocks represented by groups of local singles and doubles.
+    generators: Option<GeneratorContractions<T>>,
+    /// Remaining parent-pair blocks in target-major order.
     blocks: Vec<OneBodyBlock<T>>,
     /// Number of parent references.
     nparent: usize,
@@ -166,7 +170,8 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `data`: Shared NOCI data, with Wick intermediates when a pair needs factor rows.
     /// - `fock`: Current generalised-Fock data, already reflected in Wick intermediates.
     /// - `cache`: Directory for persistent file-backed factor blocks.
-    /// - `rank`: MPI rank used in factor-cache filenames.
+    /// - `selected`: Full space and its selected determinants in promotion order.
+    /// - `partition`: MPI rank and rank count for pair ownership and cache filenames.
     /// - `iteration`: SNOCI iteration used in factor-cache filenames.
     /// - `storage`: Requested persistent factor-table storage backend.
     /// # Returns
@@ -176,12 +181,16 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
         cache: &Path,
-        rank: i32,
+        selected: (&NOCISpace<T>, &[NOCIIndex]),
+        partition: (i32, i32),
         iteration: usize,
         storage: SNOCIStorage,
     ) -> Option<Self> {
         let spin = SpinFactorisation::new(data);
         let nparent = spin.parents.len();
+        let (rank, size) = partition;
+        let generators =
+            GeneratorContractions::new(data, fock, &spin, selected, (rank as usize, size as usize));
         let wicks = data.input.wicks.enabled && data.wicks.is_some();
 
         let mut blocks = Vec::with_capacity(nparent * nparent);
@@ -192,6 +201,12 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         // orthonormal parent, transient evaluation, or persistent spin factors.
         for target_parent in 0..nparent {
             for source_parent in 0..nparent {
+                if generators
+                    .as_ref()
+                    .is_some_and(|g| g.covered[target_parent][source_parent])
+                {
+                    continue;
+                }
                 let contracted =
                     ContractedPair::new((target_parent, source_parent), &spin, data, Some(fock));
 
@@ -239,6 +254,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
 
         let one_body = Self {
             spin,
+            generators,
             blocks,
             nparent,
             diagonals: (Vec::new(), Vec::new()),
@@ -288,7 +304,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             #[cfg(feature = "gpu")]
             device: self.device.as_ref().map(|device| {
                 device
-                    .scratch::<R>()
+                    .scratch_device::<R>()
                     .expect("failed to allocate the GPU one-body buffers")
             }),
         }
@@ -299,53 +315,64 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// # Arguments:
     /// - `data`: Shared NOCI data defining the candidate determinant basis.
     /// - `fock`: Current generalised-Fock data used to identify orthogonal same-parent blocks.
+    /// - `operator`: Prepared factorisation, when available, including local SD coverage.
     /// # Returns
     /// - `usize`: Number of bytes required to store all nonorthogonal raw factor tables.
     pub(crate) fn storage_bytes(
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
+        operator: Option<&Self>,
     ) -> usize {
-        let spin = SpinFactorisation::new(data);
-        let nparent = spin.parents.len();
-
-        // Each pair with factor rows stores `\alpha` and `\beta` `S` and `F` factors; contracted
-        // pairs, same-parent or not, and same-parent orthogonal blocks need no factor table.
+        let original;
+        let spin = if let Some(operator) = operator {
+            &operator.spin
+        } else {
+            original = SpinFactorisation::new(data);
+            &original
+        };
+        // Count the actual blocks when the operator is available. A low-rank pair can still
+        // need tables if the occupied or virtual transformation was singular.
         let mut nentries = 0usize;
-        for target_parent in 0..nparent {
-            let target = &spin.parents[target_parent];
-            for source_parent in 0..nparent {
-                if (target_parent == source_parent
-                    && fock.fock_mocache[target_parent].orthogonal_slater_condon)
-                    || contractible(&spin, (target_parent, source_parent))
-                {
-                    continue;
+        let mut count = |q: usize, p: usize| {
+            let (target, source) = (&spin.parents[q], &spin.parents[p]);
+            let alpha = target
+                .areps
+                .len()
+                .checked_mul(source.areps.len())
+                .expect("alpha one-body factor length overflow");
+            let beta = target
+                .breps
+                .len()
+                .checked_mul(source.breps.len())
+                .expect("beta one-body factor length overflow");
+            let entries = alpha
+                .checked_add(beta)
+                .and_then(|n| n.checked_mul(2))
+                .expect("one-body factor length overflow");
+            nentries = nentries
+                .checked_add(entries)
+                .expect("one-body factor total length overflow");
+        };
+
+        if let Some(operator) = operator {
+            for block in &operator.blocks {
+                match block {
+                    OneBodyBlock::Factorised(b) => count(b.target_parent, b.source_parent),
+                    OneBodyBlock::Transient(b) => count(b.target_parent, b.source_parent),
+                    OneBodyBlock::Contracted(_) | OneBodyBlock::Orthogonal(_) => {}
                 }
-
-                let source = &spin.parents[source_parent];
-
-                let alpha = target
-                    .areps
-                    .len()
-                    .checked_mul(source.areps.len())
-                    .expect("alpha one-body factor length overflow");
-
-                let beta = target
-                    .breps
-                    .len()
-                    .checked_mul(source.breps.len())
-                    .expect("beta one-body factor length overflow");
-
-                let block_entries = 2usize
-                    .checked_mul(
-                        alpha
-                            .checked_add(beta)
-                            .expect("one-body factor length overflow"),
-                    )
-                    .expect("one-body factor length overflow");
-
-                nentries = nentries
-                    .checked_add(block_entries)
-                    .expect("one-body factor total length overflow");
+            }
+        } else {
+            // With a stored operator estimate the alternative from the original frames.
+            for q in 0..spin.nparents() {
+                for p in 0..spin.nparents() {
+                    if (q == p && fock.fock_mocache[q].orthogonal_slater_condon)
+                        || contractible(spin, (q, p))
+                    {
+                        continue;
+                    }
+                    count(q, p);
+                }
             }
         }
         nentries
@@ -385,7 +412,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
 
             // `y = (F + \lambda S) x` there, copied back to the host.
             let y = device
-                .apply_one_body(data.device, &x, lambda, scratch, partition)
+                .apply_one_body_device(data.device, &x, lambda, scratch, partition)
                 .expect("GPU one-body product failed");
             let y = download(stream, &y).expect("failed to copy a vector from the GPU");
 
@@ -437,6 +464,18 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     ),
                 },
             }
+        }
+
+        // Local groups are distributed at construction and write in candidate order.
+        if let Some(generators) = &self.generators {
+            generators.apply(data, xs, &mut y, lambda);
+        }
+        if !self
+            .blocks
+            .iter()
+            .any(|b| matches!(b, OneBodyBlock::Contracted(_)))
+        {
+            return Array1::from_vec(y);
         }
 
         // Source amplitudes of each parent, built once for all its pairs.

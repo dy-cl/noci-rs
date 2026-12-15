@@ -1,8 +1,8 @@
 // noci/factorise/contracted/device.rs
 //! `DeviceContractedPair`, the GPU counterpart of `ContractedPair` in `contracted.rs`, with its
-//! kernels in `device.cu`. Each type and method mirrors the host one of the same name:
+//! kernels in `device.cu`. The corresponding types are
 //! `DeviceContractionPoint` for `ContractionPoint`, `DeviceStringAmplitudes` for
-//! `StringAmplitudes`, and `apply` and `apply_pair` for the host methods. The host builds every
+//! `StringAmplitudes`, with `apply_device` and `apply_pair_device` for the host methods. The host builds every
 //! contraction point, as `ContractedPair::new` does, and the device copies its matrices once,
 //! together with the packed products of passes A and B that the host forms within each `apply`.
 //! The matrix products run in cuBLAS and the elementwise stages in the kernels. Two layouts differ
@@ -10,8 +10,12 @@
 //! virtual tile is contiguous for batched products, and the columns of class 3 form one batch
 //! rather than chunks for threads.
 //!
+//! As on the CPU, `x` is the bra, `w` the ket, and `G,\alpha,\beta,Q` define their dual
+//! orbitals. The occupied transformation gives `C'`, the virtual transformation gives
+//! `\bar C` and the one-body action gives `\bar\sigma` before the bra transformation.
+//!
 //! The points and every intermediate keep the chemistry scalar `T` of the host pair. The pipeline
-//! is linear in the source vector and combines `F c` and `S c` with `\lambda` only at the target
+//! is linear in the source vector and combines `F C` and `S C` with `\lambda` only at the target
 //! determinants, so `apply_pair` takes a vector of any Krylov scalar `R` the host pairs with `T`
 //! plane by plane: a complex vector over real chemistry passes through as its real and imaginary
 //! parts, each added back with its phase, one or `i`.
@@ -28,7 +32,7 @@ use crate::NOCIScalar;
 use crate::gpu::{Blas, Device, Fatbins, fatbins, threads, upload};
 
 // Parent/sibling imports.
-use super::super::{SpinFactorisation, StringSlot};
+use super::super::{ParentSpinSpace, SpinFactorisation, StringSlot};
 use super::{ContractedPair, ContractionPoint};
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
@@ -85,9 +89,9 @@ pub(crate) struct DeviceContractedKernels {
 /// Device counterpart of `ContractionPoint`: one extrapolation point of one spin, with the packed
 /// products of passes A and B formed from it once.
 struct DeviceContractionPoint<T: NOCIScalar> {
-    /// Lagrange weight of the point times `\det M_0`.
+    /// Lagrange weight of the point times `\det {}^{xw}S_{oo}`.
     scale: T::Device,
-    /// `G = M_0^{-1}`, `o x o`.
+    /// `G = {}^{xw}S_{oo}^{-1}`, `o x o`.
     g: CudaSlice<T::Device>,
     /// `\alpha`, `o x v`.
     alpha: CudaSlice<T::Device>,
@@ -95,21 +99,21 @@ struct DeviceContractionPoint<T: NOCIScalar> {
     beta: CudaSlice<T::Device>,
     /// `Q`, `v x v`.
     q: CudaSlice<T::Device>,
-    /// `f_{oo}`, `o x o`.
-    f_oo: CudaSlice<T::Device>,
-    /// `f_{ov}`, `o x v`.
-    f_ov: CudaSlice<T::Device>,
-    /// `f_{vo}`, `v x o`.
-    f_vo: CudaSlice<T::Device>,
-    /// `f_{vv}`, `v x v`.
-    f_vv: CudaSlice<T::Device>,
-    /// `e_0 = \operatorname{tr} f_{oo}`.
-    e0: T::Device,
+    /// `\bar f_{oo}`, `o x o`.
+    bar_f_oo: CudaSlice<T::Device>,
+    /// `\bar f_{ov}`, `o x v`.
+    bar_f_ov: CudaSlice<T::Device>,
+    /// `\bar f_{vo}`, `v x o`.
+    bar_f_vo: CudaSlice<T::Device>,
+    /// `\bar f_{vv}`, `v x v`.
+    bar_f_vv: CudaSlice<T::Device>,
+    /// `\bar e_0 = \mathrm{tr} \bar f_{oo}`.
+    bar_e0: T::Device,
     /// Pass A, `D_{qp} = (G^T E_q G)_p`, `npair x npair`.
     d: CudaSlice<T::Device>,
-    /// Pass A for `F c`, `M_{qp} = (e_0 E_q - E_q f_{oo} + (E_q f_{oo})^T)_p`, `npair x npair`.
+    /// Pass A for `F C`, `M_{qp} = (\bar e_0 E_q - E_q \bar f_{oo} + (E_q \bar f_{oo})^T)_p`, `npair x npair`.
     m: CudaSlice<T::Device>,
-    /// Rows `E_p x_b` with `x = \alpha` then `x = \tilde f = f_{ov} Q`, `npair x v x 2o`.
+    /// Rows `E_p x_b` with `x = \alpha` then `x = \bar f_{ov}Q`, `npair x v x 2o`.
     e: CudaSlice<T::Device>,
 }
 
@@ -173,20 +177,25 @@ pub(crate) struct DeviceContractedPair<T: NOCIScalar> {
     alpha: DeviceContractionSpin<T>,
     /// Beta points and doubles.
     beta: DeviceContractionSpin<T>,
-    /// Alpha records seeded with `F^\alpha c_0` and `S^\alpha c_0` of the ket alpha reference in
+    /// Alpha records seeded with `F^\alpha C_0` and `S^\alpha C_0` of the ket alpha reference in
     /// fields two and three of every target alpha string, the rest zero.
     alpha_records: CudaSlice<T::Device>,
-    /// Beta records seeded with `F^\beta c_0` and `S^\beta c_0` of the ket beta reference in
+    /// Beta records seeded with `F^\beta C_0` and `S^\beta C_0` of the ket beta reference in
     /// fields zero and one of every target beta string, the rest zero.
     beta_records: CudaSlice<T::Device>,
-    /// Source alpha string slots.
-    source_aslots: CudaSlice<DeviceStringSlot>,
-    /// Source beta string slots.
-    source_bslots: CudaSlice<DeviceStringSlot>,
-    /// Target alpha string slots.
-    target_aslots: CudaSlice<DeviceStringSlot>,
-    /// Target beta string slots.
-    target_bslots: CudaSlice<DeviceStringSlot>,
+    /// Immutable string indices and source classes of the ket.
+    source: Arc<DeviceContractionLayout>,
+    /// Immutable string indices and target rows of the bra.
+    target: Arc<DeviceContractionLayout>,
+}
+
+/// Indices shared by every ordered pair that uses a given parent or generator.
+/// Pair-specific orbital transformations and reference records stay with the pair.
+pub(crate) struct DeviceContractionLayout {
+    /// Alpha string slots.
+    aslots: CudaSlice<DeviceStringSlot>,
+    /// Beta string slots.
+    bslots: CudaSlice<DeviceStringSlot>,
     /// Class 1, the beta-reference column, as alpha strings.
     column: DeviceSourceClass,
     /// Class 2, the alpha-reference row over excited beta strings, as beta strings.
@@ -257,19 +266,19 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
         let (zero, one) = (T::from_real(0.0), T::from_real(1.0));
         let (g, alpha, beta, q) = (&point.g, &point.alpha, &point.beta, &point.q);
         let f = point
-            .f
+            .bar_f
             .as_ref()
             .expect("one-body points carry their operator");
 
-        // Occupied-virtual blocks `f_{oo}`, `f_{ov}`, `f_{vo}` and `f_{vv}` of the operator.
+        // Occupied-virtual blocks `\bar f_{oo}`, `\bar f_{ov}`, `\bar f_{vo}` and `\bar f_{vv}` of the operator.
         let (o, v) = alpha.dim();
-        let f_oo = f.slice(s![..o, ..o]).to_owned();
-        let f_ov = f.slice(s![..o, o..]).to_owned();
-        let f_vo = f.slice(s![o.., ..o]).to_owned();
-        let f_vv = f.slice(s![o.., o..]).to_owned();
+        let bar_f_oo = f.slice(s![..o, ..o]).to_owned();
+        let bar_f_ov = f.slice(s![..o, o..]).to_owned();
+        let bar_f_vo = f.slice(s![o.., ..o]).to_owned();
+        let bar_f_vv = f.slice(s![o.., o..]).to_owned();
 
-        // Reference energy `e_0 = \operatorname{tr} f_{oo}`.
-        let e0 = f_oo.diag().sum();
+        // Reference energy `\bar e_0 = \mathrm{tr} \bar f_{oo}`.
+        let bar_e0 = bar_f_oo.diag().sum();
 
         // Occupied pairs `k < l` in packed order `p = l(l-1)/2 + k`.
         let pairs = (0..o)
@@ -290,27 +299,27 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
         let pack = |x: &Array2<T>| pairs.iter().map(|&(k, l)| x[(k, l)]).collect::<Array1<_>>();
 
         // Pass A, `D_{qp} = (G^T E_q G)_p` and
-        // `M_{qp} = (e_0 E_q - E_q f_{oo} + (E_q f_{oo})^T)_p`.
+        // `M_{qp} = (\bar e_0 E_q - E_q \bar f_{oo} + (E_q \bar f_{oo})^T)_p`.
         let mut d = Array2::from_elem((npair, npair), zero);
         let mut m = Array2::from_elem((npair, npair), zero);
         for p in 0..npair {
             d.row_mut(p).assign(&pack(&g.t().dot(&unit(p)).dot(g)));
-            let ef = unit(p).dot(&f_oo);
+            let ef = unit(p).dot(&bar_f_oo);
             m.row_mut(p)
-                .assign(&pack(&(unit(p).mapv(|x| x * e0) - &ef + ef.t())));
+                .assign(&pack(&(unit(p).mapv(|x| x * bar_e0) - &ef + ef.t())));
         }
 
         // Pass B rows `E_p x_b`, `x_{lb}` at `k` and `-x_{kb}` at `l`, for `x = \alpha` in the
-        // first `o` columns and `x = \tilde f = f_{ov} Q` in the next `o`.
-        let f_tilde = f_ov.dot(q);
+        // first `o` columns and `x = \bar f_{ov}Q` in the next `o`.
+        let bar_f_ov_q = bar_f_ov.dot(q);
         let mut e = Array3::from_elem((npair, v, 2 * o), zero);
 
         for (p, &(k, l)) in pairs.iter().enumerate() {
             for b in 0..v {
                 e[(p, b, k)] = alpha[(l, b)];
                 e[(p, b, l)] = -alpha[(k, b)];
-                e[(p, b, o + k)] = f_tilde[(l, b)];
-                e[(p, b, o + l)] = -f_tilde[(k, b)];
+                e[(p, b, o + k)] = bar_f_ov_q[(l, b)];
+                e[(p, b, o + l)] = -bar_f_ov_q[(k, b)];
             }
         }
 
@@ -326,11 +335,11 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             alpha: copy(alpha)?,
             beta: copy(beta)?,
             q: copy(q)?,
-            f_oo: copy(&f_oo)?,
-            f_ov: copy(&f_ov)?,
-            f_vo: copy(&f_vo)?,
-            f_vv: copy(&f_vv)?,
-            e0: e0.to_device(),
+            bar_f_oo: copy(&bar_f_oo)?,
+            bar_f_ov: copy(&bar_f_ov)?,
+            bar_f_vo: copy(&bar_f_vo)?,
+            bar_f_vv: copy(&bar_f_vv)?,
+            bar_e0: bar_e0.to_device(),
             d: copy(&d)?,
             m: copy(&m)?,
             e: upload(stream, e.as_slice().expect("standard layout"))?,
@@ -338,17 +347,17 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
     }
 
     /// Apply the points of one spin to a batch of string amplitudes, the counterpart of
-    /// `ContractionPoint::apply`: `F c` when `fock` holds and `S c` always, with the applied
+    /// `ContractionPoint::apply`: `F C` when `fock` holds and `S C` always, with the applied
     /// doubles at the target strings when `doubles` holds.
     /// # Arguments:
     /// - `spin`: The spin's points with their orbital counts and target doubles.
     /// - `kernels`: Kernels and cuBLAS handle.
     /// - `stream`: Stream of the GPU.
     /// - `c`: Source amplitudes.
-    /// - `flags`: Whether to form `F c`, and whether to apply the doubles.
+    /// - `flags`: Whether to form `F C`, and whether to apply the doubles.
     /// # Returns:
-    /// - `Result<(DeviceStringAmplitudes, DeviceStringAmplitudes), DriverError>`: `F c` and `S c`.
-    fn apply(
+    /// - `Result<(DeviceStringAmplitudes, DeviceStringAmplitudes), DriverError>`: `F C` and `S C`.
+    fn apply_device(
         spin: &DeviceContractionSpin<T>,
         kernels: &DeviceContractedKernels,
         stream: &Arc<CudaStream>,
@@ -362,7 +371,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
         // Doubles are applied only when the spin has target doubles.
         let doubles = doubles && spin.ndouble > 0;
 
-        // Zeroed outputs `F c` and `S c`, with applied doubles at every target string when the
+        // Zeroed outputs `F C` and `S C`, with applied doubles at every target string when the
         // doubles are applied.
         let output = || -> Result<DeviceStringAmplitudes<T>, DriverError> {
             Ok(DeviceStringAmplitudes {
@@ -390,8 +399,8 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
         let scratch = |n: usize| unsafe { stream.alloc::<T::Device>(n) };
 
         for point in &spin.points {
-            // Ket singles, `t_{knb} = \sum_j G_{jk} c_{jnb}`.
-            let mut t1 = scratch(o * nb * v)?;
+            // Ket singles, `(C')_{knb} = \sum_j G_{jk} C_{jnb}`.
+            let mut c1_prime = scratch(o * nb * v)?;
             blas.gemm(
                 (true, false),
                 (o, nb * v, o),
@@ -399,19 +408,19 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 (&point.g, &c.c1),
                 (one, zero),
                 single,
-                &mut t1,
+                &mut c1_prime,
             );
 
-            // Pass A, `t_p = \sum_q D_{qp} c_q`, and for `F c` `m_p = \sum_q M_{qp} t_q`, with the
-            // contraction `zy` of the transformed doubles with `\alpha` and `\tilde f`.
+            // Pass A, `(C')_p = \sum_q D_{qp} C_q`, and for `F C` `m_p = \sum_q M_{qp} (C')_q`, with the
+            // contraction `zy` of the transformed doubles with `\alpha` and `(\bar f_{ov}Q)`.
             let doubles_in = c.c2.as_ref().filter(|_| npair > 0);
 
-            let mut t2 = None;
+            let mut c2_prime = None;
             let mut m2 = None;
             let mut zy = None;
 
             if let Some(c2) = doubles_in {
-                // `t_p = \sum_q D_{qp} c_q`.
+                // `(C')_p = \sum_q D_{qp} C_q`.
                 let mut t = scratch(npair * v * v)?;
                 blas.gemm(
                     (true, false),
@@ -423,7 +432,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                     &mut t,
                 );
 
-                // `m_p = \sum_q M_{qp} t_q` for `F c`.
+                // `m_p = \sum_q M_{qp} (C')_q` for `F C`.
                 if fock {
                     let mut m = scratch(npair * v * v)?;
                     blas.gemm(
@@ -438,7 +447,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                     m2 = Some(m);
                 }
 
-                // `zy_{aw} = \sum_{pb} t_{pab} (E_p x_b)_w` with `x = \alpha` and `x = \tilde f`.
+                // `zy_{aw} = \sum_{pb} (C')_{pab} (E_p x_b)_w` with `x = \alpha` and `x = (\bar f_{ov}Q)`.
                 let mut z = scratch(v * 2 * o)?;
                 let (np, vv, width) = (npair as u64, v as u64, 2 * o as u64);
                 let mut launch = stream.launch_builder(&kernels.lowered);
@@ -451,7 +460,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                     .arg(&mut z);
                 unsafe { launch.launch(threads(v * 2 * o)) }?;
 
-                t2 = Some(t);
+                c2_prime = Some(t);
                 zy = Some(z);
             }
 
@@ -459,72 +468,86 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             // virtual index through `Q`.
             let (ou, nbu, vu) = (o as u64, nb as u64, v as u64);
 
-            // `r_0 = c_0 + \sum_{kb} t_{knb} \alpha_{kb}`.
-            let mut r0 = scratch(nb)?;
+            // `\bar C_0 = C_0 + \sum_{kb} (C')_{knb} \alpha_{kb}`.
+            let mut bar_c0 = scratch(nb)?;
             let mut launch = stream.launch_builder(&kernels.traced);
-            launch.arg(&t1).arg(&point.alpha).arg(&c.c0).arg(&unit);
-            launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut r0);
+            launch
+                .arg(&c1_prime)
+                .arg(&point.alpha)
+                .arg(&c.c0)
+                .arg(&unit);
+            launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut bar_c0);
             unsafe { launch.launch(threads(nb)) }?;
 
-            // Doubles of vector zero, `r_0 += \frac12 \sum_{kb} z_{kb} \alpha_{kb}` and
-            // `t_{k0b} += z_{kb}` with `z = zy[:, :o]^T`.
+            // Doubles of vector zero, `\bar C_0 += \frac12 \sum_{kb} z_{kb} \alpha_{kb}` and
+            // `(C')_{k0b} += z_{kb}` with `z = zy[:, :o]^T`.
             if let Some(z) = &zy {
                 let width = 2 * ou;
                 let mut launch = stream.launch_builder(&kernels.fold);
                 launch.arg(z).arg(&width).arg(&point.alpha);
-                launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut r0).arg(&mut t1);
+                launch
+                    .arg(&ou)
+                    .arg(&nbu)
+                    .arg(&vu)
+                    .arg(&mut bar_c0)
+                    .arg(&mut c1_prime);
                 unsafe { launch.launch(threads(1)) }?;
             }
 
-            // `r_{knc} = \sum_b t_{knb} Q_{cb}`.
-            let mut r1 = scratch(o * nb * v)?;
+            // `\bar C_{knc} = \sum_b (C')_{knb} Q_{cb}`.
+            let mut bar_c1 = scratch(o * nb * v)?;
             blas.gemm(
                 (false, true),
                 (o * nb, v, v),
                 (v, v, v),
-                (&t1, &point.q),
+                (&c1_prime, &point.q),
                 (one, zero),
                 single,
-                &mut r1,
+                &mut bar_c1,
             );
 
-            // One-body sigma by the orthogonal rules, `s_0 = e_0 r_0 + \sum_{kc} f_{kc} r_{knc}`
-            // and `s_{ina} = f_{ai} r_0 + e_0 r_{ina} + (r f_{vv}^T)_{ina} - (f_{oo}^T r)_{ina}`,
-            // with the doubles of vector zero through `\tilde f`.
-            let sigma = if fock {
-                // `s_0 = e_0 r_0 + \sum_{kc} f_{kc} r_{knc}`.
-                let mut s0 = scratch(nb)?;
+            // As on the CPU, form `\bar\sigma` by the orthogonal rules.
+            // `\bar\sigma_{ina} = \bar f_{ai} \bar C^n_0 + \bar e_0 \bar C_{ina}
+            //  + (\bar C \bar f_{vv}^T)_{ina} - (\bar f_{oo}^T \bar C)_{ina} + [n=0] y_{ia}`,
+            // where `y_{ia}` is the doubles contribution through `\bar f_{ov}Q`.
+            let bar_sigma = if fock {
+                // `\bar\sigma_0 = \bar e_0 \bar C_0 + \sum_{kc} \bar f_{kc} \bar C_{knc}`.
+                let mut bar_sigma0 = scratch(nb)?;
                 let mut launch = stream.launch_builder(&kernels.traced);
-                launch.arg(&r1).arg(&point.f_ov).arg(&r0).arg(&point.e0);
-                launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut s0);
+                launch
+                    .arg(&bar_c1)
+                    .arg(&point.bar_f_ov)
+                    .arg(&bar_c0)
+                    .arg(&point.bar_e0);
+                launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut bar_sigma0);
                 unsafe { launch.launch(threads(nb)) }?;
 
-                // `(r f_{vv}^T)_{ina}`.
+                // `(\bar C \bar f_{vv}^T)_{ina}`.
                 let mut vv = scratch(o * nb * v)?;
                 blas.gemm(
                     (false, true),
                     (o * nb, v, v),
                     (v, v, v),
-                    (&r1, &point.f_vv),
+                    (&bar_c1, &point.bar_f_vv),
                     (one, zero),
                     single,
                     &mut vv,
                 );
 
-                // `(f_{oo}^T r)_{ina}`.
+                // `(\bar f_{oo}^T \bar C)_{ina}`.
                 let mut oo = scratch(o * nb * v)?;
                 blas.gemm(
                     (true, false),
                     (o, nb * v, o),
                     (o, nb * v, nb * v),
-                    (&point.f_oo, &r1),
+                    (&point.bar_f_oo, &bar_c1),
                     (one, zero),
                     single,
                     &mut oo,
                 );
 
-                // Doubles of vector zero through `\tilde f`, `y_{ia} = \sum_b z_{b,o+i} Q_{ab}`
-                // from the `\tilde f` columns of `zy`.
+                // Doubles of vector zero through `(\bar f_{ov}Q)`, `y_{ia} = \sum_b z_{b,o+i} Q_{ab}`
+                // from the `(\bar f_{ov}Q)` columns of `zy`.
                 let y = match &zy {
                     Some(z) => {
                         let mut y = scratch(o * v)?;
@@ -544,14 +567,14 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                     None => None,
                 };
 
-                // `s_{ina}` elementwise from the products above.
-                let mut s1 = scratch(o * nb * v)?;
+                // `\bar\sigma_{ina}` elementwise from the products above.
+                let mut bar_sigma1 = scratch(o * nb * v)?;
                 let mut launch = stream.launch_builder(&kernels.sigma);
                 launch
-                    .arg(&r0)
-                    .arg(&r1)
-                    .arg(&point.f_vo)
-                    .arg(&point.e0)
+                    .arg(&bar_c0)
+                    .arg(&bar_c1)
+                    .arg(&point.bar_f_vo)
+                    .arg(&point.bar_e0)
                     .arg(&vv)
                     .arg(&oo);
                 // Without doubles there is no `y`, passed as a null pointer.
@@ -559,10 +582,10 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                     Some(y) => launch.arg(y),
                     None => launch.arg(&0u64),
                 };
-                launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut s1);
+                launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut bar_sigma1);
                 unsafe { launch.launch(threads(o * nb * v)) }?;
 
-                Some((s0, s1))
+                Some((bar_sigma0, bar_sigma1))
             } else {
                 None
             };
@@ -583,16 +606,16 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 unsafe { launch.launch(threads(o * nb * v)) }
             };
 
-            if let Some((s0, s1)) = &sigma {
-                raise(s0, s1, &mut sf)?;
+            if let Some((bar_sigma0, bar_sigma1)) = &bar_sigma {
+                raise(bar_sigma0, bar_sigma1, &mut sf)?;
             }
-            raise(&r0, &r1, &mut ss)?;
+            raise(&bar_c0, &bar_c1, &mut ss)?;
 
             if !doubles {
                 continue;
             }
 
-            // Pass B, the tiles `r_p = Q t_p Q^T`, `qm_p = Q m_p Q^T` and `vv_p = r_p f_{vv}^T` of
+            // Pass B, the tiles `\bar C_p = Q (C')_p Q^T`, `qm_p = Q m_p Q^T` and `vv_p = \bar C_p \bar f_{vv}^T` of
             // every hole pair as batched products, then the raised doubles at the target strings.
             // Batches over the hole pairs keep the left factor fixed, or the right one.
             let fixed = (npair, [0, v * v, v * v]);
@@ -625,10 +648,10 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 Ok(out)
             };
 
-            // `r_p = Q t_p Q^T`, and for `F c` `qm_p = Q m_p Q^T` and `vv_p = r_p f_{vv}^T`.
-            let r = t2.as_ref().map(sandwich).transpose()?;
-            let (qm, vvt) = match (&m2, &r) {
-                (Some(m2), Some(r)) => {
+            // `\bar C_p = Q (C')_p Q^T`, and for `F C` `qm_p = Q m_p Q^T` and `vv_p = \bar C_p \bar f_{vv}^T`.
+            let bar_c2 = c2_prime.as_ref().map(sandwich).transpose()?;
+            let (qm, vvt) = match (&m2, &bar_c2) {
+                (Some(m2), Some(bar_c2)) => {
                     let qm = sandwich(m2)?;
 
                     let mut vvt = scratch(npair * v * v)?;
@@ -636,7 +659,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                         (false, true),
                         (v, v, v),
                         (v, v, v),
-                        (r, &point.f_vv),
+                        (bar_c2, &point.bar_f_vv),
                         (one, zero),
                         after,
                         &mut vvt,
@@ -647,7 +670,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 _ => (None, None),
             };
 
-            // Raised doubles `w^S` and, for `F c`, `w^F` added into the applied doubles at the
+            // Raised doubles `w^S` and, for `F C`, `w^F` added into the applied doubles at the
             // target strings. An absent tile or operator block is passed as a null pointer.
             let none = 0u64;
             let ndouble = spin.ndouble as u64;
@@ -657,7 +680,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 .arg(&spin.pairs)
                 .arg(&ndouble)
                 .arg(&spin.holes);
-            match &r {
+            match &bar_c2 {
                 Some(x) => launch.arg(x),
                 None => launch.arg(&none),
             };
@@ -669,14 +692,14 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 Some(x) => launch.arg(x),
                 None => launch.arg(&none),
             };
-            launch.arg(&r0).arg(&r1);
-            match &sigma {
-                Some((s0, s1)) => launch.arg(s0).arg(s1),
+            launch.arg(&bar_c0).arg(&bar_c1);
+            match &bar_sigma {
+                Some((bar_sigma0, bar_sigma1)) => launch.arg(bar_sigma0).arg(bar_sigma1),
                 None => launch.arg(&none).arg(&none),
             };
             launch.arg(&point.beta);
             if fock {
-                launch.arg(&point.f_vo);
+                launch.arg(&point.bar_f_vo);
             } else {
                 launch.arg(&none);
             }
@@ -752,7 +775,7 @@ impl<T: NOCIScalar> DeviceStringAmplitudes<T> {
     ///   are kept.
     /// # Returns:
     /// - `Result<DeviceStringAmplitudes<T>, DriverError>`: The amplitudes.
-    fn zeros(
+    fn zeros_device(
         stream: &Arc<CudaStream>,
         dims: (usize, usize, usize, bool),
     ) -> Result<Self, DriverError> {
@@ -786,7 +809,7 @@ impl<T: NOCIScalar> DeviceStringAmplitudes<T> {
     /// # Returns:
     /// - `Result<DeviceStringAmplitudes<T>, DriverError>`: The amplitudes.
     #[allow(clippy::too_many_arguments)]
-    fn gather<R: NOCIScalar>(
+    fn gather_device<R: NOCIScalar>(
         kernels: &DeviceContractedKernels,
         stream: &Arc<CudaStream>,
         x: &CudaSlice<R::Device>,
@@ -796,7 +819,7 @@ impl<T: NOCIScalar> DeviceStringAmplitudes<T> {
         dims: (usize, usize, usize, bool),
     ) -> Result<Self, DriverError> {
         let (_, v, nb, _) = dims;
-        let mut out = Self::zeros(stream, dims)?;
+        let mut out = Self::zeros_device(stream, dims)?;
 
         // Add plane `p` of `x_{det_e}` times its slot's phase into vector `batch_e` at string
         // `id_e` of every entry `e`, antisymmetrically for doubles.
@@ -855,27 +878,17 @@ impl DeviceSourceClass {
     }
 }
 
-impl<T: NOCIScalar> DeviceContractedPair<T> {
-    /// Copy a host contracted pair, its points and its source and target layouts.
+impl DeviceContractionLayout {
+    /// Upload the determinant and string indices of one generator in both roles.
     /// # Arguments:
-    /// - `stream`: Stream of the GPU.
-    /// - `pair`: Host contracted pair, with its one-body operator.
-    /// - `spin`: Shared determinant-space factorisation.
-    /// - `dims`: Number of orbitals and the occupied counts of the ket's alpha and beta strings.
+    /// - `stream`: Stream of the factorisation.
+    /// - `parent`: Determinants and their spin-string slots in candidate order.
     /// # Returns:
-    /// - `Result<DeviceContractedPair<T>, DriverError>`: The pair on the GPU.
-    pub(crate) fn new(
+    /// - `Result<Self, DriverError>`: Device indices, or the allocation or transfer error.
+    fn new(
         stream: &Arc<CudaStream>,
-        pair: &ContractedPair<T>,
-        spin: &SpinFactorisation,
-        dims: (usize, usize, usize),
+        parent: &ParentSpinSpace,
     ) -> Result<Self, DriverError> {
-        let (n, na, nb) = dims;
-        let (source, target) = (
-            &spin.parents[pair.source_parent],
-            &spin.parents[pair.target_parent],
-        );
-
         // String slots in the layout of `DeviceStringSlot`, with a default sentinel so no buffer
         // is empty.
         let slots = |slots: &[StringSlot]| -> Result<CudaSlice<DeviceStringSlot>, DriverError> {
@@ -899,10 +912,10 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
 
         // Sources by class: the beta-reference column, the alpha-reference row over excited beta
         // strings, and the single-single block with one column per beta single in string order.
-        let mut columns = source
+        let mut columns = parent
             .entries
             .iter()
-            .filter(|e| source.aslots[e.a].rank == 1 && source.bslots[e.b].rank == 1)
+            .filter(|e| parent.aslots[e.a].rank == 1 && parent.bslots[e.b].rank == 1)
             .map(|e| e.b)
             .collect::<Vec<_>>();
         columns.sort_unstable();
@@ -911,8 +924,8 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
         // Each source entry as `(det, batch, string)` in its class, class 3 batched by column.
         let (mut column, mut row, mut grouped) = (Vec::new(), Vec::new(), Vec::new());
 
-        for e in &source.entries {
-            match (source.aslots[e.a].rank, source.bslots[e.b].rank) {
+        for e in &parent.entries {
+            match (parent.aslots[e.a].rank, parent.bslots[e.b].rank) {
                 (_, 0) => column.push((e.det, 0, e.a)),
                 (0, _) => row.push((e.det, 0, e.b)),
                 (1, 1) => {
@@ -939,15 +952,64 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
 
             (ids, rows)
         };
-        let (aids, arows) = singles(&target.aslots);
-        let (bids, brows) = singles(&target.bslots);
+        let (aids, arows) = singles(&parent.aslots);
+        let (bids, brows) = singles(&parent.bslots);
 
         // Target determinants as `(det, a, b)` triples.
-        let targets = target
+        let targets = parent
             .entries
             .iter()
             .flat_map(|e| [e.det as u64, e.a as u64, e.b as u64])
             .collect::<Vec<_>>();
+
+        Ok(Self {
+            aslots: slots(&parent.aslots)?,
+            bslots: slots(&parent.bslots)?,
+            column: DeviceSourceClass::new(stream, &column)?,
+            row: DeviceSourceClass::new(stream, &row)?,
+            grouped: DeviceSourceClass::new(stream, &grouped)?,
+            ncol: columns.len(),
+            columns: index(columns.iter().map(|&b| b as u64).collect())?,
+            ntarget: parent.entries.len(),
+            targets: index(targets)?,
+            nsa: aids.len(),
+            nsb: bids.len(),
+            aids: index(aids)?,
+            arows: index(arows)?,
+            bids: index(bids)?,
+            brows: index(brows)?,
+        })
+    }
+}
+
+impl<T: NOCIScalar> DeviceContractedPair<T> {
+    /// Copy a contracted pair and reuse the layouts of its source and target.
+    /// # Arguments:
+    /// - `stream`: Stream of the GPU.
+    /// - `pair`: Host contracted pair, with its one-body operator.
+    /// - `spin`: Shared determinant-space factorisation.
+    /// - `layouts`: Layouts already resident on this device, indexed by parent.
+    /// - `dims`: Number of orbitals and the occupied counts of the ket's alpha and beta strings.
+    /// # Returns:
+    /// - `Result<DeviceContractedPair<T>, DriverError>`: The pair on the GPU.
+    pub(crate) fn new(
+        stream: &Arc<CudaStream>,
+        pair: &ContractedPair<T>,
+        spin: &SpinFactorisation,
+        layouts: &mut [Option<Arc<DeviceContractionLayout>>],
+        dims: (usize, usize, usize),
+    ) -> Result<Self, DriverError> {
+        let (n, na, nb) = dims;
+        let mut layout = |id: usize| -> Result<Arc<DeviceContractionLayout>, DriverError> {
+            let slot = &mut layouts[id];
+            if let Some(cached) = slot.as_ref() {
+                return Ok(Arc::clone(cached));
+            }
+            let indices = DeviceContractionLayout::new(stream, &spin.parents[id])?;
+            Ok(Arc::clone(slot.insert(Arc::new(indices))))
+        };
+        let source = layout(pair.source_parent)?;
+        let target = layout(pair.target_parent)?;
 
         // Records of seven entries per target string, seeded with the reference fields, which do
         // not depend on the amplitudes.
@@ -962,7 +1024,7 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
             upload(stream, &records)
         };
 
-        // Copy both spins, the seeded records, the slots, the source classes and the targets.
+        // Copy only the pair-dependent orbital data and seeded records.
         Ok(Self {
             target_parent: pair.target_parent,
             source_parent: pair.source_parent,
@@ -970,33 +1032,18 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
                 stream,
                 &pair.alpha,
                 &pair.doubles_alpha,
-                (na, n - na, target.aslots.len()),
+                (na, n - na, pair.reference_alpha.0.len()),
             )?,
             beta: DeviceContractionSpin::new(
                 stream,
                 &pair.beta,
                 &pair.doubles_beta,
-                (nb, n - nb, target.bslots.len()),
+                (nb, n - nb, pair.reference_beta.0.len()),
             )?,
             alpha_records: seed(&pair.reference_alpha, (2, 3))?,
             beta_records: seed(&pair.reference_beta, (0, 1))?,
-            source_aslots: slots(&source.aslots)?,
-            source_bslots: slots(&source.bslots)?,
-            target_aslots: slots(&target.aslots)?,
-            target_bslots: slots(&target.bslots)?,
-            column: DeviceSourceClass::new(stream, &column)?,
-            row: DeviceSourceClass::new(stream, &row)?,
-            grouped: DeviceSourceClass::new(stream, &grouped)?,
-            ncol: columns.len(),
-            columns: index(columns.iter().map(|&b| b as u64).collect())?,
-            ntarget: target.entries.len(),
-            targets: index(targets)?,
-            nsa: aids.len(),
-            nsb: bids.len(),
-            aids: index(aids)?,
-            arows: index(arows)?,
-            bids: index(bids)?,
-            brows: index(brows)?,
+            source,
+            target,
         })
     }
 
@@ -1011,7 +1058,7 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
     /// - `lambda`: Overlap shift `\lambda`.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds the pair's contribution into `y`.
-    pub(crate) fn apply_pair<R: NOCIScalar>(
+    pub(crate) fn apply_pair_device<R: NOCIScalar>(
         &self,
         kernels: &DeviceContractedKernels,
         stream: &Arc<CudaStream>,
@@ -1068,31 +1115,31 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
         let adims = |nb: usize, doubles: bool| (alpha.o, alpha.v, nb, doubles);
         let bdims = |nb: usize, doubles: bool| (beta.o, beta.v, nb, doubles);
 
-        let apply = DeviceContractionPoint::apply;
-        let ncol = self.ncol;
+        let apply = DeviceContractionPoint::apply_device;
+        let ncol = self.source.ncol;
 
         // Class 1, the beta-reference column, as alpha amplitudes with `F^\alpha c` and
         // `S^\alpha c`.
-        let c = DeviceStringAmplitudes::gather::<R>(
+        let c = DeviceStringAmplitudes::gather_device::<R>(
             kernels,
             stream,
             x,
             plane,
-            &self.column,
-            &self.source_aslots,
+            &self.source.column,
+            &self.source.aslots,
             adims(1, true),
         )?;
         let (fa1, sa1) = apply(alpha, kernels, stream, &c, (true, true))?;
 
         // Class 2, the alpha-reference row over excited beta strings, as beta amplitudes with
         // `F^\beta c` and `S^\beta c`.
-        let c = DeviceStringAmplitudes::gather::<R>(
+        let c = DeviceStringAmplitudes::gather_device::<R>(
             kernels,
             stream,
             x,
             plane,
-            &self.row,
-            &self.source_bslots,
+            &self.source.row,
+            &self.source.bslots,
             bdims(1, true),
         )?;
         let (fb2, sb2) = apply(beta, kernels, stream, &c, (true, true))?;
@@ -1105,31 +1152,31 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
         let unit = DeviceSourceClass {
             det: stream.alloc_zeros(ncol.max(1))?,
             batch: stream.clone_htod(&(0..ncol.max(1) as u64).collect::<Vec<_>>())?,
-            id: stream.clone_dtod(&self.columns)?,
+            id: stream.clone_dtod(&self.source.columns)?,
             n: ncol,
         };
 
         // The alpha singles of every column, and the unit beta single of every column.
-        let ca = DeviceStringAmplitudes::gather::<R>(
+        let ca = DeviceStringAmplitudes::gather_device::<R>(
             kernels,
             stream,
             x,
             plane,
-            &self.grouped,
-            &self.source_aslots,
+            &self.source.grouped,
+            &self.source.aslots,
             adims(ncol, false),
         )?;
-        let cb = DeviceStringAmplitudes::gather::<R>(
+        let cb = DeviceStringAmplitudes::gather_device::<R>(
             kernels,
             stream,
             &ones,
             0,
             &unit,
-            &self.source_bslots,
+            &self.source.bslots,
             bdims(ncol, false),
         )?;
 
-        // `F c` and `S c` of both spins of every column. Without single-single sources the batch
+        // `F C` and `S C` of both spins of every column. Without single-single sources the batch
         // is empty and every class-3 output is zero.
         let ((fa3, sa3), (fb3, sb3)) = if ncol > 0 {
             (
@@ -1137,7 +1184,7 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
                 apply(beta, kernels, stream, &cb, (true, false))?,
             )
         } else {
-            let zero = |dims| DeviceStringAmplitudes::zeros(stream, dims);
+            let zero = |dims| DeviceStringAmplitudes::zeros_device(stream, dims);
             (
                 (zero(adims(0, false))?, zero(adims(0, false))?),
                 (zero(bdims(0, false))?, zero(bdims(0, false))?),
@@ -1145,10 +1192,10 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
         };
 
         // Beta-reference targets: alpha applies of `D^{11} w^S` and `D^{11} w^F`, with the
-        // weighted column sum `x_{ia} = \sum_c c_{ica} w_c` of the alpha singles.
+        // weighted column sum `x_{ia} = \sum_c C_{ica} w_c` of the alpha singles.
         let weighted =
             |w: &CudaSlice<T::Device>| -> Result<DeviceStringAmplitudes<T>, DriverError> {
-                let mut out = DeviceStringAmplitudes::zeros(stream, adims(1, false))?;
+                let mut out = DeviceStringAmplitudes::zeros_device(stream, adims(1, false))?;
 
                 let (o, nc, v) = (alpha.o as u64, ncol as u64, alpha.v as u64);
                 let mut launch = stream.launch_builder(&kernels.weighted);
@@ -1172,15 +1219,15 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
         // `x_{ia} = pick_c \phi_c`.
         let reference_row =
             |pick: &CudaSlice<T::Device>| -> Result<DeviceStringAmplitudes<T>, DriverError> {
-                let mut out = DeviceStringAmplitudes::zeros(stream, bdims(1, false))?;
+                let mut out = DeviceStringAmplitudes::zeros_device(stream, bdims(1, false))?;
 
                 let (nc, v) = (ncol as u64, beta.v as u64);
                 let mut launch = stream.launch_builder(&kernels.reference);
                 launch
                     .arg(pick)
-                    .arg(&self.columns)
+                    .arg(&self.source.columns)
                     .arg(&nc)
-                    .arg(&self.source_bslots)
+                    .arg(&self.source.bslots)
                     .arg(&v)
                     .arg(&mut out.c1);
                 unsafe { launch.launch(threads(ncol)) }?;
@@ -1206,12 +1253,12 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
         // Single-single targets: `Y^F = X^F (S^\beta)^T + X^S (F^\beta)^T` and
         // `Y^S = X^S (S^\beta)^T`, with one row per target alpha single and one column per target
         // beta single.
-        let (nsa, nsb) = (self.nsa, self.nsb);
+        let (nsa, nsb) = (self.target.nsa, self.target.nsb);
         let mut yf = stream.alloc_zeros::<T::Device>((nsa * nsb).max(1))?;
         let mut ys = stream.alloc_zeros::<T::Device>((nsa * nsb).max(1))?;
 
         if ncol > 0 && nsa > 0 && nsb > 0 {
-            // Single rows `m_{cr} = c_{i_r c a_r} \phi_r` of a batch at every target single `r`.
+            // Single rows `m_{cr} = C_{i_r c a_r} \phi_r` of a batch at every target single `r`.
             let rows = |c: &DeviceStringAmplitudes<T>,
                         ids: &CudaSlice<u64>,
                         nsingle: usize,
@@ -1238,11 +1285,11 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
 
             // `X^F` and `X^S` of the alpha singles, and `F^\beta` and `S^\beta` of the beta
             // singles, each `ncol x nsingle`.
-            let xf = rows(&fa3, &self.aids, nsa, &self.target_aslots, alpha.v)?;
-            let xs = rows(&sa3, &self.aids, nsa, &self.target_aslots, alpha.v)?;
+            let xf = rows(&fa3, &self.target.aids, nsa, &self.target.aslots, alpha.v)?;
+            let xs = rows(&sa3, &self.target.aids, nsa, &self.target.aslots, alpha.v)?;
 
-            let bf = rows(&fb3, &self.bids, nsb, &self.target_bslots, beta.v)?;
-            let bs = rows(&sb3, &self.bids, nsb, &self.target_bslots, beta.v)?;
+            let bf = rows(&fb3, &self.target.bids, nsb, &self.target.bslots, beta.v)?;
+            let bs = rows(&sb3, &self.target.bids, nsb, &self.target.bslots, beta.v)?;
 
             // Unbatched cuBLAS products and the scalars `0` and `1`.
             let single = (1, [0, 0, 0]);
@@ -1295,8 +1342,8 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
             let mut out = stream.clone_dtod(seed)?;
 
             for (field, amplitudes) in fields.iter().enumerate() {
-                // Field `field` of every record from vector zero of the amplitudes, `c_0`,
-                // `c_{ia}` or `d_2` of each string times its phase.
+                // Field `field` of every record from vector zero of the amplitudes, `C_0`,
+                // `C_{ia}` or `d_2` of each string times its phase.
                 if let Some(c) = amplitudes {
                     let none = 0u64;
                     let (ns, n0, nb, v) = (nstring as u64, 0u64, c.nb as u64, spin.v as u64);
@@ -1334,7 +1381,7 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
         ];
         let arecords = records(
             alpha,
-            &self.target_aslots,
+            &self.target.aslots,
             &self.alpha_records,
             alpha_fields,
         )?;
@@ -1348,24 +1395,24 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
             Some(&fus),
             Some(&sus),
         ];
-        let brecords = records(beta, &self.target_bslots, &self.beta_records, beta_fields)?;
+        let brecords = records(beta, &self.target.bslots, &self.beta_records, beta_fields)?;
 
         // `y_{det} += \phi (F + \lambda S)` at every target determinant.
-        let (nt, nbu) = (self.ntarget as u64, nsb as u64);
+        let (nt, nbu) = (self.target.ntarget as u64, nsb as u64);
         let mut launch = stream.launch_builder(&kernels.targets);
         launch
-            .arg(&self.targets)
+            .arg(&self.target.targets)
             .arg(&nt)
             .arg(&arecords)
             .arg(&brecords);
         launch
-            .arg(&self.target_aslots)
-            .arg(&self.target_bslots)
-            .arg(&self.arows)
-            .arg(&self.brows);
+            .arg(&self.target.aslots)
+            .arg(&self.target.bslots)
+            .arg(&self.target.arows)
+            .arg(&self.target.brows);
         launch.arg(&yf).arg(&ys).arg(&nbu);
         launch.arg(&lambda).arg(&phase).arg(y);
-        unsafe { launch.launch(threads(self.ntarget)) }?;
+        unsafe { launch.launch(threads(self.target.ntarget)) }?;
 
         Ok(())
     }

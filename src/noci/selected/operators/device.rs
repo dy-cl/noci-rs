@@ -80,7 +80,7 @@ where
     // `(F + \lambda S) x` with `\lambda = -E_0 + i \epsilon`.
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
     let mut y = one_body
-        .apply_one_body(wicks, x, lambda, scratch, (0, 1))
+        .apply_one_body_device(wicks, x, lambda, scratch, (0, 1))
         .expect("GPU one-body product failed");
 
     // Projection terms with the contractions taken before the product.
@@ -130,7 +130,7 @@ where
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
     let partition = (world.rank() as usize, world.size() as usize);
     let mut y = one_body
-        .apply_one_body(wicks, x, lambda, scratch, partition)
+        .apply_one_body_device(wicks, x, lambda, scratch, partition)
         .expect("GPU one-body product failed");
 
     // `y = \sum_{\text{ranks}} y_{\text{rank}}`, reduced on the host and copied back.

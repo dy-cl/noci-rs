@@ -207,13 +207,15 @@ fn print_candidate_m_storage<T: NOCIScalar>(n: usize) {
 /// # Arguments:
 /// - `data`: Shared candidate NOCI data defining spin-string topology.
 /// - `fock`: Current generalised-Fock data identifying orthogonal same-parent shortcuts.
+/// - `operator`: Prepared operator, when available, identifying local SD contractions.
 /// # Returns:
 /// - `()`: Prints the raw factor-table storage estimate to standard output.
 fn print_factor_table_storage<T: NOCIScalar>(
     data: &NOCIData<'_, T>,
     fock: &FockData<'_, T>,
+    operator: Option<&OneBodyFactorisation<T>>,
 ) {
-    let nbytes = OneBodyFactorisation::storage_bytes(data, fock);
+    let nbytes = OneBodyFactorisation::storage_bytes(data, fock, operator);
     let mib = nbytes as f64 / 1024.0 / 1024.0;
     println!(
         "  Estimated storage required for factor_tables (MiB): {:.3}",
@@ -387,7 +389,6 @@ fn solve_pt2_state<T, R, C>(
 
     if world.rank() == 0 {
         print_candidate_m_storage::<T>(op.candidates.len());
-        print_factor_table_storage(&operator_data, &fock);
     }
 
     // Without a stored operator, products go through the spin factorisation whenever every
@@ -398,13 +399,18 @@ fn solve_pt2_state<T, R, C>(
             &operator_data,
             &fock,
             std::path::Path::new(cache),
-            world.rank(),
+            (space, selected_space),
+            (world.rank(), world.size()),
             it,
             opts.factor_tables,
         )
     } else {
         None
     };
+
+    if world.rank() == 0 {
+        print_factor_table_storage(&operator_data, &fock, one_body.as_ref());
+    }
 
     let mut m = if matches!(opts.full_m, SNOCIStorage::None) {
         None

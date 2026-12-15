@@ -1,15 +1,13 @@
 // noci/factorise/onebody/device.rs
 //! `DeviceOneBodyFactorisation`, the GPU counterpart of `OneBodyFactorisation` in `onebody.rs`,
-//! with its kernels in `device.cu`. Each type and method mirrors the host one of the same name: `DeviceOneBodyBlock`
-//! for `OneBodyBlock`, with `DeviceFactorisedOneBodyBlock`, `DeviceTransientOneBodyBlock` and
-//! `DeviceOrthogonalOneBodyBlock` for its forms, `DeviceOneBodyScratch` for `OneBodyScratch`, and
-//! `apply_one_body`, `contract_first`, `contract_second`, `apply_one_body_transient` and
-//! `apply_one_body_orthogonal` for the host methods, with contraction-form pairs applied by
-//! `DeviceContractedPair` in `contracted/device.rs`. The factor tables of factorised pairs, the
+//! with its kernels in `device.cu`. Device types use the `Device` prefix and paired
+//! operations use the `_device` suffix. `DeviceGeneratorContractions` applies the
+//! selected-generator rows with the same `DeviceContractedPair` as original references.
+//! The factor tables of factorised pairs, the
 //! spin strings of transient pairs, the contraction points of contracted pairs and the index arrays
 //! of the source and target determinants are uploaded once per factorisation. On every application,
 //! transient pairs generate and contract factor rows from the device Wick intermediates in batches.
-//! `apply_one_body` takes and returns vectors resident on the same GPU. The operator keeps
+//! `apply_one_body_device` takes and returns vectors resident on the same GPU. The operator keeps
 //! the chemistry scalar `T` of the host factorisation and acts on vectors of any Krylov scalar `R`
 //! the host pairs with it, with the kernels of each pairing loaded the first time it is applied.
 
@@ -30,8 +28,11 @@ use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
 use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
 
 // Parent/sibling imports.
-use super::super::contracted::{DeviceContractedKernels, DeviceContractedPair};
+use super::super::contracted::{
+    DeviceContractedKernels, DeviceContractedPair, DeviceContractionLayout,
+};
 use super::super::{FactorEntry, ParentSpinSpace, ordered_parent_pair};
+use super::generators::DeviceGeneratorContractions;
 use super::{OneBodyBlock, OneBodyContraction, OneBodyFactorisation};
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
@@ -259,6 +260,8 @@ pub(crate) struct DeviceOneBodyFactorisation<T: NOCIScalar> {
     pub(crate) device: Device,
     /// Parent pairs in the host factorisation's order.
     blocks: Vec<DeviceOneBodyBlock<T>>,
+    /// Cross-frame generator pairs already assigned to this MPI rank.
+    generators: Option<DeviceGeneratorContractions<T>>,
     /// Slater-Condon integrals of the orthonormal parents under the factorisation's Fock, read by
     /// the diagonal pairs.
     orthogonal: DeviceOrthogonal<T>,
@@ -420,6 +423,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                 Ok(Arc::clone(slot.insert(Arc::new(cached))))
             };
 
+        let mut layouts = vec![None::<Arc<DeviceContractionLayout>>; one_body.nparent];
         for block in &one_body.blocks {
             match block {
                 OneBodyBlock::Factorised(block) => {
@@ -581,11 +585,23 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                     );
 
                     blocks.push(DeviceOneBodyBlock::Contracted(Box::new(
-                        DeviceContractedPair::new(stream, block, &one_body.spin, dims)?,
+                        DeviceContractedPair::new(
+                            stream,
+                            block,
+                            &one_body.spin,
+                            &mut layouts,
+                            dims,
+                        )?,
                     )));
                 }
             }
         }
+
+        let generators = one_body
+            .generators
+            .as_ref()
+            .map(|host| DeviceGeneratorContractions::new(stream, host))
+            .transpose()?;
 
         // The factor-row grid aims for `BLOCKS` resident blocks per multiprocessor, and the
         // diagonal pairs of orthonormal parents read their Slater-Condon integrals.
@@ -597,6 +613,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             orthogonal,
             device,
             blocks,
+            generators,
             n,
             nparent: one_body.nparent,
             nscratch,
@@ -638,7 +655,9 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `self`: Device operator.
     /// # Returns:
     /// - `Result<DeviceOneBodyScratch<R>, DriverError>`: Zeroed buffers.
-    pub(super) fn scratch<R: NOCIScalar>(&self) -> Result<DeviceOneBodyScratch<R>, DriverError> {
+    pub(super) fn scratch_device<R: NOCIScalar>(
+        &self
+    ) -> Result<DeviceOneBodyScratch<R>, DriverError> {
         let stream = &self.device.stream;
 
         Ok(DeviceOneBodyScratch {
@@ -660,7 +679,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// # Returns:
     /// - `Result<CudaSlice<R::Device>, DriverError>`: The partial or complete product `y` on the
     ///   GPU.
-    pub(crate) fn apply_one_body<R: NOCIScalar>(
+    pub(crate) fn apply_one_body_device<R: NOCIScalar>(
         &self,
         wicks: Option<&DeviceWicks<T>>,
         x: &CudaSlice<R::Device>,
@@ -717,7 +736,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                 DeviceOneBodyBlock::Transient(block) => {
                     let wicks = wicks.expect("transient pairs need the Wick intermediates");
                     let rows = rows.as_mut().expect("transient pairs need factor rows");
-                    self.apply_one_body_transient(
+                    self.apply_one_body_transient_device(
                         kernels,
                         block,
                         wicks,
@@ -733,13 +752,21 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                     if (block.target_parent * self.nparent + block.source_parent) % nworker
                         == worker =>
                 {
-                    block.apply_pair(&kernels.contracted, stream, (x, &mut y), lambda)?
+                    block.apply_pair_device(&kernels.contracted, stream, (x, &mut y), lambda)?
                 }
                 DeviceOneBodyBlock::Contracted(_) => {}
-                DeviceOneBodyBlock::Orthogonal(block) => {
-                    self.apply_one_body_orthogonal(kernels, block, (x, &mut y), lambda, partition)?
-                }
+                DeviceOneBodyBlock::Orthogonal(block) => self.apply_one_body_orthogonal_device(
+                    kernels,
+                    block,
+                    (x, &mut y),
+                    lambda,
+                    partition,
+                )?,
             }
+        }
+
+        if let Some(generators) = &self.generators {
+            generators.apply_device(&kernels.contracted, stream, x, &mut y, lambda)?;
         }
 
         Ok(y)
@@ -897,7 +924,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// Generate and consume batches of first-spin rows, then second-spin rows, in the host's
     /// contraction order. A stream orders each read before the next batch overwrites the factors.
     #[allow(clippy::too_many_arguments)]
-    fn apply_one_body_transient<R: NOCIScalar>(
+    fn apply_one_body_transient_device<R: NOCIScalar>(
         &self,
         kernels: &DeviceOneBodyKernels,
         block: &DeviceTransientOneBodyBlock,
@@ -983,7 +1010,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `partition`: Worker index and worker count for target alpha rows.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds this pair's contribution into `y`.
-    fn apply_one_body_orthogonal<R: NOCIScalar>(
+    fn apply_one_body_orthogonal_device<R: NOCIScalar>(
         &self,
         kernels: &DeviceOneBodyKernels,
         block: &DeviceOrthogonalOneBodyBlock<T>,
