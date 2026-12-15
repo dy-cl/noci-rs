@@ -23,7 +23,7 @@ mod exchange;
 mod fri;
 mod ownership;
 mod report;
-mod restart;
+pub(crate) mod restart;
 mod rng;
 mod run;
 mod shift;
@@ -43,7 +43,7 @@ pub(crate) use fri::{
     compress_sparse, cutoff_candidate, pivotal_push, resolve_pivotal, target_cutoff,
 };
 pub(crate) use ownership::{owner, owner_words};
-pub(crate) use report::{print_table_header, print_table_row};
+pub(crate) use report::{print_table_header, print_table_row, stop_requested};
 pub(crate) use restart::{basis_hash, read_restart, restart_seed, write_restart};
 pub(crate) use rng::{rank_seed, stream};
 pub(crate) use run::{run, spawn_on_workers};

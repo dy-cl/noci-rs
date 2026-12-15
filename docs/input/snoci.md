@@ -48,9 +48,15 @@ snoci = {
 | `preconditioner` | string | `"woodbury"` | GMRES preconditioner: `"none"`, `"diag"` (inverse diagonal of the projected operator) or `"woodbury"` (diagonal plus a rank-2 correction for the projection). `"none"` skips building the diagonals. |
 | `full_m` | string | `"none"` | Store the full candidate–candidate operator ${}^{xJ,wI}M^{(k)}$: `"none"`, `"ram"` or `"disk"`. With `"none"`, products are formed on demand, in contraction form or from the factorised tables; without Wick intermediates this requires every pair of different references to be in contraction form. |
 | `factor_tables` | string | `"ram"` | Storage of the spin-factorised one-body tables used when `full_m = "none"`: `"none"`, `"ram"` or `"disk"`. Pairs of references, the same one or two different ones, whose candidates have at most two replacements are applied in contraction form and need no tables, so the tables matter only for higher excitation orders. |
-| `gmres.max_iter` | integer | `100` | Maximum GMRES iterations per solve. |
+| `gmres.max_iter` | integer | `100` | Maximum cumulative GMRES iterations per solve, including restored iterations. |
 | `gmres.restart` | integer | `200` | GMRES restart dimension. |
 | `gmres.res_tol` | number | `1e-8` | GMRES residual RMS tolerance. |
 
 Disk files for `full_m` and `factor_tables` are written to [`wicks.cachedir`](wicks.md). SNOCI
 runs with real and holomorphic references; holomorphic references always use complex arithmetic.
+
+## Saving a solve
+
+Use [the restart fields in `write`](write.md#snoci-and-noci-pt2-restarts) to checkpoint
+the selected space and first-order amplitudes. The disk interval counts GMRES cycles.
+`gmres.restart` controls how many Krylov directions fit in one cycle.

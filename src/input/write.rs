@@ -25,7 +25,7 @@ pub struct WriteOptions {
     pub write_dir: String,
     /// Optional restart output path.
     pub write_restart: Option<String>,
-    /// Write the stochastic restart every this many iterations.
+    /// Stochastic iterations or completed GMRES cycles between restart writes.
     pub write_restart_interval: Option<usize>,
     /// Optional restart input path.
     pub read_restart: Option<String>,

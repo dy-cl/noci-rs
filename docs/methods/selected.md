@@ -114,6 +114,17 @@ The contraction form needs no Wick intermediates, and the QMC overlap products u
 the spin-factorised tables and Wick intermediates (`factor_tables`). MPI
 distributes the products across ranks and Rayon parallelises the matrix elements within each rank.
 
+### Restarting a linear solve
+
+At a completed GMRES cycle the updated amplitudes determine the true residual and the next
+Krylov space. An [interrupted cycle](../input/write.md#snoci-and-noci-pt2-restarts) stores the
+amplitudes at the start of the cycle, the $k+1$ Arnoldi vectors, the rotated Hessenberg matrix,
+the rotated right-hand side and the Givens rotations. The next inner step continues from
+$q_k$. The right preconditioner $P^{-1}$ is linear, so the correction
+$P^{-1}\sum_j y_j q_j$ can be formed when the cycle ends without storing preconditioned
+vectors as well. If the recovered NOCI state has a different overall phase, the amplitudes
+and Arnoldi vectors acquire the same phase. The small least-squares problem is unchanged.
+
 ### Imaginary shifts
 
 Where a projected candidate is nearly degenerate with the NOCI state, ${}^{xJ,wI}M^{(k)}$ is nearly

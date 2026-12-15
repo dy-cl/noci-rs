@@ -127,6 +127,10 @@ An eigenvalue at round-off level means an exact null direction, and `unshifted` 
   across devices. This can leave room for a larger `snoci.gmres.restart` when all ranks
   use the GPU operator. Allow space on each GPU for the operator and its work buffers.
 
+- **For long solves**, set [`write.write_restart_interval`](../input/write.md#snoci-and-noci-pt2-restarts)
+  to `1` to keep the latest completed cycle. Use `touch STOP` to save a live Krylov basis before
+  ending a job. Choose a path shared by all ranks and allow time to write every column.
+
 ## Performance
 
 - **Keep Wick intermediates enabled.** They are much faster for excited determinants and are
