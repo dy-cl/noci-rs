@@ -1330,10 +1330,7 @@ where
             && compress(&mut cycle, &rtrue)
         {
             if print != GMRESPrint::Silent {
-                println!(
-                    "  GMRES-DR retained {} harmonic Ritz directions.",
-                    cycle.retained()
-                );
+                println!("  Retained vectors:   {}", cycle.retained());
             }
             retained = Some(cycle);
         }
