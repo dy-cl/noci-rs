@@ -55,17 +55,20 @@ snoci = {
 Disk files for `full_m` and `factor_tables` are written to [`wicks.cachedir`](wicks.md). SNOCI
 runs with real and holomorphic references; holomorphic references always use complex arithmetic.
 
-With `full_m = "none"`, the same memory check runs on CPU and GPU for each
-NOCI-PT2 solve. If a rank cannot store its generator pairs, all ranks use the original
-references. If the requested factor tables would exceed the remaining memory, the
-operator regenerates rows from the Wick intermediates. Even `"none"` needs space
-for the GMRES basis and operator work arrays.
+With `full_m = "none"`, CPU and GPU solves check memory for each ordered pair of
+selected determinants. Pairs that fit use biorthogonal contractions. The remaining
+pairs use spin-factorised products in the original orbital frames. If the requested
+factor tables do not fit, SNOCI regenerates the rows from the Wick intermediates.
+Even `"none"` needs space for the GMRES basis and operator work arrays. If no
+rank can hold the spin intermediates, SNOCI uses direct matrix elements and
+reports zero biorthogonal pairs.
 
 For a solve with multiple orbital frames, `Biorthogonalised all orbitals` is `true`
 when every required pair uses biorthogonal occupied and virtual orbitals. A `false`
-entry gives the pair count and reason. A count marked `estimated` describes how many
-pairs would fit in memory. SNOCI still uses the original references if the full set
-does not fit.
+entry reports the number actually biorthogonalised, the total and the reason.
+For example, `false (54/70 pairs, insufficient host memory on rank 1)` means that
+54 ordered pairs use biorthogonal contractions and the other 16 use the original
+spin factorisation.
 
 ## Saving a solve
 

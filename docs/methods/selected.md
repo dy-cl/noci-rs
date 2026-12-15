@@ -160,9 +160,13 @@ the selection rule changes.
 Both CPU and GPU products use the same groups. MPI distributes ordered pairs of
 groups across ranks. Each pair contributes at the original target indices before
 the usual reduction. Same-frame products and blocks already covered by the original
-contractions keep their existing treatment. If any group pair cannot be contracted,
-the entire original block retains its previous treatment, including spin-factorised
-tables (`factor_tables`) where needed.
+contractions keep their existing treatment.
+
+Each rank keeps the pairs it can store and transform. Ranks share which pairs were
+successfully biorthogonalised. For each target group, this leaves a list of source
+groups to evaluate in the original orbital frames. Targets with the same list share
+a spin-factorised product restricted to those sources. Each ordered pair therefore
+contributes once, even when only part of a target row fits.
 
 The contraction avoids storing dense same-spin factors for covered blocks. The number
 of ordered group pairs can grow quadratically with the number of selected determinants.
@@ -184,16 +188,17 @@ if other processes consume memory during setup.
 The log counts ordered bra–ket pairs between distinct, nonempty orbital frames.
 A block in the original singles and doubles space counts once. When a block requires
 local references, each ordered pair of local references counts once. Same-frame
-products are excluded. On a memory refusal, the estimated number that fit is the sum
-of the counts from all ranks in the existing pair order. This estimate does not
-change which candidates enter the solve.
+products are excluded. The numerator counts the pairs actually biorthogonalised
+across all ranks.
 
-If any rank lacks space for its generator pairs, all ranks use the original frame
-products. When the tables do not fit, Wick rows can be regenerated in batches. If
-the first contraction buffers also exceed the budget, the operator falls back to
-direct matrix elements. The printed `factor_tables` estimate covers only the raw
-tables for the uncovered blocks, even when rows are regenerated. These choices
-preserve the candidate space, selection rule and GMRES parameters.
+The remaining spin products are distributed among ranks with room for their work
+arrays. If necessary, SNOCI releases pairs from the end of the local lists to make
+room. Ranks able to store the requested tables share the work. Otherwise, Wick rows
+are regenerated in batches. If even the original first contraction buffers exceed
+the budget, the operator falls back to direct matrix elements. The printed
+`factor_tables` estimate covers the raw tables for the uncovered products, even
+when rows are regenerated. These choices preserve the candidate space, selection
+rule and GMRES parameters.
 
 ### Deflated restarting
 
