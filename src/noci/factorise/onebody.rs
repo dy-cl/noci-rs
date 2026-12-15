@@ -43,6 +43,38 @@ use super::contracted::{ContractedPair, DOTCHUNK, contractible};
 use super::storage::{OneBodyFactorStorage, OneBodyStoragePlan};
 use super::{SpinFactorisation, ordered_parent_pair};
 
+/// Ordered, nonempty cross-frame orbital transformations for one NOCI-PT2 solve.
+/// A block uses either its original references or every pair of its local references.
+#[derive(Default)]
+struct OrbitalPairs {
+    /// Required pairs, including any that need the original factor rows.
+    total: usize,
+    /// Pairs covered, or the estimated capacity when a memory check declined the set.
+    fit: usize,
+    /// Limiting memory pool and rank, if applicable.
+    limit: Option<String>,
+}
+
+impl OrbitalPairs {
+    /// Print the same summary for host and device solves on rank zero.
+    /// # Arguments:
+    /// - `self`: Coverage across all ranks, excluding same-frame products.
+    fn print(&self) {
+        if self.total == 0 {
+            return;
+        }
+        let (fit, total) = (self.fit, self.total);
+        let label = "  Biorthogonalised all orbitals:";
+        if let Some(reason) = &self.limit {
+            println!("{label} false (estimated {fit}/{total} pairs fit, {reason})");
+        } else if fit == total {
+            println!("{label} true");
+        } else {
+            println!("{label} false ({fit}/{total} pairs, orbital transformation unavailable)");
+        }
+    }
+}
+
 /// Persistent one-body block for one ordered source-target parent pair `QP`.
 enum OneBodyBlock<T: NOCIScalar> {
     /// Same-parent standard Slater-Condon sparse one-body action, for pairs outside the
@@ -193,6 +225,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         let nparent = spin.parents.len();
         let rank = world.rank();
         let mut blocks = Vec::with_capacity(nparent * nparent);
+        let mut orbitals = OrbitalPairs::default();
 
         // Build the fixed blocks first. Defer storage of the remaining factor rows until
         // the memory check has accounted for these blocks and the Krylov scalar R.
@@ -200,6 +233,14 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             for source_parent in 0..nparent {
                 let contracted =
                     ContractedPair::new((target_parent, source_parent), &spin, data, Some(fock));
+
+                if target_parent != source_parent
+                    && !spin.parents[target_parent].entries.is_empty()
+                    && !spin.parents[source_parent].entries.is_empty()
+                {
+                    orbitals.total += 1;
+                    orbitals.fit += usize::from(contracted.is_some());
+                }
 
                 if let Some(block) = contracted {
                     blocks.push(OneBodyBlock::Contracted(block));
@@ -234,8 +275,18 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         }
 
         let mut memory = OneBodyMemory::new::<T, R>(data, &spin, &blocks, world);
-        let generators =
-            GeneratorContractions::new(data, fock, &spin, selected, world, &mut memory);
+        let generators = GeneratorContractions::new(
+            data,
+            fock,
+            &spin,
+            selected,
+            world,
+            &mut memory,
+            &mut orbitals,
+        );
+        if rank == 0 {
+            orbitals.print();
+        }
         blocks.retain(|block| match block {
             OneBodyBlock::Transient(b) => !generators
                 .as_ref()
