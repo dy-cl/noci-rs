@@ -387,20 +387,16 @@ fn solve_pt2_state<T, R, C>(
         projection: &projection,
     };
 
-    if world.rank() == 0 {
-        print_candidate_m_storage::<T>(op.candidates.len());
-    }
-
     // Without a stored operator, products go through the spin factorisation whenever every
     // parent pair can be served, with or without Wick intermediates.
     let one_body = if matches!(opts.full_m, SNOCIStorage::None) {
         let cache = input.wicks.cachedir.as_deref().unwrap_or(".");
-        OneBodyFactorisation::new(
+        OneBodyFactorisation::new::<R>(
             &operator_data,
             &fock,
             std::path::Path::new(cache),
             (space, selected_space),
-            (world.rank(), world.size()),
+            world,
             it,
             opts.factor_tables,
         )
@@ -409,6 +405,7 @@ fn solve_pt2_state<T, R, C>(
     };
 
     if world.rank() == 0 {
+        print_candidate_m_storage::<T>(op.candidates.len());
         print_factor_table_storage(&operator_data, &fock, one_body.as_ref());
     }
 

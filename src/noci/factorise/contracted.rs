@@ -35,7 +35,7 @@ use super::{SpinFactorisation, StringSlot};
 /// Largest same-spin replacement rank applied in contraction form.
 pub(super) const CONTRACTRANK: usize = 2;
 /// Extrapolation points `\epsilon` for deformed near-zero occupied overlaps.
-const EPSNODES: [f64; 6] = [1.0, -1.0, 2.0, -2.0, 3.0, -3.0];
+pub(super) const EPSNODES: [f64; 6] = [1.0, -1.0, 2.0, -2.0, 3.0, -3.0];
 /// Minimum number of target determinants per Rayon task when one spin string's products are split.
 pub(super) const DOTCHUNK: usize = 64;
 /// Class-3 columns applied together as one batch per Rayon task.
@@ -70,7 +70,7 @@ pub(super) struct ContractedPair<T: NOCIScalar> {
 /// One spin at one deformation point. The bra is `x` and the ket is `w`.
 /// Tildes denote Löwdin-paired occupied orbitals. Bars denote the dual orbital
 /// sets with `\langle{}^x\bar\psi_p|{}^w\bar\psi_q\rangle = \delta_{pq}`.
-struct ContractionPoint<T: NOCIScalar> {
+pub(super) struct ContractionPoint<T: NOCIScalar> {
     /// Lagrange weight times the reference overlap `{}^{xw}S = \det {}^{xw}S_{oo}`.
     scale: T,
     /// `G = ({}^{xw}S_{oo})^{-1}`, giving `{}^w\bar C_o = {}^w C_o G`.
@@ -106,6 +106,15 @@ struct StringAmplitudes<R: NOCIScalar> {
 }
 
 impl<T: NOCIScalar> ContractedPair<T> {
+    /// Count the point matrices copied to the device for this pair.
+    /// # Arguments:
+    /// - `self`: Stored pair in the original reference frame.
+    /// # Returns:
+    /// - `(usize, usize)`: Alpha and beta interpolation counts.
+    pub(super) fn point_counts(&self) -> (usize, usize) {
+        (self.alpha.len(), self.beta.len())
+    }
+
     /// Prepare the contraction form of one ordered parent pair `QP`, when `contractible` holds and
     /// every near-zero occupied overlap can be extrapolated.
     /// # Arguments:

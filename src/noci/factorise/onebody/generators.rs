@@ -12,6 +12,7 @@ pub(super) use device::DeviceGeneratorContractions;
 use std::ops::Range;
 
 // External crate imports.
+use mpi::topology::Communicator;
 use rayon::prelude::*;
 
 // Crate-root imports.
@@ -22,6 +23,7 @@ use crate::elements::{FockData, NOCIData};
 // Parent/sibling imports.
 use super::super::SpinFactorisation;
 use super::super::contracted::{CONTRACTRANK, ContractedPair, contractible};
+use super::memory::{OneBodyMemory, unanimous};
 
 /// Local references for cross-frame blocks that exceed the original contraction rank.
 /// Only the occupations used to describe the replacements change.
@@ -84,7 +86,8 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
     /// - `fock`: Generalised Fock matrix of the corrected state.
     /// - `original`: Spin strings in the original frames.
     /// - `selected`: Full determinant space and selected indices in promotion order.
-    /// - `partition`: MPI rank and number of ranks.
+    /// - `world`: Ranks sharing the generator pairs.
+    /// - `memory`: Remaining host and device memory for the one-body operator.
     /// # Returns:
     /// - The local contraction plan, or `None` when no original frame pair can use it.
     pub(super) fn new(
@@ -92,7 +95,8 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
         fock: &FockData<'_, T>,
         original: &SpinFactorisation,
         selected: (&NOCISpace<T>, &[NOCIIndex]),
-        partition: (usize, usize),
+        world: &impl Communicator,
+        memory: &mut OneBodyMemory,
     ) -> Option<Self> {
         // Original SD blocks and same-frame Slater–Condon products have their own plans.
         let nframe = original.nparents();
@@ -110,6 +114,19 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
         // Re-intern each physical occupation relative to its selected generator. The normal
         // spin-string constructor supplies the phases of the new hole and particle order.
         let groups = Self::groups(data, selected)?;
+        // Check the temporary candidate copy before re-interning millions of occupations.
+        let entries = data.space.len() as u128;
+        let temporary = size_of_val(&data.space.pairs[..]) as u128
+            + size_of_val(&data.space.labels[..]) as u128;
+        if !memory.check(
+            world,
+            temporary,
+            48 * entries,
+            "Generator pairs:",
+            "using original frames",
+        ) {
+            return None;
+        }
         let (space, _) = selected;
         let mut frames = vec![Vec::new(); nframe];
         let mut parents = Vec::with_capacity(groups.len());
@@ -133,38 +150,52 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
         let references = local.subset(&[]);
         drop(local);
 
-        // Every rank must agree on coverage, including ranks that own no pairs in a block.
-        // If a pairing is singular beyond the deformation order, discard the entire block
-        // and leave its original spin-factorised product in place.
+        // Size exactly the same ordered pairs as this rank will build and apply.
         let local_data = NOCIData::new(data.ao, &references, data.input, data.tol, None);
-        let mut covered = vec![vec![false; nframe]; nframe];
-        let mut rows = (0..spin.nparents()).map(|_| Vec::new()).collect::<Vec<_>>();
-        let (worker, nworker) = partition;
+        let (worker, nworker) = (world.rank() as usize, world.size() as usize);
+        let owned = |t: usize, s: usize| (t * spin.nparents() + s) % nworker == worker;
+        let eligible = |q, p| q != p && !contractible(original, (q, p));
+        let mut pairs = vec![Vec::new(); nframe];
         for (q, targets) in frames.iter().enumerate() {
             for (p, sources) in frames.iter().enumerate() {
-                if q == p
-                    || targets.is_empty()
-                    || sources.is_empty()
-                    || contractible(original, (q, p))
-                {
-                    continue;
+                if !targets.is_empty() && !sources.is_empty() && eligible(q, p) {
+                    pairs[q].push(p);
                 }
+            }
+        }
+        let mut remaining = *memory;
+        if !remaining.reserve_generators(&local_data, &spin, &frames, &pairs, owned, world) {
+            return None;
+        }
 
+        // Every rank must agree on coverage, including ranks that own no pairs in a block.
+        // A singular pairing beyond the deformation order invalidates the whole frame block.
+        let mut covered = vec![vec![false; nframe]; nframe];
+        let mut rows = (0..spin.nparents()).map(|_| Vec::new()).collect::<Vec<_>>();
+        for (q, targets) in frames.iter().enumerate() {
+            for &p in &pairs[q] {
+                let sources = &frames[p];
                 let block = targets
                     .par_iter()
                     .map(|&t| {
                         let mut row = Vec::new();
                         for &s in sources {
-                            let pair = ContractedPair::new((t, s), &spin, &local_data, Some(fock))?;
-                            if (t * spin.nparents() + s) % nworker == worker {
-                                row.push(pair);
+                            if owned(t, s) {
+                                row.push(ContractedPair::new(
+                                    (t, s),
+                                    &spin,
+                                    &local_data,
+                                    Some(fock),
+                                )?);
                             }
                         }
                         Some((t, row))
                     })
                     .collect::<Option<Vec<_>>>();
 
-                if let Some(block) = block {
+                if unanimous(world, block.is_some())
+                    && let Some(block) = block
+                {
                     covered[q][p] = true;
                     for (t, row) in block {
                         rows[t].extend(row);
@@ -173,7 +204,11 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
             }
         }
 
-        covered.iter().flatten().any(|&v| v).then_some(Self {
+        if !covered.iter().flatten().any(|&v| v) {
+            return None;
+        }
+        *memory = remaining;
+        Some(Self {
             references,
             spin,
             rows,

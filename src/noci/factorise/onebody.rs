@@ -4,6 +4,7 @@
 #[cfg(feature = "gpu")]
 mod device;
 mod generators;
+mod memory;
 
 // Crate-visible type re-exports.
 #[cfg(feature = "gpu")]
@@ -14,6 +15,7 @@ use std::ops::Range;
 use std::path::Path;
 
 // External crate imports.
+use mpi::topology::Communicator;
 use ndarray::Array1;
 use rayon::prelude::*;
 
@@ -36,6 +38,7 @@ use crate::input::SNOCIStorage;
 
 // Parent/sibling imports.
 use self::generators::GeneratorContractions;
+use self::memory::OneBodyMemory;
 use super::contracted::{ContractedPair, DOTCHUNK, contractible};
 use super::storage::{OneBodyFactorStorage, OneBodyStoragePlan};
 use super::{SpinFactorisation, ordered_parent_pair};
@@ -171,42 +174,30 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `fock`: Current generalised-Fock data, already reflected in Wick intermediates.
     /// - `cache`: Directory for persistent file-backed factor blocks.
     /// - `selected`: Full space and its selected determinants in promotion order.
-    /// - `partition`: MPI rank and rank count for pair ownership and cache filenames.
+    /// - `world`: Ranks sharing the solve and choosing the same representation.
     /// - `iteration`: SNOCI iteration used in factor-cache filenames.
     /// - `storage`: Requested persistent factor-table storage backend.
     /// # Returns
     /// - `Option<OneBodyFactorisation<T>>`: Cached spin-factorised one-body operator, or `None`
-    ///   when a pair needs factor rows and no Wick intermediates are available.
-    pub(crate) fn new(
+    ///   when Wick rows are unavailable or the spin intermediates exceed available memory.
+    pub(crate) fn new<R: NOCIScalar>(
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
         cache: &Path,
         selected: (&NOCISpace<T>, &[NOCIIndex]),
-        partition: (i32, i32),
+        world: &impl Communicator,
         iteration: usize,
         storage: SNOCIStorage,
     ) -> Option<Self> {
         let spin = SpinFactorisation::new(data);
         let nparent = spin.parents.len();
-        let (rank, size) = partition;
-        let generators =
-            GeneratorContractions::new(data, fock, &spin, selected, (rank as usize, size as usize));
-        let wicks = data.input.wicks.enabled && data.wicks.is_some();
-
+        let rank = world.rank();
         let mut blocks = Vec::with_capacity(nparent * nparent);
-        let mut storage_plan = OneBodyStoragePlan::new(cache, rank, iteration, storage);
 
-        // Choose a representation per ordered parent pair: the contraction form for every pair it
-        // covers, same-parent or not; otherwise exact orthogonal Slater-Condon blocks for an
-        // orthonormal parent, transient evaluation, or persistent spin factors.
+        // Build the fixed blocks first. Defer storage of the remaining factor rows until
+        // the memory check has accounted for these blocks and the Krylov scalar R.
         for target_parent in 0..nparent {
             for source_parent in 0..nparent {
-                if generators
-                    .as_ref()
-                    .is_some_and(|g| g.covered[target_parent][source_parent])
-                {
-                    continue;
-                }
                 let contracted =
                     ContractedPair::new((target_parent, source_parent), &spin, data, Some(fock));
 
@@ -221,9 +212,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                         data.space,
                         &fock.fock_mocache[target_parent],
                     )));
-                } else if !wicks {
-                    return None;
-                } else if matches!(storage, SNOCIStorage::None) {
+                } else {
                     let target = &spin.parents[target_parent];
                     let source = &spin.parents[source_parent];
                     let contraction = select_one_body_contraction(
@@ -240,14 +229,42 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                         source_parent,
                         contraction,
                     }));
-                } else {
-                    blocks.push(OneBodyBlock::Factorised(build_one_body_factor_tables(
-                        &spin,
-                        data,
-                        &mut storage_plan,
-                        target_parent,
-                        source_parent,
-                    )));
+                }
+            }
+        }
+
+        let mut memory = OneBodyMemory::new::<T, R>(data, &spin, &blocks, world);
+        let generators =
+            GeneratorContractions::new(data, fock, &spin, selected, world, &mut memory);
+        blocks.retain(|block| match block {
+            OneBodyBlock::Transient(b) => !generators
+                .as_ref()
+                .is_some_and(|g| g.covered[b.target_parent][b.source_parent]),
+            _ => true,
+        });
+
+        // The original representation also has to fit. A transient block regenerates exactly
+        // the same rows from the Wick intermediates without keeping the dense tables.
+        if blocks
+            .iter()
+            .any(|b| matches!(b, OneBodyBlock::Transient(_)))
+        {
+            if !data.input.wicks.enabled || data.wicks.is_none() {
+                return None;
+            }
+            let storage = memory.factor_storage::<T, R>(&spin, &blocks, storage, world)?;
+            if !matches!(storage, SNOCIStorage::None) {
+                let mut plan = OneBodyStoragePlan::new(cache, rank, iteration, storage);
+                for block in &mut blocks {
+                    if let OneBodyBlock::Transient(b) = block {
+                        *block = OneBodyBlock::Factorised(build_one_body_factor_tables(
+                            &spin,
+                            data,
+                            &mut plan,
+                            b.target_parent,
+                            b.source_parent,
+                        ));
+                    }
                 }
             }
         }
@@ -262,10 +279,14 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             device: None,
         };
 
-        // Upload the finished host operator, keeping it on the host if no GPU can take it.
+        // If any upload fails, keep all ranks on the host. The device budget assumes
+        // the same distributed basis as the subsequent GMRES solve.
         #[cfg(feature = "gpu")]
         let one_body = {
-            let device = match DeviceOneBodyFactorisation::new(&one_body, data, fock) {
+            let upload = memory
+                .device
+                .and_then(|_| DeviceOneBodyFactorisation::new(&one_body, data, fock));
+            let device = match upload {
                 Some(Ok(device)) => Some(device),
                 Some(Err(e)) => {
                     if rank == 0 {
@@ -278,7 +299,11 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                 None => None,
             };
 
-            Self { device, ..one_body }
+            let ready = memory::unanimous(world, device.is_some());
+            Self {
+                device: device.filter(|_| ready),
+                ..one_body
+            }
         };
 
         // `F_{II}` and `S_{II}` of the generalised Fock operator just factorised.
