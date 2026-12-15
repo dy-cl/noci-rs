@@ -47,13 +47,20 @@ snoci = {
 | `follow` | boolean | `true` | Follow the corrected states through a scan and through the SNOCI iterations: each later solve corrects the NOCI states with the largest overlaps $\lvert c_\text{prev}^\dagger S c\rvert$ with those corrected before, so the same states are corrected when their energy order changes. Each followed state prints its NOCI state and overlap. `false` corrects the listed roots by energy order everywhere. |
 | `preconditioner` | string | `"woodbury"` | GMRES preconditioner: `"none"`, `"diag"` (inverse diagonal of the projected operator) or `"woodbury"` (diagonal plus a rank-2 correction for the projection). `"none"` skips building the diagonals. |
 | `full_m` | string | `"none"` | Store the full candidate–candidate operator ${}^{xJ,wI}M^{(k)}$: `"none"`, `"ram"` or `"disk"`. With `"none"`, products are formed on demand, in contraction form or from the factorised tables; without Wick intermediates this requires every pair of different references to be in contraction form. |
-| `factor_tables` | string | `"ram"` | Storage of the spin-factorised one-body tables used when `full_m = "none"`: `"none"`, `"ram"` or `"disk"`. Contracted blocks need no factor tables. For singles and doubles, SNOCI can also [group candidates by selected determinant](../methods/selected.md#selected-determinants-as-local-references) across orbital frames. The contraction data for each pair still use memory with `"none"`. |
+| `factor_tables` | string | `"ram"` | Storage of the spin-factorised one-body tables used when `full_m = "none"`: `"none"`, `"ram"` or `"disk"`. Contracted blocks need no factor tables. For singles and doubles, SNOCI can also [group candidates by selected determinant](../methods/selected.md#selected-determinants-as-local-references) across orbital frames. SNOCI checks available memory before storing generator pairs or factor tables. |
 | `gmres.max_iter` | integer | `100` | Maximum cumulative GMRES iterations per solve, including restored iterations. |
 | `gmres.restart` | integer | `200` | Total Krylov dimension. [GMRES-DR](../methods/selected.md#deflated-restarting) retains up to one quarter of these directions, capped at 24, after an unconverged full cycle. |
 | `gmres.res_tol` | number | `1e-8` | GMRES residual RMS tolerance. |
 
 Disk files for `full_m` and `factor_tables` are written to [`wicks.cachedir`](wicks.md). SNOCI
 runs with real and holomorphic references; holomorphic references always use complex arithmetic.
+
+With `full_m = "none"`, the same memory check runs on CPU and GPU for each
+NOCI-PT2 solve. If a rank cannot store its generator pairs, all ranks use the original
+references. If the requested factor tables would exceed the remaining memory, the
+operator regenerates rows from the Wick intermediates. Even `"none"` needs space
+for the GMRES basis and operator work arrays. The log identifies the limiting memory
+pool and, for MPI runs, the rank.
 
 ## Saving a solve
 

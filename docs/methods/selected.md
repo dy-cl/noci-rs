@@ -166,8 +166,26 @@ tables (`factor_tables`) where needed.
 
 The contraction avoids storing dense same-spin factors for covered blocks. The number
 of ordered group pairs can grow quadratically with the number of selected determinants.
-The printed `factor_tables` estimate excludes the orbital transformations, reference
-products and work arrays used by the contractions.
+Before building these pairs, each rank estimates its local storage for the orbital
+transformations, reference products, spin strings and work arrays. Each spin needs one
+set of transformations for a nonsingular overlap and one more for each near-zero
+occupied overlap. If the bounds on this storage straddle the available memory, the
+rank counts the near-zero singular values before committing to the allocation.
+
+The host operator remains resident during GPU solves, so GPU ranks check both RAM and
+device memory. Ranks share the available RAM on their node and the free memory of
+each GPU they use. On Linux the RAM estimate also accounts for finite cgroup v2 and
+process address-space limits. The check sets aside space for the GMRES basis, working
+vectors and a 10% margin. It uses the same row distribution as the solver for a
+distributed GPU basis. These estimates cannot guarantee that allocations will succeed
+if other processes consume memory during setup.
+
+If any rank lacks space for its generator pairs, all ranks use the original frame
+products. When the tables do not fit, Wick rows can be regenerated in batches. If
+the first contraction buffers also exceed the budget, the operator falls back to
+direct matrix elements. The printed `factor_tables` estimate covers only the raw
+tables for the uncovered blocks, even when rows are regenerated. These choices
+preserve the candidate space, selection rule and GMRES parameters.
 
 ### Deflated restarting
 

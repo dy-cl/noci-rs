@@ -35,13 +35,13 @@ impl ArnoldiRows {
     /// - `n`: Full length of one basis column.
     /// - `lanes`: Number of doubles per entry, one for real or two for complex.
     /// # Returns:
-    /// - `Option<Self>`: Row layout, or `None` for a replicated basis on every rank.
-    pub(crate) fn new(
+    /// - `Option<Range<usize>>`: Local rows, or `None` for a replicated basis on every rank.
+    pub(crate) fn local_rows(
         world: &impl Communicator,
         device: bool,
         n: usize,
         lanes: usize,
-    ) -> Option<Self> {
+    ) -> Option<Range<usize>> {
         let size = world.size() as usize;
         // Keep the original path for one rank, empty blocks or an MPI count overflow.
         if size == 1 || n < size || n > i32::MAX as usize / lanes {
@@ -56,7 +56,25 @@ impl ArnoldiRows {
             return None;
         }
 
-        let local = interval(n, world.rank() as usize, size);
+        Some(interval(n, world.rank() as usize, size))
+    }
+
+    /// Prepare the collective operations for a distributed Arnoldi basis.
+    /// # Arguments:
+    /// - `world`: Ranks applying the operator.
+    /// - `device`: Whether this rank can use the GPU operator.
+    /// - `n`: Full length of one basis column.
+    /// - `lanes`: Number of doubles per entry, one for real or two for complex.
+    /// # Returns:
+    /// - `Option<Self>`: Row layout, or `None` for a replicated basis on every rank.
+    pub(crate) fn new(
+        world: &impl Communicator,
+        device: bool,
+        n: usize,
+        lanes: usize,
+    ) -> Option<Self> {
+        let local = Self::local_rows(world, device, n, lanes)?;
+        let size = world.size() as usize;
         let (counts, offsets) = (0..size)
             .map(|rank| {
                 let rows = interval(n, rank, size);
