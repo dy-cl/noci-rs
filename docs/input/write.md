@@ -75,9 +75,10 @@ the previous complete file.
 
 With periodic writes enabled, hitting `snoci.gmres.max_iter` during an unconverged solve
 also saves and stops before promoting candidates. Increase that cumulative limit to continue.
-To restore an unfinished cycle with $k$ completed inner steps, retain the same preconditioner,
-set `snoci.gmres.restart` to at least $k$ and allow more than the saved total step count.
-Keeping the same restart dimension preserves the original cycle boundaries.
+For an unfinished solve, keep the same preconditioner and allow more than the saved total
+step count. The restart dimension must accommodate the $k$ occupied columns, including the
+$d$ retained directions, and must exceed $d$. Keeping the same dimension preserves the
+original cycle boundaries.
 
 Keep the same molecule, reference orbitals, excitation orders, roots, state following and
 imaginary shifts. The MPI rank count, GMRES restart dimension and operator storage may change.
@@ -105,15 +106,18 @@ the basis rows that it now owns.
 | `rank_0/values/roots`, `shifts`, `coefficients` | Resolved root indices, requested imaginary shifts and current NOCI coefficients as real and imaginary pairs. The coefficients align the phase on recovery. |
 | `rank_0/values/iterations`, `cycles`, `residuals` | Cumulative GMRES steps, completed cycles and last true RMS residual for each saved solve. |
 
-Only a mid-cycle stop adds the following datasets. The active amplitudes and true residual
-then refer to the **start** of the saved cycle. The step count includes the $k$ completed
-inner steps, and the cycle count includes only completed cycles.
+An unfinished solve can also contain an `arnoldi` group. At a deflated restart only the
+$d$ retained directions and one residual direction are needed. A mid-cycle stop saves
+all $k+1$ live vectors. The active amplitudes and true residual refer to the **start** of
+that cycle. The step count includes the $k-d$ new operator applications made so far. A
+completed NOCI-PT2 solve or SNOCI iteration has no `arnoldi` group.
 
 | HDF5 path | Contents |
 | --- | --- |
 | `rank_i/arnoldi/vectors` | $k+1$ Arnoldi vectors of shape `(k+1, candidates in group, 2)`, with the same rows as `indices`. |
 | `rank_0/arnoldi/hessenberg`, `rhs` | Rotated Hessenberg matrix and right-hand side of the least-squares problem. |
-| `rank_0/arnoldi/cosines`, `sines` | The $k$ Givens rotations needed for subsequent columns. |
+| `rank_0/arnoldi/leading` | Unitary reduction of the retained block, of order $d+1$, present only in a deflated cycle. |
+| `rank_0/arnoldi/cosines`, `sines` | Givens rotations of fresh columns, indexed by column in the full cycle. |
 | `rank_0/arnoldi/preconditioner` | Right preconditioner used to build the saved Krylov space. |
 
 For $N$ candidates, one saved solution uses $24N$ bytes for indices and complex amplitudes.

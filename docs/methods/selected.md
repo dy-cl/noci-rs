@@ -114,13 +114,38 @@ The contraction form needs no Wick intermediates, and the QMC overlap products u
 the spin-factorised tables and Wick intermediates (`factor_tables`). MPI
 distributes the products across ranks and Rayon parallelises the matrix elements within each rank.
 
-### Restarting a linear solve
+### Deflated restarting
 
-At a completed GMRES cycle the updated amplitudes determine the true residual and the next
-Krylov space. An [interrupted cycle](../input/write.md#snoci-and-noci-pt2-restarts) stores the
-amplitudes at the start of the cycle, the $k+1$ Arnoldi vectors, the rotated Hessenberg matrix,
-the rotated right-hand side and the Givens rotations. The next inner step continues from
-$q_k$. The right preconditioner $P^{-1}$ is linear, so the correction
+NOCI-PT2 uses GMRES-DR {cite}`morgan2002` when a full cycle of $m$ steps has not converged.
+The first cycle is ordinary right-preconditioned GMRES. Write the Arnoldi relation as
+$A P^{-1} Q_m = Q_{m+1}\bar H_m$ and the unitary least-squares reduction as
+$U\bar H_m = [R; 0]$. A harmonic Ritz vector $Q_m y$ satisfies
+
+$$
+\bar H_m^\dagger \bar H_m y =
+\theta \bar H_m^\dagger [y; 0].
+$$
+
+For nonsingular $R$, cancelling $R^\dagger$ gives $R y = \theta U_{1:m,1:m}y$.
+A triangular solve and an eigensolve on rank zero identify the smallest $|\theta|$ through
+the largest $|1/\theta|$. These directions can capture modes that ordinary GMRES repeatedly
+has to resolve. A real solve keeps complex conjugate pairs together.
+
+The solver retains at most $d=\min(\lfloor m/4\rfloor,24)$ directions. This choice limits
+the work of rotating the basis and leaves at least $m-d$ slots for fresh steps. There is no
+additional input setting. Each rank rotates its rows in strips and projects the recomputed
+true residual into the retained space plus the residual direction. An unreliable reduced
+problem falls back to ordinary restarted GMRES. Only the true RMS residual determines
+convergence. Selection uses the same candidates, amplitudes and scoring rule.
+
+### Saving a linear solve
+
+A [checkpoint](../input/write.md#snoci-and-noci-pt2-restarts) at a deflated restart holds
+the updated amplitudes and the compressed subspace. A stop partway through a cycle saves
+the amplitudes at its start, all live Arnoldi vectors, the rotated Hessenberg matrix, the
+rotated right-hand side, the leading unitary reduction and the Givens rotations. The next
+inner step continues from the last saved direction. The right preconditioner $P^{-1}$ is
+linear, so the correction
 $P^{-1}\sum_j y_j q_j$ can be formed when the cycle ends without storing preconditioned
 vectors as well. If the recovered NOCI state has a different overall phase, the amplitudes
 and Arnoldi vectors acquire the same phase. The small least-squares problem is unchanged.

@@ -6,6 +6,7 @@
 //! - Saad and Schultz, *SIAM J. Sci. Stat. Comput.* **7**, 856 (1986),
 //!   [doi:10.1137/0907058](https://doi.org/10.1137/0907058).
 
+mod deflate;
 #[cfg(feature = "gpu")]
 mod device;
 #[cfg(feature = "gpu")]
@@ -16,6 +17,9 @@ mod distributed;
 pub(crate) use device::DeviceKrylov;
 #[cfg(feature = "gpu")]
 pub(crate) use distributed::ArnoldiRows;
+
+// Crate-visible function re-exports.
+pub(crate) use deflate::deflate;
 
 // Standard library imports.
 use std::ops::Range;
@@ -242,6 +246,13 @@ pub(crate) fn interval(
 
 /// Access one column of the local Arnoldi basis at a time without replicating the basis.
 pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
+    /// Rotate the basis in place, `Q_{m+1} P_{k+1}`, retaining only its first `k+1` columns.
+    fn rotate(
+        &self,
+        q: &mut Self::Basis,
+        change: &Array2<T>,
+    );
+
     /// Global rows resident on this rank, or all rows for a replicated basis.
     fn rows(
         &self,
@@ -266,6 +277,28 @@ pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
 }
 
 impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
+    fn rotate(
+        &self,
+        q: &mut Self::Basis,
+        change: &Array2<T>,
+    ) {
+        // Rotate one strip of candidate rows at a time. The old columns can be overwritten
+        // immediately after their strip has been read.
+        let n = q[0].len();
+        for start in (0..n).step_by(CHUNK) {
+            let end = (start + CHUNK).min(n);
+            let mut strip = Array2::zeros((change.nrows(), end - start));
+            for (mut row, v) in strip.rows_mut().into_iter().zip(q.iter()) {
+                row.assign(&v.slice(s![start..end]));
+            }
+            let rotated = change.t().dot(&strip);
+            for (v, row) in q.iter_mut().zip(rotated.rows()) {
+                v.slice_mut(s![start..end]).assign(&row);
+            }
+        }
+        q.truncate(change.ncols());
+    }
+
     fn rows(
         &self,
         n: usize,
@@ -308,8 +341,19 @@ pub(crate) struct ArnoldiCycle<T: NOCIScalar, S: KrylovSpace<T>> {
     /// Givens cosines and sines for the columns already reduced.
     pub(crate) cs: Vec<f64>,
     pub(crate) sn: Vec<T>,
-    /// Number of Arnoldi iterations completed in the current cycle.
+    /// Left rotation of the retained block. Empty in an ordinary cycle.
+    pub(crate) leading: Array2<T>,
+    /// Occupied columns including retained directions.
     pub(crate) kfinal: usize,
+    /// Whether the last column produced a new direction.
+    has_next: bool,
+}
+
+impl<T: NOCIScalar, S: KrylovSpace<T>> ArnoldiCycle<T, S> {
+    /// Number of retained directions, which do not count as new operator applications.
+    pub(crate) fn retained(&self) -> usize {
+        self.leading.nrows().saturating_sub(1)
+    }
 }
 
 /// Points at which a caller can restore a cycle, save its active basis, or save its solution.
@@ -318,14 +362,16 @@ pub(crate) enum GMRESStage<'a, T: NOCIScalar, S: KrylovSpace<T>> {
     Start(&'a mut ArnoldiCycle<T, S>),
     /// An unfinished solve after one more Arnoldi column and its Givens rotation.
     Step(&'a ArnoldiCycle<T, S>),
-    /// Updated solution with a recomputed true residual.
-    Boundary,
+    /// Updated solution with a recomputed true residual and optional retained subspace.
+    Boundary(Option<&'a ArnoldiCycle<T, S>>),
 }
 
 /// Parameters for a single restarted Arnoldi cycle.
 struct ArnoldiParams<'a> {
-    /// Maximum number of Arnoldi iterations in this restart cycle.
+    /// Maximum number of columns in this cycle.
     inner_max: usize,
+    /// Remaining applications, excluding any retained directions.
+    remaining: usize,
     /// GMRES restart cycle index.
     restart_id: usize,
     /// Total number of GMRES iterations before this cycle.
@@ -778,6 +824,7 @@ where
 /// Apply all previous Givens rotations to the current Hessenberg column.
 /// # Arguments:
 /// - `h`: Hessenberg matrix to update.
+/// - `leading`: Left rotation reducing the retained block.
 /// - `cs`: Cosines of previous Givens rotations.
 /// - `sn`: Sines of previous Givens rotations.
 /// - `k`: Current Arnoldi iteration in the restart cycle.
@@ -785,11 +832,17 @@ where
 /// - `()`: Updates the current column of `h` in place.
 fn apply_previous_givens<T: NOCIScalar>(
     h: &mut Array2<T>,
+    leading: &Array2<T>,
     cs: &[f64],
     sn: &[T],
     k: usize,
 ) {
-    for j in 0..k {
+    let n = leading.nrows();
+    if n > 0 {
+        let head = leading.dot(&h.slice(s![..n, k]));
+        h.slice_mut(s![..n, k]).assign(&head);
+    }
+    for j in n.saturating_sub(1)..k {
         let csj = T::from_real(cs[j]);
         let temp = csj * h[(j, k)] + sn[j] * h[(j + 1, k)];
         h[(j + 1, k)] = -sn[j].conj() * h[(j, k)] + csj * h[(j + 1, k)];
@@ -856,6 +909,7 @@ fn apply_current_givens<T: NOCIScalar>(
 /// - `precondition`: Right-preconditioner callback.
 /// - `rtrue`: True residual at the start of the restart cycle.
 /// - `params`: Parameters for the current Arnoldi cycle.
+/// - `retained`: Compressed basis and reduced problem from the preceding cycle.
 /// - `tol`: Residual RMS tolerance.
 /// - `print`: Table layout of each printed Arnoldi iteration.
 /// - `checkpoint`: Restore a saved cycle or stop after a completed inner step.
@@ -868,6 +922,7 @@ fn run_arnoldi_cycle<S, F, P, T>(
     precondition: &P,
     rtrue: &S::Vector,
     params: &ArnoldiParams<'_>,
+    retained: Option<ArnoldiCycle<T, S>>,
     tol: f64,
     print: GMRESPrint,
     mut checkpoint: impl FnMut(GMRESStage<'_, T, S>) -> bool,
@@ -878,22 +933,31 @@ where
     P: Fn(&S::Vector) -> S::Vector,
     T: NOCIScalar + Into<Complex64>,
 {
-    // Start the basis with `q_0 = r / \beta`, `\beta = \lVert r\rVert`.
-    let beta = space.vector_norm(rtrue);
-    let zero = T::from_real(0.0);
-    let m = params.inner_max;
-    let mut cycle = ArnoldiCycle {
-        q: space.basis(rtrue, beta, m + 1),
-        h: Array2::from_elem((m + 1, m), zero),
-        g: Array1::from_elem(m + 1, zero),
-        cs: vec![0.0; m],
-        sn: vec![zero; m],
-        kfinal: 0,
-    };
-    cycle.g[0] = T::from_real(beta);
+    let mut cycle = retained.unwrap_or_else(|| {
+        let beta = space.vector_norm(rtrue);
+        let zero = T::from_real(0.0);
+        let m = params.inner_max;
+        let mut g = Array1::from_elem(m + 1, zero);
+        g[0] = T::from_real(beta);
+        ArnoldiCycle {
+            q: space.basis(rtrue, beta, m + 1),
+            h: Array2::from_elem((m + 1, m), zero),
+            g,
+            cs: vec![0.0; m],
+            sn: vec![zero; m],
+            leading: Array2::zeros((0, 0)),
+            kfinal: 0,
+            has_next: true,
+        }
+    });
     checkpoint(GMRESStage::Start(&mut cycle));
+    let retained = cycle.retained();
+    let end = cycle
+        .cs
+        .len()
+        .min(params.remaining.saturating_add(retained));
 
-    for k in cycle.kfinal..m {
+    for k in cycle.kfinal..end {
         let ArnoldiCycle {
             q,
             h: h_rot,
@@ -901,6 +965,8 @@ where
             cs,
             sn,
             kfinal,
+            leading,
+            has_next,
         } = &mut cycle;
         // Apply the right preconditioner first so Arnoldi sees A P^{-1}.
         let z = space.precondition(q, k, precondition);
@@ -919,19 +985,20 @@ where
         // Normalise the new direction and append it to the Krylov basis if non-zero.
         let h_next = space.vector_norm(&w);
         h_rot[(k + 1, k)] = T::from_real(h_next);
-        if h_next > SMALL {
+        *has_next = h_next > SMALL;
+        if *has_next {
             space.extend(q, w, h_next);
         }
 
         // Update the small least-squares problem with Givens rotations.
-        apply_previous_givens(h_rot, cs, sn, k);
+        apply_previous_givens(h_rot, leading, cs, sn, k);
         apply_current_givens(h_rot, cs, sn, g, k);
 
         *kfinal = k + 1;
 
         // Cheap GMRES residual estimate from the rotated least-squares RHS.
         let residual_est = g[k + 1].abs() / params.rms;
-        let iter = params.total_iter + k + 1;
+        let iter = params.total_iter + (k + 1 - retained);
 
         if print != GMRESPrint::Silent
             && (k == 0 || iter.is_multiple_of(PRINT_STRIDE) || residual_est <= tol)
@@ -1065,6 +1132,7 @@ where
         tol,
         print,
         (0, 0),
+        |_, _| false,
         |_, _, _, _, _| false,
     )
 }
@@ -1073,6 +1141,7 @@ where
 /// # Arguments:
 /// - `space`, `apply`, `precondition`, `system`, `restart`, `max_iter`, `tol`, `print`: As in `gmres`.
 /// - `start`: Iterations and complete cycles already performed on this system.
+/// - `compress`: Reduce a completed Arnoldi cycle, returning whether to keep it.
 /// - `checkpoint`: Given the cumulative iteration and cycle counts, true RMS residual and
 ///   solution and stage, return whether to leave the solver. Inside a cycle the counts,
 ///   solution and residual refer to its start.
@@ -1089,6 +1158,7 @@ pub(crate) fn gmres_with_restart<S, F, P, T>(
     tol: f64,
     print: GMRESPrint,
     start: (usize, usize),
+    mut compress: impl FnMut(&mut ArnoldiCycle<T, S>, &S::Vector) -> bool,
     mut checkpoint: impl FnMut(usize, usize, f64, &S::Vector, GMRESStage<'_, T, S>) -> bool,
 ) -> GMRESResult<S::Vector>
 where
@@ -1150,7 +1220,7 @@ where
             restart_id,
             residual_rms,
             &x,
-            GMRESStage::Boundary,
+            GMRESStage::Boundary(None),
         );
         return GMRESResult {
             x,
@@ -1160,6 +1230,7 @@ where
         };
     }
 
+    let mut retained = None;
     while total_iter < max_iter {
         let beta = space.vector_norm(&rtrue);
 
@@ -1184,7 +1255,7 @@ where
                 restart_id,
                 residual_rms,
                 &x,
-                GMRESStage::Boundary,
+                GMRESStage::Boundary(None),
             );
             return GMRESResult {
                 x,
@@ -1195,21 +1266,27 @@ where
         }
 
         // Build one Krylov subspace for the right-preconditioned operator A P^{-1}.
-        let inner_max = restart.min(max_iter - total_iter);
+        let remaining = max_iter - total_iter;
         let arnoldi_params = ArnoldiParams {
-            inner_max,
+            inner_max: if start.1 > 0 {
+                restart
+            } else {
+                restart.min(remaining)
+            },
+            remaining,
             restart_id,
             total_iter,
             rms,
             gmres_start: &gmres_start,
         };
 
-        let Some(cycle) = run_arnoldi_cycle(
+        let Some(mut cycle) = run_arnoldi_cycle(
             space,
             &mut apply,
             &precondition,
             &rtrue,
             &arnoldi_params,
+            retained.take(),
             tol,
             print,
             |stage| checkpoint(total_iter, restart_id, residual_rms, &x, stage),
@@ -1224,7 +1301,7 @@ where
         // Apply the right-preconditioned Krylov correction.
         update_solution(space, &mut x, &cycle.q, &y, &precondition, n);
 
-        total_iter += cycle.kfinal;
+        total_iter += cycle.kfinal - cycle.retained();
 
         // Recompute the true residual after each restart as the Arnoldi residual is only an estimate.
         rtrue = true_residual(space, &mut apply, b, &x);
@@ -1244,13 +1321,28 @@ where
 
         restart_id += 1;
 
-        // At a cycle boundary the solution alone determines the next Krylov space.
+        // Only a full, unconverged cycle can contribute a deflated restart. Reuse its
+        // allocation so that two large bases never coexist.
+        if total_iter < max_iter
+            && residual_rms > tol
+            && cycle.has_next
+            && cycle.kfinal == restart
+            && compress(&mut cycle, &rtrue)
+        {
+            if print != GMRESPrint::Silent {
+                println!(
+                    "  GMRES-DR retained {} harmonic Ritz directions.",
+                    cycle.retained()
+                );
+            }
+            retained = Some(cycle);
+        }
         if checkpoint(
             total_iter,
             restart_id,
             residual_rms,
             &x,
-            GMRESStage::Boundary,
+            GMRESStage::Boundary(retained.as_ref()),
         ) || residual_rms <= tol
         {
             break;
