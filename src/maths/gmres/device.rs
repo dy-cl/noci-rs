@@ -9,6 +9,7 @@
 // Standard library imports.
 use std::any::TypeId;
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::sync::Arc;
 
 // External crate imports.
@@ -20,7 +21,7 @@ use crate::NOCIScalar;
 use crate::gpu::{Blas, Device, DeviceComplex, download, upload};
 
 // Parent/sibling imports.
-use super::{ArnoldiRows, KrylovSpace};
+use super::{ArnoldiRows, KrylovSpace, RestartSpace};
 
 /// GMRES vectors of scalar `R` on a GPU.
 pub(crate) struct DeviceKrylov<R: NOCIScalar> {
@@ -206,6 +207,46 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
         self.blas.dgmm::<R>(d, v, &mut y, n);
 
         y
+    }
+}
+
+impl<R: NOCIScalar> RestartSpace<R> for DeviceKrylov<R> {
+    fn rows(
+        &self,
+        n: usize,
+    ) -> Range<usize> {
+        self.rows.as_ref().map_or(0..n, |r| r.local.clone())
+    }
+
+    fn column(
+        &self,
+        q: &Self::Basis,
+        k: usize,
+        rows: Range<usize>,
+    ) -> Vec<R> {
+        let local = self.rows.as_ref().map_or(rows, |r| 0..r.local.len());
+        let offset = k * q.n;
+        let column = q.q.slice(offset + local.start..offset + local.end);
+        self.stream
+            .clone_dtoh(&column)
+            .expect("failed to download an Arnoldi column")
+            .into_iter()
+            .map(R::from_device)
+            .collect()
+    }
+
+    fn restore(
+        &self,
+        q: &mut Self::Basis,
+        k: usize,
+        entries: Vec<R>,
+    ) {
+        let mut column = q.q.slice_mut(k * q.n..(k + 1) * q.n);
+        let data = entries.into_iter().map(R::to_device).collect::<Vec<_>>();
+        self.stream
+            .memcpy_htod(&data, &mut column)
+            .expect("failed to restore an Arnoldi column");
+        q.count = k + 1;
     }
 }
 

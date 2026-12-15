@@ -10,6 +10,9 @@ use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::datatype::PartitionMut;
 use mpi::topology::{Communicator, SimpleCommunicator};
 
+// Parent/sibling imports.
+use super::interval;
+
 /// MPI layout shared by every column and every restart of one linear system.
 pub(crate) struct ArnoldiRows {
     /// Ranks taking part in the distributed basis operations.
@@ -85,20 +88,4 @@ impl ArnoldiRows {
         self.world.all_gather_varcount_into(part, &mut parts);
         full
     }
-}
-
-/// Distribute the remainder over the first ranks, one extra row each.
-/// # Arguments:
-/// - `n`: Number of rows.
-/// - `rank`: Zero-based rank.
-/// - `size`: Number of ranks.
-/// # Returns:
-/// - `Range<usize>`: Consecutive rows owned by `rank`.
-fn interval(
-    n: usize,
-    rank: usize,
-    size: usize,
-) -> Range<usize> {
-    let start = rank * (n / size) + rank.min(n % size);
-    start..start + n / size + usize::from(rank < n % size)
 }

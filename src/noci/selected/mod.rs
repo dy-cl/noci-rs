@@ -37,6 +37,7 @@
 mod candidate;
 mod guess;
 mod operators;
+mod restart;
 mod step;
 mod types;
 

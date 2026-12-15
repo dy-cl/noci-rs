@@ -1,6 +1,7 @@
 // noci/selected/step.rs
 
 // Standard library imports.
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 // External crate imports.
@@ -22,7 +23,7 @@ use crate::elements::{
 use crate::input::{SNOCIPreconditioner, SNOCIStorage, StateType};
 #[cfg(feature = "gpu")]
 use crate::maths::gmres::{ArnoldiRows, DeviceKrylov, KrylovSpace};
-use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, gmres};
+use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, gmres_with_restart};
 use crate::maths::{adjoint, general_evp};
 use crate::mpiutils::{broadcast, broadcast_array1};
 use crate::noci::{OneBodyFactorisation, OneBodyScratch, build_noci_hs};
@@ -32,6 +33,7 @@ use crate::{PostSCFData, input::Input};
 
 // Parent/sibling imports.
 use super::guess::FollowedStates;
+use super::restart::{Iteration, Restart};
 use super::{CandidatePool, PT2Guess, PT2ProjectedOperator, SNOCIPT2Result, SNOCIState};
 #[cfg(feature = "gpu")]
 use super::{
@@ -271,36 +273,35 @@ fn print_snoci_iteration_result<T: NOCIScalar>(
 /// passed in.
 /// # Arguments:
 /// - `post`: Data shared by post-SCF methods.
-/// - `input`: User-defined input options.
-/// - `spaces`: Determinant space, current selected space, candidate determinants and the candidate
-///   subset of the determinant space.
+/// - `iteration`: Current spaces, root data, saved solutions and completed PT2 results.
+/// - `candidate_basis`: Candidate subset of the determinant space.
 /// - `blocks`: State-independent Hamiltonian and overlap blocks of the selected space.
-/// - `target`: Position in `snoci.roots`, energy-order index, NOCI energy and current-space
-///   eigenvector of the corrected NOCI state.
+/// - `target`: Position in `snoci.roots`, energy and current-space eigenvector.
 /// - `wicks`: Mutable Wick's intermediates, whose Fock intermediates are rebuilt for this state.
-/// - `run`: MPI communicator, SNOCI iteration index and the converged amplitudes of the previous
-///   SNOCI iteration, or of the previous geometry on the first iteration, the GMRES initial
-///   guesses.
+/// - `run`: MPI communicator and guesses from the previous iteration or geometry.
 /// # Returns:
-/// - `Vec<SNOCIPT2Result>`: NOCI-PT2 results for this state, one per imaginary shift.
+/// - `()`: Appends the PT2 results for this state, one per imaginary shift.
 fn solve_pt2_state<T, R, C>(
     post: &PostSCFData<'_, T>,
-    input: &Input,
-    spaces: (&NOCISpace<T>, &[NOCIIndex], &[NOCIIndex], &NOCISpace<T>),
+    iteration: &mut Iteration<'_, T>,
+    candidate_basis: &NOCISpace<T>,
     blocks: &SNOCIBlocks<T>,
-    target: (usize, usize, f64, &Array1<T>),
+    target: (usize, f64, &Array1<T>),
     mut wicks: Option<&mut WicksShared<T>>,
-    run: (&C, usize, &PT2Guess),
-) -> Vec<SNOCIPT2Result>
-where
+    run: (&C, &PT2Guess),
+) where
     T: NOCIScalar + Into<Complex64>,
     R: NOCIScalar + From<T> + Into<Complex64>,
     C: Communicator,
 {
+    let input = iteration.input;
     let opts = input.snoci.as_ref().unwrap();
-    let (space, selected_space, candidates, candidate_basis) = spaces;
-    let (slot, root, e_noci, coeffs) = target;
-    let (world, it, previous) = run;
+    let (space, selected_space, candidates) =
+        (iteration.space, iteration.selected, iteration.candidates);
+    let (slot, e_noci, coeffs) = target;
+    let root = iteration.roots[slot];
+    let it = iteration.history.sizes.len() - 1;
+    let (world, previous) = run;
 
     // `\langle S^2\rangle = c^\dagger \langle i|S^2|j\rangle c / c^\dagger S c` identifies the spin of the
     // corrected state in the printed results.
@@ -480,7 +481,6 @@ where
     };
 
     // Evaluate NOCI-PT2 energies, scores and diagnostics for each imaginary shift.
-    let mut pt2 = Vec::new();
     for &imag_shift in &shifts {
         let prec = m_diag.as_ref().map(|m_diag| {
             build_preconditioner(
@@ -492,8 +492,15 @@ where
             )
         });
 
-        // Start from the previous iteration's or geometry's amplitudes of this state and shift.
-        let x0 = previous.continue_to(candidate_basis, slot, imag_shift, &rhs);
+        // Saved solutions are rechecked against the current right-hand side. New solves keep
+        // the usual continuation from the previous iteration or geometry.
+        let (x0, start) = match iteration.take::<R>(slot, world) {
+            Some((x, progress)) => (Some(x), progress),
+            None => (
+                previous.continue_to(candidate_basis, slot, imag_shift, &rhs),
+                (0, 0),
+            ),
+        };
         let g = &opts.gmres;
         let print = if world.rank() == 0 {
             GMRESPrint::Hylleraas
@@ -544,29 +551,23 @@ where
 
             // GMRES on GPU vectors, with the Woodbury preconditioner or none.
             let result = time_call!(crate::timers::selected::add_gmres, {
-                if let Some(prec) = prec.as_ref() {
-                    gmres(
-                        space,
-                        apply,
-                        |x: &CudaSlice<R::Device>| prec.apply(space, x),
-                        (&b, x0.as_ref()),
-                        g.restart,
-                        g.max_iter,
-                        g.res_tol,
-                        print,
-                    )
-                } else {
-                    gmres(
-                        space,
-                        apply,
-                        |x: &CudaSlice<R::Device>| space.copy(x),
-                        (&b, x0.as_ref()),
-                        g.restart,
-                        g.max_iter,
-                        g.res_tol,
-                        print,
-                    )
-                }
+                gmres_with_restart(
+                    space,
+                    apply,
+                    |x| match &prec {
+                        Some(prec) => prec.apply(space, x),
+                        None => space.copy(x),
+                    },
+                    (&b, x0.as_ref()),
+                    g.restart,
+                    g.max_iter,
+                    g.res_tol,
+                    print,
+                    start,
+                    |n, k, rms, x, stage| {
+                        iteration.checkpoint(world, space, (n, k, rms), stage, || space.download(x))
+                    },
+                )
             });
 
             // The amplitudes return to the host for the energies and scores.
@@ -617,32 +618,32 @@ where
 
                 // GMRES on host vectors, with the chosen preconditioner or none.
                 time_call!(crate::timers::selected::add_gmres, {
-                    if let Some(prec) = prec.as_ref() {
-                        gmres(
-                            &HostKrylov,
-                            &mut apply,
-                            |x| prec.apply(x),
-                            (&rhs, x0.as_ref()),
-                            g.restart,
-                            g.max_iter,
-                            g.res_tol,
-                            print,
-                        )
-                    } else {
-                        gmres(
-                            &HostKrylov,
-                            &mut apply,
-                            |x| x.clone(),
-                            (&rhs, x0.as_ref()),
-                            g.restart,
-                            g.max_iter,
-                            g.res_tol,
-                            print,
-                        )
-                    }
+                    gmres_with_restart(
+                        &HostKrylov,
+                        &mut apply,
+                        |x| match &prec {
+                            Some(prec) => prec.apply(x),
+                            None => x.clone(),
+                        },
+                        (&rhs, x0.as_ref()),
+                        g.restart,
+                        g.max_iter,
+                        g.res_tol,
+                        print,
+                        start,
+                        |n, k, rms, x, stage| {
+                            iteration.checkpoint(world, &HostKrylov, (n, k, rms), stage, || {
+                                x.as_slice().unwrap()
+                            })
+                        },
+                    )
                 })
             }
         };
+
+        if iteration.stopped {
+            return;
+        }
 
         let ma = if let (Some(one_body), Some(scratch)) =
             (one_body.as_ref(), one_body_scratch.as_mut())
@@ -714,7 +715,7 @@ where
         let max_abs_v = v_omega_krylov.iter().map(|x| x.abs()).fold(0.0, f64::max);
         let max_abs_av = candidate_scores.iter().copied().fold(0.0, f64::max);
 
-        pt2.push(SNOCIPT2Result {
+        iteration.results.push(SNOCIPT2Result {
             root,
             e_noci,
             s2,
@@ -735,8 +736,6 @@ where
             },
         });
     }
-
-    pt2
 }
 
 /// Perform selected NOCI and solve
@@ -777,6 +776,15 @@ where
         // The candidate pool and the state-independent selected-space blocks are built once and
         // extended as determinants are promoted.
         let mut pool = CandidatePool::new(&mut space, &selected_space, input);
+        let mut history = Restart::read(input, &mut space, &mut selected_space, &mut pool)
+            .unwrap_or_else(|err| panic!("Could not read SNOCI restart: {err}"));
+        let start = history.sizes.len() - 1;
+        if history.roots.is_some() && world.rank() == 0 {
+            println!(
+                "Resuming SNOCI iteration {start} from {}",
+                input.write.read_restart.as_deref().unwrap()
+            );
+        }
         let mut blocks = {
             let wview = wicks.as_ref().map(|ws| ws.view());
             let data =
@@ -803,7 +811,7 @@ where
             StateType::Metadynamics(_) => HashMap::new(),
         };
 
-        for it in 0..opts.max_iter {
+        for it in start..opts.max_iter {
             // Solve the current-space GEVP `H c = S c E` for every NOCI state.
             let (evals, evecs) = general_evp(&blocks.h_ii, &blocks.s_ii, true, post.tol);
 
@@ -819,7 +827,12 @@ where
 
             // Correct the listed roots, or give each state corrected before the remaining
             // eigenvector of largest overlap `|c^{\text{prev}\dagger} S c_j|`.
-            let mut roots = opts.roots.clone();
+            let restored = history.roots.is_some();
+            let mut roots = history.roots.take().unwrap_or_else(|| opts.roots.clone());
+            assert!(
+                roots.iter().all(|&root| root < evals.len()),
+                "Missing SNOCI restart root"
+            );
             let mut similarity = Vec::new();
             if opts.follow {
                 // Identify every determinant by its parent, or the parent's partner, and its
@@ -839,7 +852,7 @@ where
                     })
                     .collect();
 
-                if !followed.coeffs.is_empty() {
+                if !restored && !followed.coeffs.is_empty() {
                     let s = blocks.s_ii.mapv(Into::<Complex64>::into);
                     let sc = s.dot(&evecs.mapv(Into::<Complex64>::into));
                     roots.clear();
@@ -911,19 +924,35 @@ where
             // determinants move between iterations, so GMRES starts from the previous iteration's
             // amplitudes, or from the previous geometry's on the first iteration.
             let initial = final_state.as_ref().map_or(previous, |state| &state.guess);
-            let mut pt2 = Vec::new();
+            let mut iteration = Iteration {
+                input,
+                space: &space,
+                selected: &selected_space,
+                candidates: &pool.candidates,
+                roots: &roots,
+                evecs: &evecs,
+                history: &mut history,
+                hash: OnceCell::new(),
+                results: Vec::new(),
+                cycles: Vec::new(),
+                stopped: false,
+            };
             for (slot, &root) in roots.iter().enumerate() {
                 let state_coeffs = evecs.column(root).to_owned();
-                pt2.extend(solve_pt2_state::<T, R, _>(
+                solve_pt2_state::<T, R, _>(
                     post,
-                    input,
-                    (&space, &selected_space, &pool.candidates, &candidate_basis),
+                    &mut iteration,
+                    &candidate_basis,
                     &blocks,
-                    (slot, root, evals[root], &state_coeffs),
+                    (slot, evals[root], &state_coeffs),
                     wicks.as_deref_mut(),
-                    (world, it, initial),
-                ));
+                    (world, initial),
+                );
+                if iteration.stopped {
+                    return empty_state(ecurrent, coeffs, hcurrent, scurrent);
+                }
             }
+            let pt2 = iteration.results;
             let guess = PT2Guess::new(&candidate_basis, &pt2, &roots, followed.clone());
 
             let remaining = opts.max_dim.saturating_sub(selected_space.len());
@@ -1018,6 +1047,7 @@ where
 
             // Promote the selected candidates, regenerate the pool and extend the blocks.
             selected_space.extend(state.selected.iter().copied());
+            history.sizes.push(selected_space.len());
             pool.update(&mut space, &state.selected, input);
 
             let wview = wicks.as_ref().map(|ws| ws.view());
