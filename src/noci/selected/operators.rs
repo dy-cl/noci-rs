@@ -26,6 +26,8 @@ use rayon::prelude::*;
 
 // Crate-root imports.
 use crate::NOCIScalar;
+#[cfg(feature = "gpu")]
+use crate::determinant::DeviceNOCISpace;
 use crate::determinant::NOCIIndex;
 use crate::elements::calculate_pairs;
 use crate::elements::nonorthogonalwicks::WickScratchSpin;
@@ -118,6 +120,7 @@ impl<T: NOCIScalar> CandidateM<T> {
 /// - `candidates`: Candidate determinant space.
 /// - `coeffs`: Current-space NOCI eigenvector.
 /// - `e_noci`: Current selected-space NOCI energy.
+/// - `spaces`: Sorted selected and candidate subsets reused on the GPU across roots.
 /// # Returns:
 /// - `(PT2Projection<T>, Array1<T>)`: Projection contractions used to form `M^\Omega`, and the
 ///   projected coupling vector `V^\Omega`.
@@ -128,61 +131,25 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
     candidates: &[NOCIIndex],
     coeffs: &Array1<T>,
     e_noci: f64,
+    #[cfg(feature = "gpu")] spaces: Option<&(DeviceNOCISpace, DeviceNOCISpace)>,
 ) -> (PT2Projection<T>, Array1<T>) {
     time_call!(crate::timers::selected::add_build_snoci_couplings, {
         let op = Fock { fock, shift: 0.0 };
-        let fock_row = |y: &mut T, f: T, c: T| *y += f * c;
-
-        // Every row comes from the GPU when it holds the Wick intermediates, otherwise from the
-        // host.
-        #[cfg(feature = "gpu")]
-        let device = match DeviceNOCIRows::new(data, Some(fock)) {
-            Some(Ok(device)) => Some(device),
-            Some(Err(e)) => {
-                println!("  GPU unavailable for the couplings ({e}); using the host.");
-                None
-            }
-            None => None,
-        };
-
-        // Fock rows `\sum_j F_{ij} c_j` for every `i` in `left`.
-        let fock_rows = |left: &[NOCIIndex]| -> Vec<T> {
-            #[cfg(feature = "gpu")]
-            if let Some(device) = device.as_ref() {
-                return device
-                    .contract_noci_rows_fock(data, left, selected_space, coeffs, op.shift)
-                    .expect("GPU Fock rows failed");
-            }
-
-            contract_noci_rows(data, &op, left, selected_space, coeffs, fock_row)
-        };
-
-        // `E_0 = \sum_{ij} c_i^* F_{ij} c_j` and `F_{a0}` from the Fock rows.
-        let f_i0 = fock_rows(selected_space);
-        let e0 = coeffs
-            .iter()
-            .zip(&f_i0)
-            .fold(T::from_real(0.0), |acc, (&c, &f)| acc + c.conj() * f);
-        let e0 = e0.into().re;
-
-        let f_a0 = Array1::from(fock_rows(candidates));
-
-        // `V_a` and `S_{a0}` from the fused Hamiltonian and overlap rows.
-        let hamiltonian_rows = || -> Vec<(T, T)> {
-            #[cfg(feature = "gpu")]
-            if let Some(device) = device.as_ref() {
-                let (v, s) = device
-                    .contract_noci_rows_hamiltonian_overlap(
-                        data,
-                        candidates,
-                        selected_space,
-                        coeffs,
-                    )
-                    .expect("GPU Hamiltonian rows failed");
-                return v.into_iter().zip(s).collect();
-            }
-
-            contract_noci_rows(
+        // Contract the same selected and candidate rows in vector order on either backend.
+        let host = || {
+            let fock_rows = |left: &[NOCIIndex]| {
+                contract_noci_rows(
+                    data,
+                    &op,
+                    left,
+                    selected_space,
+                    coeffs,
+                    |y: &mut T, f, c| *y += f * c,
+                )
+            };
+            let f_i0 = fock_rows(selected_space);
+            let f_a0 = fock_rows(candidates);
+            let (v_a, s_a0): (Vec<T>, Vec<T>) = contract_noci_rows(
                 data,
                 &HamiltonianOverlap,
                 candidates,
@@ -193,9 +160,48 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
                     y.1 += s * c;
                 },
             )
+            .into_iter()
+            .unzip();
+            (f_i0, f_a0, v_a, s_a0)
         };
-        let hs = hamiltonian_rows();
-        let (v_a, s_a0): (Vec<T>, Vec<T>) = hs.into_iter().unzip();
+
+        #[cfg(feature = "gpu")]
+        let rows = spaces.and_then(|(selected, pool)| {
+            let device = DeviceNOCIRows::new(data, Some(fock))?
+                .inspect_err(|e| {
+                    println!("  GPU unavailable for the couplings ({e}), using the host.")
+                })
+                .ok()?;
+            let fock_rows = |left| {
+                device
+                    .contract_noci_rows_fock(
+                        data,
+                        left,
+                        (selected_space, selected),
+                        coeffs,
+                        op.shift,
+                    )
+                    .expect("GPU Fock rows failed")
+            };
+            let f_i0 = fock_rows(selected);
+            let f_a0 = fock_rows(pool);
+            let (v_a, s_a0) = device
+                .contract_noci_rows_hamiltonian_overlap(data, pool, selected, coeffs)
+                .expect("GPU Hamiltonian rows failed");
+            Some((f_i0, f_a0, v_a, s_a0))
+        });
+        #[cfg(feature = "gpu")]
+        let (f_i0, f_a0, v_a, s_a0) = rows.unwrap_or_else(host);
+        #[cfg(not(feature = "gpu"))]
+        let (f_i0, f_a0, v_a, s_a0) = host();
+
+        // `E_0 = \sum_{ij} c_i^* F_{ij} c_j` and `F_{a0}` from the Fock rows.
+        let e0 = coeffs
+            .iter()
+            .zip(&f_i0)
+            .fold(T::from_real(0.0), |acc, (&c, &f)| acc + c.conj() * f);
+        let e0 = e0.into().re;
+        let f_a0 = Array1::from(f_a0);
         let (v_a, s_a0) = (Array1::from(v_a), Array1::from(s_a0));
 
         // `V^\Omega_a = V_a - E_{\text{NOCI}} S_{a0}`, and the projection with

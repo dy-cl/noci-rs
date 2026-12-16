@@ -24,7 +24,7 @@ use cudarc::driver::{
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::determinant::{DeviceDeterminant, NOCIIndex, SpinStringData};
+use crate::determinant::{DeviceNOCISpace, NOCIIndex, SpinStringData};
 use crate::elements::nonorthogonalwicks::DeviceWicks;
 use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
 use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
@@ -590,7 +590,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         // The factor-row grid aims for `BLOCKS` resident blocks per multiprocessor, and the
         // diagonal pairs of orthonormal parents read their Slater-Condon integrals.
         let grid = (BLOCKS * device.sms).max(1) as u32;
-        let orthogonal = DeviceOrthogonal::new(stream, data, Some(fock))?;
+        let orthogonal = DeviceOrthogonal::build_fock_mo_cache_device(stream, fock.fock_mocache)?;
 
         Ok(Self {
             kernels: [OnceLock::new(), OnceLock::new()],
@@ -762,30 +762,24 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         let stream = &self.device.stream;
         let ndet = data.space.len();
 
-        // Every determinant in vector order, with the largest excitation rank of either spin
-        // bounding the contraction order of a diagonal pair.
-        let indices = (0..ndet).map(NOCIIndex).collect::<Vec<_>>();
-        let dets = indices
-            .iter()
-            .map(|&i| DeviceDeterminant::new(data.space, i))
-            .collect::<Vec<_>>();
-        let rank = indices
-            .iter()
-            .map(|&i| {
-                let alpha = usize::from(data.space.alpha(i).data.cache.rank);
-                let beta = usize::from(data.space.beta(i).data.cache.rank);
-                alpha.max(beta)
-            })
-            .max()
-            .unwrap_or(0);
+        // The coupling and diagonal kernels use the same determinant records. Outside
+        // SNOCI the factorisation may also be built without precomputed coupling rows.
+        let owned;
+        let rows = if let Some(rows) = data.device_space {
+            rows
+        } else {
+            let indices = (0..ndet).map(NOCIIndex).collect::<Vec<_>>();
+            owned = DeviceNOCISpace::new(stream, data.space, &indices)?;
+            &owned
+        };
+        let rank = rows.rank;
 
         // A diagonal pair contracts both strings of a spin, so `L = 2 \max(\text{rank})`, with
         // `11 L^2 + 2 L` Wick scratch entries for every thread of the grid.
         let lmax = (2 * rank).max(1);
         let wick = (11 * lmax * lmax + 2 * lmax) * self.grid as usize * THREADS as usize;
 
-        // Upload the determinants and allocate the Wick scratch and both diagonals.
-        let dets = stream.clone_htod(&dets)?;
+        // Allocate the Wick scratch and both diagonals.
         let mut scratch = stream.alloc_zeros::<T::Device>(wick)?;
         let mut f_diag = stream.alloc_zeros::<T::Device>(ndet.max(1))?;
         let mut s_diag = stream.alloc_zeros::<T::Device>(ndet.max(1))?;
@@ -815,7 +809,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         launch
             .arg(&self.orthogonal.parents)
             .arg(&self.orthogonal.integrals);
-        launch.arg(&dets).arg(&ndet64);
+        launch.arg(&rows.determinants).arg(&ndet64);
         launch.arg(&mut scratch).arg(&lmax64);
         launch.arg(&mut f_diag).arg(&mut s_diag);
         unsafe { launch.launch(config) }?;
@@ -826,7 +820,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         f_diag.truncate(ndet);
         s_diag.truncate(ndet);
 
-        Ok((f_diag, s_diag))
+        Ok((rows.unsort(f_diag), rows.unsort(s_diag)))
     }
 
     /// Contract `(F_1 D, S_1 D)` for the global target `rows` into `scratch`.
