@@ -63,10 +63,66 @@ pub(super) struct ParentSpinSpace {
     pub(super) b_sources: SpinStringSources,
     /// Actual determinants belonging to this parent as `(I,a_I,b_I)`.
     pub(super) entries: Vec<FactorEntry>,
-    /// Determinant indices grouped by parent-local alpha spin string.
+    /// Indices into `entries` grouped by parent-local alpha spin string.
     pub(super) entries_by_a: Vec<Vec<usize>>,
-    /// Determinant indices grouped by parent-local beta spin string.
+    /// Indices into `entries` grouped by parent-local beta spin string.
     pub(super) entries_by_b: Vec<Vec<usize>>,
+}
+
+impl ParentSpinSpace {
+    /// Record a determinant once and index its entry in both spin orders.
+    /// # Arguments:
+    /// - `self`: String layout of a whole reference or a subset.
+    /// - `entry`: Global determinant and the two string indices within this layout.
+    fn push_entry(
+        &mut self,
+        entry: FactorEntry,
+    ) {
+        let k = self.entries.len();
+        if self.entries_by_a.len() <= entry.a {
+            self.entries_by_a.resize_with(entry.a + 1, Vec::new);
+        }
+        if self.entries_by_b.len() <= entry.b {
+            self.entries_by_b.resize_with(entry.b + 1, Vec::new);
+        }
+        self.entries_by_a[entry.a].push(k);
+        self.entries_by_b[entry.b].push(k);
+        self.entries.push(entry);
+    }
+
+    /// Restrict a Wick product to the specified determinants. Only the string IDs
+    /// change. Occupations, phases and vector indices still refer to the original frame.
+    /// # Arguments:
+    /// - `self`: Original frame.
+    /// - `entries`: Determinants outside the biorthogonal product.
+    /// # Returns:
+    /// - `Self`: Compact row and column indices for the factorised product.
+    fn factor_subset(
+        &self,
+        entries: impl Iterator<Item = FactorEntry>,
+    ) -> Self {
+        let mut subset = Self::default();
+        let mut alpha = vec![usize::MAX; self.areps.len()];
+        let mut beta = vec![usize::MAX; self.breps.len()];
+        for e in entries {
+            if alpha[e.a] == usize::MAX {
+                alpha[e.a] = subset.areps.len();
+                subset.areps.push(self.areps[e.a]);
+            }
+            if beta[e.b] == usize::MAX {
+                beta[e.b] = subset.breps.len();
+                subset.breps.push(self.breps[e.b]);
+            }
+            subset.push_entry(FactorEntry {
+                det: e.det,
+                a: alpha[e.a],
+                b: beta[e.b],
+            });
+        }
+        subset.a_sources = SpinStringSources::new(&subset.areps);
+        subset.b_sources = SpinStringSources::new(&subset.breps);
+        subset
+    }
 }
 
 /// Numerical spin-factorised evaluation plan for the retained NOCI space.
@@ -193,21 +249,11 @@ fn build_parent_spin_spaces<T: NOCIScalar>(space: &NOCISpace<T>) -> Vec<ParentSp
         let aid = state.aid.0;
         let bid = state.bid.0;
 
-        parent.entries.push(FactorEntry {
+        parent.push_entry(FactorEntry {
             det,
             a: aid,
             b: bid,
         });
-
-        if parent.entries_by_a.len() <= aid {
-            parent.entries_by_a.resize_with(aid + 1, Vec::new);
-        }
-        parent.entries_by_a[aid].push(det);
-
-        if parent.entries_by_b.len() <= bid {
-            parent.entries_by_b.resize_with(bid + 1, Vec::new);
-        }
-        parent.entries_by_b[bid].push(det);
     }
 
     // Copy each parent's canonical spin-string data in ID order: FactorEntry.a/b index these

@@ -1,15 +1,13 @@
 // noci/factorise/onebody/device.rs
 //! `DeviceOneBodyFactorisation`, the GPU counterpart of `OneBodyFactorisation` in `onebody.rs`,
-//! with its kernels in `device.cu`. Each type and method mirrors the host one of the same name: `DeviceOneBodyBlock`
-//! for `OneBodyBlock`, with `DeviceFactorisedOneBodyBlock`, `DeviceTransientOneBodyBlock` and
-//! `DeviceOrthogonalOneBodyBlock` for its forms, `DeviceOneBodyScratch` for `OneBodyScratch`, and
-//! `apply_one_body`, `contract_first`, `contract_second`, `apply_one_body_transient` and
-//! `apply_one_body_orthogonal` for the host methods, with contraction-form pairs applied by
-//! `DeviceContractedPair` in `contracted/device.rs`. The factor tables of factorised pairs, the
+//! with its kernels in `device.cu`. Device types use the `Device` prefix and paired
+//! operations use the `_device` suffix. `DeviceGeneratorContractions` applies the
+//! selected-generator rows with the same `DeviceContractedPair` as original references.
+//! The factor tables of factorised pairs, the
 //! spin strings of transient pairs, the contraction points of contracted pairs and the index arrays
 //! of the source and target determinants are uploaded once per factorisation. On every application,
 //! transient pairs generate and contract factor rows from the device Wick intermediates in batches.
-//! `apply_one_body` takes and returns vectors resident on the same GPU. The operator keeps
+//! `apply_one_body_device` takes and returns vectors resident on the same GPU. The operator keeps
 //! the chemistry scalar `T` of the host factorisation and acts on vectors of any Krylov scalar `R`
 //! the host pairs with it, with the kernels of each pairing loaded the first time it is applied.
 
@@ -30,9 +28,15 @@ use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
 use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
 
 // Parent/sibling imports.
-use super::super::contracted::{DeviceContractedKernels, DeviceContractedPair};
-use super::super::{FactorEntry, ParentSpinSpace, ordered_parent_pair};
-use super::{OneBodyBlock, OneBodyContraction, OneBodyFactorisation};
+use super::super::contracted::{
+    DeviceContractedKernels, DeviceContractedPairs, DeviceContractedScratch,
+};
+use super::super::{FactorEntry, ParentSpinSpace};
+use super::generators::DeviceGeneratorContractions;
+use super::{
+    OneBodyBlock, OneBodyContraction, OneBodyFactorisation, SpinFactorisation,
+    TransientOneBodyBlock,
+};
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
 const KERNELS: Fatbins = fatbins!("noci/factorise/onebody/device");
@@ -53,6 +57,58 @@ const FACTOR_BATCH_BYTES: usize = 16 * 1024 * 1024;
 /// A row wider than the budget runs on its own.
 fn factor_batch_rows<T>(nsource: usize) -> usize {
     (FACTOR_BATCH_BYTES / (2 * size_of::<T>()) / nsource.max(1)).max(1)
+}
+
+/// Count the extra device allocations when regenerating Wick rows. Descriptors
+/// are shared by all uses of one layout, and batches reuse the same workspace.
+/// # Arguments:
+/// - `spin`: Original and restricted string layouts.
+/// - `blocks`: Products that require Wick rows.
+/// - `sms`: Streaming multiprocessors of the assigned device.
+/// # Returns:
+/// - Bytes for descriptors, target offsets, row batches and runtime-rank Wick scratch.
+pub(super) fn transient_bytes_device<'a, T: NOCIScalar>(
+    spin: &SpinFactorisation,
+    blocks: impl Iterator<Item = &'a TransientOneBodyBlock>,
+    sms: usize,
+) -> u128 {
+    let mut ranks = vec![[None; 2]; spin.nparents()];
+    let (mut descriptors, mut offsets, mut batch, mut lmax) = (0u128, 0u128, 0usize, 0usize);
+    for block in blocks {
+        let target = &spin.parents[block.target_parent];
+        let second = match block.contraction {
+            OneBodyContraction::AFirst => target.breps.len(),
+            OneBodyContraction::BFirst => target.areps.len(),
+        };
+        offsets += (second + 1) as u128 * size_of::<u64>() as u128;
+        for slot in 0..2 {
+            let mut strings = |parent: usize| {
+                let p = &spin.parents[parent];
+                let reps = if slot == 0 { &p.areps } else { &p.breps };
+                let rank = ranks[parent][slot].get_or_insert_with(|| {
+                    let mut order = 0;
+                    let mut labels = 0u128;
+                    for rep in reps {
+                        order = order.max(usize::from(rep.cache.rank));
+                        labels += u128::from(rep.cache.rank);
+                    }
+                    descriptors += reps.len() as u128 * size_of::<FactorString>() as u128
+                        + labels.max(1) * size_of::<[u8; 2]>() as u128;
+                    order
+                });
+                (reps.len(), *rank)
+            };
+            let (nt, rt) = strings(block.target_parent);
+            let (ns, rs) = strings(block.source_parent);
+            batch = batch.max(ns * nt.min(factor_batch_rows::<T::Device>(ns)));
+            if rt.max(rs) > crate::config::MAXEXCIT {
+                lmax = lmax.max(rt + rs);
+            }
+        }
+    }
+    let grid = (BLOCKS * sms).max(1);
+    let wick = 6 * lmax * lmax * grid * THREADS as usize;
+    descriptors + offsets + (2 * batch + wick) as u128 * size_of::<T::Device>() as u128
 }
 
 /// Determinant layout of one parent pair contracted in factorised form, with the first spin the one
@@ -214,14 +270,17 @@ enum DeviceOneBodyBlock<T: NOCIScalar> {
     Factorised(Box<DeviceFactorisedOneBodyBlock<T>>),
     /// Spin-factorised nonorthogonal pair with regenerated tables.
     Transient(Box<DeviceTransientOneBodyBlock>),
-    /// Pair applied in contraction form.
-    Contracted(Box<DeviceContractedPair<T>>),
+    /// Index into the packed pairs and the ordered parent-pair index for MPI.
+    Contracted(usize, usize),
     /// Same-parent orthogonal pair.
     Orthogonal(Box<DeviceOrthogonalOneBodyBlock<T>>),
 }
 
 /// Work buffers, the counterpart of `OneBodyScratch`, in the Krylov scalar `R`.
-pub(crate) struct DeviceOneBodyScratch<R: NOCIScalar> {
+pub(crate) struct DeviceOneBodyScratch<T: NOCIScalar, R: NOCIScalar> {
+    /// Intermediates in the chemistry scalar for ordinary pairs and generators.
+    contracted: Option<DeviceContractedScratch<T>>,
+    generators: Option<DeviceContractedScratch<T>>,
     /// First contraction `T^F` of the current factorised pair, sized for the largest pair.
     first_f: CudaSlice<R::Device>,
     /// First contraction `T^S` of the current factorised pair, sized for the largest pair.
@@ -259,13 +318,17 @@ pub(crate) struct DeviceOneBodyFactorisation<T: NOCIScalar> {
     pub(crate) device: Device,
     /// Parent pairs in the host factorisation's order.
     blocks: Vec<DeviceOneBodyBlock<T>>,
+    /// Cross-frame generator pairs already assigned to this MPI rank.
+    generators: Option<DeviceGeneratorContractions<T>>,
     /// Slater-Condon integrals of the orthonormal parents under the factorisation's Fock, read by
     /// the diagonal pairs.
     orthogonal: DeviceOrthogonal<T>,
     /// Length of the determinant vectors.
     n: usize,
-    /// Number of parents, which with a contracted pair's parents decides the worker applying it.
-    nparent: usize,
+    /// Original pairs in contraction form, indexed by their position in the operator.
+    contracted: Option<DeviceContractedPairs<T>>,
+    /// Same row assignment as the host factorisation for the remaining Wick products.
+    factor_partition: (usize, usize),
     /// Largest first contraction `n_t1 x n_s2` of any factorised or transient pair.
     nscratch: usize,
     /// Entries per factor buffer, sufficient for a batch of either spin of any transient pair.
@@ -407,7 +470,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         let mut blocks = Vec::with_capacity(one_body.blocks.len());
         let (mut nscratch, mut batch_entries, mut lmax) = (0, 0, 0);
 
-        let mut strings = vec![[None, None]; one_body.nparent];
+        let mut strings = vec![[None, None]; one_body.spin.nparents()];
         let mut spin_strings =
             |parent: usize, spin: usize| -> Result<Arc<DeviceFactorStrings>, DriverError> {
                 let slot = &mut strings[parent][spin];
@@ -420,6 +483,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                 Ok(Arc::clone(slot.insert(Arc::new(cached))))
             };
 
+        let mut contracted = Vec::new();
         for block in &one_body.blocks {
             match block {
                 OneBodyBlock::Factorised(block) => {
@@ -467,12 +531,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                     if target.entries.is_empty() || source.entries.is_empty() {
                         continue;
                     }
-                    let (lp, gp, target_left) = ordered_parent_pair(
-                        &one_body.spin,
-                        block.target_parent,
-                        block.source_parent,
-                    );
-
+                    let (lp, gp, target_left) = block.wick;
                     let alpha = matches!(block.contraction, OneBodyContraction::AFirst);
                     // Use the host's target groups so a batch only visits its own determinants.
                     let (groups, n_t2) = if alpha {
@@ -487,14 +546,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                         count += group.len();
                     }
                     target_offsets.resize(n_t2 + 1, count);
-                    let entries = groups.iter().flatten().map(|&det| {
-                        let pair = data.space.spin_string_pair(NOCIIndex(det));
-                        FactorEntry {
-                            det,
-                            a: pair.aid.0,
-                            b: pair.bid.0,
-                        }
-                    });
+                    let entries = groups.iter().flatten().map(|&k| target.entries[k]);
                     let layout =
                         DeviceOneBodyLayout::new(&device, (target, source), alpha, entries)?;
 
@@ -571,21 +623,26 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                     )));
                 }
                 OneBodyBlock::Contracted(block) => {
-                    // The orbital dimensions of the ket, as `ContractedPair::apply_pair` reads
-                    // them.
-                    let ket = &data.space.parents()[block.source_parent];
-                    let dims = (
-                        ket.ca.ncols(),
-                        ket.oa.count_ones() as usize,
-                        ket.ob.count_ones() as usize,
-                    );
-
-                    blocks.push(DeviceOneBodyBlock::Contracted(Box::new(
-                        DeviceContractedPair::new(stream, block, &one_body.spin, dims)?,
-                    )));
+                    let owner = block.target_parent * one_body.nparent + block.source_parent;
+                    blocks.push(DeviceOneBodyBlock::Contracted(contracted.len(), owner));
+                    contracted.push(vec![block]);
                 }
             }
         }
+        let contracted = if contracted.is_empty() {
+            None
+        } else {
+            Some(DeviceContractedPairs::new(
+                stream,
+                &one_body.spin,
+                contracted,
+            )?)
+        };
+        let generators = one_body
+            .generators
+            .as_ref()
+            .map(|host| DeviceGeneratorContractions::new(stream, host))
+            .transpose()?;
 
         // The factor-row grid aims for `BLOCKS` resident blocks per multiprocessor, and the
         // diagonal pairs of orthonormal parents read their Slater-Condon integrals.
@@ -597,8 +654,10 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             orthogonal,
             device,
             blocks,
+            generators,
             n,
-            nparent: one_body.nparent,
+            contracted,
+            factor_partition: one_body.factor_partition,
             nscratch,
             batch_entries,
             lmax,
@@ -637,11 +696,23 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// # Arguments:
     /// - `self`: Device operator.
     /// # Returns:
-    /// - `Result<DeviceOneBodyScratch<R>, DriverError>`: Zeroed buffers.
-    pub(super) fn scratch<R: NOCIScalar>(&self) -> Result<DeviceOneBodyScratch<R>, DriverError> {
+    /// - `Result<DeviceOneBodyScratch<T,R>, DriverError>`: Zeroed buffers.
+    pub(super) fn scratch_device<R: NOCIScalar>(
+        &self
+    ) -> Result<DeviceOneBodyScratch<T, R>, DriverError> {
         let stream = &self.device.stream;
 
         Ok(DeviceOneBodyScratch {
+            contracted: self
+                .contracted
+                .as_ref()
+                .map(|v| v.scratch_device(stream))
+                .transpose()?,
+            generators: self
+                .generators
+                .as_ref()
+                .map(|v| v.scratch_device(stream))
+                .transpose()?,
             first_f: stream.alloc_zeros(self.nscratch.max(1))?,
             first_s: stream.alloc_zeros(self.nscratch.max(1))?,
         })
@@ -660,12 +731,12 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// # Returns:
     /// - `Result<CudaSlice<R::Device>, DriverError>`: The partial or complete product `y` on the
     ///   GPU.
-    pub(crate) fn apply_one_body<R: NOCIScalar>(
+    pub(crate) fn apply_one_body_device<R: NOCIScalar>(
         &self,
         wicks: Option<&DeviceWicks<T>>,
         x: &CudaSlice<R::Device>,
         lambda: R,
-        scratch: &mut DeviceOneBodyScratch<R>,
+        scratch: &mut DeviceOneBodyScratch<T, R>,
         partition: (usize, usize),
     ) -> Result<CudaSlice<R::Device>, DriverError> {
         let kernels = self.kernels::<R>()?;
@@ -700,7 +771,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                         x,
                         0..block.layout.n_t1,
                         scratch,
-                        partition,
+                        self.factor_partition,
                     )?;
                     self.contract_second(
                         kernels,
@@ -711,13 +782,13 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                         0,
                         0..block.layout.ntarget as usize,
                         scratch,
-                        partition,
+                        self.factor_partition,
                     )?;
                 }
                 DeviceOneBodyBlock::Transient(block) => {
                     let wicks = wicks.expect("transient pairs need the Wick intermediates");
                     let rows = rows.as_mut().expect("transient pairs need factor rows");
-                    self.apply_one_body_transient(
+                    self.apply_one_body_transient_device(
                         kernels,
                         block,
                         wicks,
@@ -725,21 +796,43 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                         (x, &mut y),
                         lambda,
                         scratch,
-                        partition,
+                        self.factor_partition,
                     )?;
                 }
                 // Each contracted pair is applied whole by one worker.
-                DeviceOneBodyBlock::Contracted(block)
-                    if (block.target_parent * self.nparent + block.source_parent) % nworker
-                        == worker =>
-                {
-                    block.apply_pair(&kernels.contracted, stream, (x, &mut y), lambda)?
+                DeviceOneBodyBlock::Contracted(index, owner) if owner % nworker == worker => {
+                    self.contracted
+                        .as_ref()
+                        .expect("contracted pairs")
+                        .apply_device::<R>(
+                            &kernels.contracted,
+                            stream,
+                            (x, &mut y),
+                            lambda,
+                            scratch.contracted.as_mut().expect("contracted scratch"),
+                            Some(*index),
+                        )?;
                 }
-                DeviceOneBodyBlock::Contracted(_) => {}
-                DeviceOneBodyBlock::Orthogonal(block) => {
-                    self.apply_one_body_orthogonal(kernels, block, (x, &mut y), lambda, partition)?
-                }
+                DeviceOneBodyBlock::Contracted(..) => {}
+                DeviceOneBodyBlock::Orthogonal(block) => self.apply_one_body_orthogonal_device(
+                    kernels,
+                    block,
+                    (x, &mut y),
+                    lambda,
+                    partition,
+                )?,
             }
+        }
+
+        if let Some(generators) = &self.generators {
+            generators.apply_device(
+                &kernels.contracted,
+                stream,
+                x,
+                &mut y,
+                lambda,
+                scratch.generators.as_mut().expect("generator scratch"),
+            )?;
         }
 
         Ok(y)
@@ -840,7 +933,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         factors: (&CudaSlice<T::Device>, &CudaSlice<T::Device>),
         x: &CudaSlice<R::Device>,
         rows: Range<u64>,
-        scratch: &mut DeviceOneBodyScratch<R>,
+        scratch: &mut DeviceOneBodyScratch<T, R>,
         partition: (usize, usize),
     ) -> Result<(), DriverError> {
         let (worker, nworker) = (partition.0 as u64, partition.1 as u64);
@@ -871,7 +964,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         lambda: R,
         row_start: u64,
         targets: Range<usize>,
-        scratch: &DeviceOneBodyScratch<R>,
+        scratch: &DeviceOneBodyScratch<T, R>,
         partition: (usize, usize),
     ) -> Result<(), DriverError> {
         let (worker, nworker) = (partition.0 as u64, partition.1 as u64);
@@ -897,7 +990,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// Generate and consume batches of first-spin rows, then second-spin rows, in the host's
     /// contraction order. A stream orders each read before the next batch overwrites the factors.
     #[allow(clippy::too_many_arguments)]
-    fn apply_one_body_transient<R: NOCIScalar>(
+    fn apply_one_body_transient_device<R: NOCIScalar>(
         &self,
         kernels: &DeviceOneBodyKernels,
         block: &DeviceTransientOneBodyBlock,
@@ -905,7 +998,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         rows: &mut DeviceTransientRows<T>,
         vectors: (&CudaSlice<R::Device>, &mut CudaSlice<R::Device>),
         lambda: R,
-        scratch: &mut DeviceOneBodyScratch<R>,
+        scratch: &mut DeviceOneBodyScratch<T, R>,
         partition: (usize, usize),
     ) -> Result<(), DriverError> {
         let layout = &block.layout;
@@ -983,7 +1076,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `partition`: Worker index and worker count for target alpha rows.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds this pair's contribution into `y`.
-    fn apply_one_body_orthogonal<R: NOCIScalar>(
+    fn apply_one_body_orthogonal_device<R: NOCIScalar>(
         &self,
         kernels: &DeviceOneBodyKernels,
         block: &DeviceOrthogonalOneBodyBlock<T>,

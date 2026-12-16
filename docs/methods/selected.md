@@ -93,26 +93,112 @@ $\mathbf a^{(k)}$, so the previous amplitudes are rescaled by the phase of
 $\langle \mathbf V^{(k)}_{\text{prev}}, \mathbf V^{(k)}\rangle$. The solution is unchanged to
 within the GMRES tolerance.
 
-Products of ${}^{xJ,wI}M^{(k)}$ with the amplitudes are either evaluated on demand, or from a
-stored packed copy (`full_m`). On demand, the one-body operator factorises over the spins of each
-pair of references, $F = F^\alpha \otimes S^\beta + S^\alpha \otimes F^\beta$. When the candidates
-of a pair of references, the same one or two different ones, have at most two replacements, each
-same-spin factor is applied in contraction form rather than element by element: the occupied orbitals of the ket reference are
-made biorthogonal to those of the bra, $\tilde\phi = C^x_o (C^{w\dagger}_o S C^x_o)^{-1}$, the
-virtual orbitals of both are reduced to their remainders outside the occupied spaces and made
-biorthogonal in turn, and the operator then acts by the orthogonal Slater–Condon rules. Every step
-is a matrix product over orbital indices, so a product costs $O(o^2v^2(o+v))$ per reference pair
-and spin rather than the square of the number of spin strings. Near-zero occupied overlaps are
-deformed by $\epsilon$, which makes every factor a polynomial in $\epsilon$, and the factors at
-$\epsilon = 0$ follow exactly from a few well-conditioned values of $\epsilon$. For a reference
-paired with itself the frame is its own orthonormal one: the occupied overlap is the identity, no
-pair is deformed, and the operator acts by the ordinary Slater–Condon rules, now on whole vectors.
-Double replacements take two passes, all products over occupied orbitals and then all products over
-virtual orbitals, one pair of holes at a time, and are read directly at the bra strings, so no
-array of double replacements is ever stored in full.
-The contraction form needs no Wick intermediates, and the QMC overlap products use the same one. Other pairs use
-the spin-factorised tables and Wick intermediates (`factor_tables`). MPI
-distributes the products across ranks and Rayon parallelises the matrix elements within each rank.
+### One-body products
+
+Products of ${}^{xJ,wI}M^{(k)}$ with the amplitudes can use a packed copy (`full_m`).
+For on-demand products the one-body operator factorises over spins as
+$F = F^\alpha \otimes S^\beta + S^\alpha \otimes F^\beta$. Consider one spin of a
+pair of references, with bra $x$, ket $w$ and orbital overlaps
+${}^{xw}S_{pq}=\langle{}^x\psi_p|{}^w\psi_q\rangle$. Tildes denote paired occupied
+orbitals from the singular value decomposition. Bars denote the biorthogonal orbitals
+satisfying $\langle{}^x\bar\psi_p|{}^w\bar\psi_q\rangle=\delta_{pq}$ for both
+occupied and virtual indices.
+
+For nonsingular occupied overlap, keep the bra occupied orbitals fixed and set
+
+$$
+G = ({}^{xw}S_{oo})^{-1}, \qquad
+|{}^w\bar\psi_k\rangle = \sum_j |{}^w\psi_j\rangle G_{jk}, \qquad
+\alpha_{ib} = {}^{xw}S_{ib}, \qquad
+\beta_{ai} = \sum_j {}^{xw}S_{aj}G_{ji}.
+$$
+
+Remove the occupied components from each set of virtual orbitals,
+
+$$
+|{}^w q_b\rangle = |{}^w\psi_b\rangle - \sum_i |{}^w\bar\psi_i\rangle\alpha_{ib},
+\qquad
+\langle{}^x\bar\psi_a| = \langle{}^x\psi_a| - \sum_i\beta_{ai}\langle{}^x\psi_i|,
+$$
+
+and use the overlap of the remainders to transform the ket virtuals,
+
+$$
+Q_{ab} = \langle{}^x\bar\psi_a|{}^w q_b\rangle
+       = {}^{xw}S_{ab} - \sum_i\beta_{ai}\alpha_{ib}, \qquad
+|{}^w\bar\psi_c\rangle = \sum_b |{}^w q_b\rangle (Q^{-1})_{bc}.
+$$
+
+For singles and doubles, transforming the occupied indices with $G$ gives
+$(C')_k^a=\sum_i G_{ik} C_i^a$ and
+$(C')_{kl}^{ab}=\sum_{ij}G_{ik}G_{jl}C_{ij}^{ab}$. The occupied contributions
+$\alpha$ lower the excitation rank, and $Q$ transforms the remaining virtual indices
+to give $\bar C$. The usual orthogonal one-body rules applied to $\bar C$ with the
+transformed integrals $\bar f$ give $\bar\sigma$. Transforming the bra with $\beta$
+and restoring the reference overlap ${}^{xw}S=\det({}^{xw}S_{oo})$ gives, for example,
+
+$$
+{}^{xw}\sigma_i^a = {}^{xw}S\left(\bar\sigma_i^a+\beta_{ai}\bar\sigma_0\right).
+$$
+
+The overlap product follows by replacing $\bar\sigma$ with $\bar C$. The QMC
+overlap products share this construction. For $m$ near-zero occupied overlaps, a
+rank-$m$ deformation of the ket occupied orbitals gives a complete product of degree
+at most $m$ in $\epsilon$. Interpolation of the products at $m+1$ nonsingular points
+recovers the value at $\epsilon=0$.
+
+### Selected determinants as local references
+
+After a promotion, a single or double excitation of a selected determinant can be a
+higher excitation of the original reference. For cross-frame blocks that exceed the
+original singles and doubles space, SNOCI groups each surviving candidate with the first
+selected determinant that generated it. Its occupation defines the local reference in
+the same orbital frame. The candidate vector keeps its original indices, with the
+fermionic signs accounted for in the local spin strings. Neither the candidate pool nor
+the selection rule changes.
+
+Both CPU and GPU products use the same groups. MPI distributes ordered pairs of
+groups across ranks. Each pair contributes at the original target indices before
+the usual reduction. Same-frame products and blocks already covered by the original
+contractions keep their existing treatment.
+
+Each rank keeps the pairs it can store and transform. Ranks share which pairs were
+successfully biorthogonalised. For each target group, this leaves a list of source
+groups to evaluate in the original orbital frames. Targets with the same list share
+a spin-factorised product restricted to those sources. Each ordered pair therefore
+contributes once, even when only part of a target row fits.
+
+The contraction avoids storing dense same-spin factors for covered blocks. The number
+of ordered group pairs can grow quadratically with the number of selected determinants.
+Before building these pairs, each rank estimates its local storage for the orbital
+transformations, reference products, spin strings and work arrays. Each spin needs one
+set of transformations for a nonsingular overlap and one more for each near-zero
+occupied overlap. When the upper bound exceeds available memory, each rank counts
+the near-zero singular values in batches of target references. It stops at the first
+pair that exceeds either memory budget.
+
+The host operator remains resident during GPU solves, so GPU ranks check both RAM and
+device memory. Ranks share the available RAM on their node and the free memory of
+each GPU they use. On Linux the RAM estimate also accounts for finite cgroup v2 and
+process address-space limits. The check sets aside space for the GMRES basis, working
+vectors and a 10% margin. It uses the same row distribution as the solver for a
+distributed GPU basis. These estimates cannot guarantee that allocations will succeed
+if other processes consume memory during setup.
+
+The log counts ordered bra–ket pairs between distinct, nonempty orbital frames.
+A block in the original singles and doubles space counts once. When a block requires
+local references, each ordered pair of local references counts once. Same-frame
+products are excluded. The numerator counts the pairs actually biorthogonalised
+across all ranks.
+
+The remaining spin products are distributed among ranks with room for their work
+arrays. If necessary, SNOCI releases pairs from the end of the local lists to make
+room. Ranks able to store the requested tables share the work. Otherwise, Wick rows
+are regenerated in batches. If even the original first contraction buffers exceed
+the budget, the operator falls back to direct matrix elements. The printed
+`factor_tables` estimate covers the raw tables for the uncovered products, even
+when rows are regenerated. These choices preserve the candidate space, selection
+rule and GMRES parameters.
 
 ### Deflated restarting
 
