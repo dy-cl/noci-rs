@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 // Crate-root imports.
 use crate::NOCIScalar;
+use crate::determinant::space::for_each_excitation;
 use crate::determinant::{Bits, NOCIIndex, NOCISpace};
 use crate::input::Input;
 use crate::time_call;
@@ -13,9 +14,7 @@ pub(in crate::noci::selected) struct CandidatePool {
     /// Current pool candidates.
     pub(in crate::noci::selected) candidates: Vec<NOCIIndex>,
     /// Identities `(parent, occ_\alpha, occ_\beta)` of every selected or candidate determinant.
-    /// A determinant is fixed by its parent orbital frame and occupations, whereas its label
-    /// records the excitation path that generated it, so the same determinant reached through
-    /// two paths shares an identity but not a label.
+    /// All excitation paths to the same occupations in one parent share an identity.
     known: HashSet<(usize, Bits, Bits)>,
 }
 
@@ -93,19 +92,20 @@ impl CandidatePool {
         generators: &[NOCIIndex],
         input: &Input,
     ) {
-        let generated = space.excited_from(generators, input, false);
+        for &source in generators {
+            // Appending a child can reallocate either spin-string list. Keep just this source.
+            let parent = space.parent(source);
+            let alpha = space.alpha(source).clone();
+            let beta = space.beta(source).clone();
 
-        // `insert` returns false for an identity already selected, already in the pool, or
-        // generated earlier in this batch through another excitation path.
-        for index in 0..generated.len() {
-            let parent = generated.spin_string_pair(NOCIIndex(index)).parent;
-            let (oa, ob) = generated.occupations(NOCIIndex(index));
-            if !self.known.insert((parent, oa, ob)) {
-                continue;
-            }
-
-            let label = generated.labels[index].clone();
-            self.candidates.push(space.push(parent, oa, ob, label));
+            for_each_excitation(&alpha, &beta, input, |oa, ob| {
+                if self.known.insert((parent, oa, ob)) {
+                    // SNOCI uses the parent label and occupations. Excitation path labels
+                    // are only needed for the labelled NOCI basis.
+                    self.candidates
+                        .push(space.push(parent, oa, ob, String::new()));
+                }
+            });
         }
     }
 }
