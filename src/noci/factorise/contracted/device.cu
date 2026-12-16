@@ -102,30 +102,88 @@ extern "C" __global__ void gather_string_amplitudes(
     }
 }
 
-/// Gather the distinct spin points into a strided batch. Expand the two
-/// antisymmetric occupied products only for the current batch of doubles.
-/// D[r,p] = (G^T E_r G)_p, M[r,p] = (e0 E_r - E_r f + (E_r f)^T)_p.
+/// Gather the distinct spin points into a strided batch.
 extern "C" __global__ void prepare_contraction_point(
     const DeviceContractedPair *pairs, const T *slab, DeviceContractionSpin s,
-    Index node, int doubles, T *points, T *d, T *m
+    Index node, T *points
 ) {
-    const Index k = item(), p = s.holes(), o = s.o, stride = s.stride();
+    const Index k = item(), stride = s.stride();
     const T *g = slab + pairs[blockIdx.y].points[s.spin] + node * stride;
     if (k < stride) points[blockIdx.y * stride + k] = g[k];
-    if (!doubles || k >= p * p) return;
+}
 
-    const Index r = k / p, t = k % p;
-    const Index j = (Index)((1.0 + sqrt(1.0 + 8.0 * r)) * 0.5);
-    const Index i = r - hole_pair(0, j);
-    const Index l = (Index)((1.0 + sqrt(1.0 + 8.0 * t)) * 0.5);
-    const Index h = t - hole_pair(0, l);
-    const T *f = g + (o + s.v) * (o + s.v);
-    auto ef = [&](Index a, Index b) -> T {
-        return a == i ? f[j * o + b] : (a == j ? -f[i * o + b] : T(0.0));
-    };
-    const Index at = blockIdx.y * p * p + k;
-    d[at] = g[i * o + h] * g[j * o + l] - g[j * o + h] * g[i * o + l];
-    m[at] = (r == t ? g[stride - 1] : T(0.0)) - ef(h, l) + ef(l, h);
+/// Recover `i < j` from `p = j(j-1)/2 + i` for either orbital space.
+__device__ inline void unpack_pair(Index p, Index &i, Index &j) {
+    j = (Index)((1.0 + sqrt(1.0 + 8.0 * p)) * 0.5);
+    i = p - hole_pair(0, j);
+}
+
+/// @brief Expand `C_{ij}^{ab} = -C_{ji}^{ab}` for a block of virtual pairs `a < b`.
+/// @param c2 Doubles in packed occupied order `[p, a, b]`.
+/// @param o Number of occupied orbitals.
+/// @param v Number of virtual orbitals.
+/// @param first First virtual pair in the block.
+/// @param n Number of virtual pairs in the block.
+/// @param c Expanded amplitudes `[i, u, j]`, where `first + u` labels `(a,b)`.
+extern "C" __global__ void expand_occupied_doubles(
+    const T *c2, Index o, Index v, Index first, Index n, T *c
+) {
+    const Index k = item();
+    if (k >= o * n * o) return;
+    const Index i = k / (n * o), u = (k / o) % n, j = k % o;
+    if (i == j) {
+        c[k] = T(0.0);
+        return;
+    }
+    Index a, b;
+    unpack_pair(first + u, a, b);
+    const Index p = i < j ? hole_pair(i, j) : hole_pair(j, i);
+    const T value = c2[(p * v + a) * v + b];
+    c[k] = i < j ? value : -value;
+}
+
+/// @brief Pack `(C')_{ij}^{ab}` and the occupied terms of `\bar\sigma_{ij}^{ab}`.
+/// @param prime Transformed doubles `G^T C^{ab} G`.
+/// @param work First occupied term `W^{ab} = \bar f_{oo}^T (C')^{ab}`.
+/// @param points Spin points supplying the occupied trace `\bar e_0` for each target.
+/// @param s Spin dimensions of the batch.
+/// @param first First virtual pair in the block.
+/// @param n Number of virtual pairs in the block.
+/// @param c2_prime Transformed doubles in packed occupied order.
+/// @param m2 Occupied Fock contribution.
+extern "C" __global__ void pack_occupied_doubles(
+    const T *prime, const T *work, const T *points, DeviceContractionSpin s,
+    Index first, Index n,
+    T *c2_prime, T *m2
+) {
+    const Index k = item(), pairs = s.holes(), o = s.o, v = s.v;
+    if (k >= pairs * n) return;
+    const Index p = k / n, u = k % n;
+    Index i, j, a, b;
+    unpack_pair(p, i, j);
+    unpack_pair(first + u, a, b);
+    prime += blockIdx.y * o * n * o;
+    work += blockIdx.y * o * n * o;
+    const T e0 = DeviceContractionPoint(points, s).e0;
+    const Index ij = (i * n + u) * o + j;
+    const Index ji = (j * n + u) * o + i;
+    const Index offset = (blockIdx.y * pairs + p) * v * v;
+    const T value = prime[ij];
+    c2_prime[offset + a * v + b] = value;
+    c2_prime[offset + b * v + a] = -value;
+    const T occupied = e0 * value - work[ij] + work[ji];
+    m2[offset + a * v + b] = occupied;
+    m2[offset + b * v + a] = -occupied;
+
+    // Pair `(0,b)` owns diagonal `(b,b)` and `(0,1)` also owns `(0,0)`.
+    if (a == 0) {
+        c2_prime[offset + b * v + b] = T(0.0);
+        m2[offset + b * v + b] = T(0.0);
+        if (b == 1) {
+            c2_prime[offset] = T(0.0);
+            m2[offset] = T(0.0);
+        }
+    }
 }
 
 /// Contract C'_{ijab} against alpha and bar_f_ov Q. For a given i, only
