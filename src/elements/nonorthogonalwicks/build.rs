@@ -1,6 +1,17 @@
 // elements/nonorthogonalwicks/build.rs
 //! Construction of Löwdin-paired nonorthogonal Wick intermediates.
 
+#[cfg(feature = "gpu")]
+mod device;
+
+// Restricted type re-exports.
+#[cfg(feature = "gpu")]
+pub(super) use device::DeviceWicksBuild;
+
+// Restricted function re-exports.
+#[cfg(feature = "gpu")]
+pub(super) use device::update_wicks_fock_device;
+
 // External crate imports.
 use ndarray::{Array1, Array2, Array4, Axis, Zip, s};
 use ndarray_linalg::{Determinant, SVD};
@@ -14,7 +25,7 @@ use crate::determinant::Bits;
 use crate::determinant::ParentDeterminant;
 use crate::elements::occ_coeffs;
 use crate::input::Spin;
-use crate::maths::{ERITransform, adjoint, real2_as};
+use crate::maths::{ERIAO2MOScratch, adjoint, eri_ao2mo_hermitian_into, real2_as};
 
 /// `Nonzero occupied-orbital singular values {}^{xw}\tilde S_k below this value are near-zero.`
 /// A near-zero pair would put `\tilde S_k^{-1}` into the fundamental contractions, and the large
@@ -79,6 +90,101 @@ pub(crate) const SAME_SPIN_J_BRANCHES: [(usize, usize, usize, usize); 10] = [
     (1, 1, 1, 1),
 ];
 
+/// Löwdin pairing and near-zero branch chosen once for either backend. Both
+/// use the same singular values, phase, reduced overlap and excitation order.
+struct SpinPair<'a, T: NOCIScalar> {
+    rowc: Array2<T>,
+    colc: Array2<T>,
+    tilde_s_occ: Array1<f64>,
+    g_tilde_c_occ: Array2<T>,
+    l_tilde_c_occ: Array2<T>,
+    phase: T,
+    zeros: Vec<usize>,
+    removed: Vec<usize>,
+    unit: Vec<usize>,
+    tilde_s_prod: f64,
+    lo: Bits,
+    g_c: &'a Array2<T>,
+    l_c: &'a Array2<T>,
+}
+
+impl<'a, T: NOCIScalar> SpinPair<'a, T> {
+    /// Pair the occupied orbitals and determine the weight of this corner.
+    /// # Arguments:
+    /// - `s_munu`: AO overlap.
+    /// - `g`, `l`: Ket and bra parents.
+    /// - `spin`: One spin sector.
+    /// - `tol`: Zero-overlap tolerance.
+    /// - `branch`: Near-zero corner.
+    /// # Returns
+    /// - `Self`: Orbital data for the same-spin contractions.
+    fn new(
+        s_munu: &Array2<f64>,
+        g: &'a ParentDeterminant<T>,
+        l: &'a ParentDeterminant<T>,
+        spin: Spin,
+        tol: f64,
+        branch: usize,
+    ) -> Self {
+        // Extract the selected spin orbital coefficients and numbers of occupied orbitals for
+        // the bra reference x and ket reference w.
+        let (g_c, go, l_c, lo) = match spin {
+            Spin::Alpha => (g.ca.as_ref(), g.oa, l.ca.as_ref(), l.oa),
+            Spin::Beta => (g.cb.as_ref(), g.ob, l.cb.as_ref(), l.ob),
+            Spin::Both => panic!("SameSpinBuild requires either alpha or beta spin, not both."),
+        };
+
+        // Construct the orbital spaces used for the rows and columns of the excitation
+        // contraction determinant. The row space is `V_x \cup O_w`, corresponding to the
+        // annihilation operators, while the column space is `O_x \cup V_w`, corresponding
+        // to the creation operators.
+        let nocc = lo.count_ones() as usize;
+        let (rowc, colc) = contraction_orbitals(l_c, g_c, nocc);
+
+        // Extract the occupied orbitals required to construct the reference-pair
+        // occupied orbital overlap matrix.
+        let l_c_occ = occ_coeffs(l_c, lo);
+        let g_c_occ = occ_coeffs(g_c, go);
+
+        // Singular-value decompose the occupied orbital overlap matrix and rotate the
+        // occupied orbitals into the Löwdin paired basis.
+        let (tilde_s_occ, g_tilde_c_occ, l_tilde_c_occ, phase) =
+            SameSpinBuild::perform_ortho_and_svd_and_rotate(s_munu, &l_c_occ, &g_c_occ);
+
+        // Identify the m zero-overlap orbital pairs. When evaluating a matrix element, each pair
+        // must be assigned to one of the fundamental contractions such that the complete
+        // distribution satisfies `\sum_i m_i = m`.
+        let (zeros, removed, unit) = branch_pairs(&tilde_s_occ, tol, branch);
+
+        // Form the reduced overlap by multiplying the non-zero singular values of the regular
+        // pairs. Each removed near-zero pair contributes the corner weight `\tilde S_k - 1` and
+        // each unit-weight pair contributes one. The phase arising from the occupied orbital
+        // rotations is stored separately.
+        let tilde_s_prod = tilde_s_occ
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| !zeros.contains(k) && !unit.contains(k))
+            .map(|(k, &x)| if removed.contains(&k) { x - 1.0 } else { x })
+            .product::<f64>();
+
+        Self {
+            rowc,
+            colc,
+            tilde_s_occ,
+            g_tilde_c_occ,
+            l_tilde_c_occ,
+            phase,
+            zeros,
+            removed,
+            unit,
+            tilde_s_prod,
+            lo,
+            g_c,
+            l_c,
+        }
+    }
+}
+
 /// Precomputed same-spin intermediates for a pair of non-orthogonal reference determinants.
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(bound = "T: NOCIScalar")]
@@ -135,8 +241,7 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
     /// the number of electrons and basis functions, but still depends on excitation rank and
     /// the distributions satisfying `\sum_i m_i = m`.
     /// # Arguments:
-    /// - `ao`: AO overlap matrix and one-electron integrals.
-    /// - `eri`: AO two-electron integrals, on the host or a GPU.
+    /// - `ao`: AO overlap matrix and one- and two-electron integrals.
     /// - `g`: `Ket reference determinant |{}^w\Psi\rangle.`
     /// - `l`: `Reference determinant forming the bra \langle{}^x\Psi|.`
     /// - `spin`: Spin block for which the intermediates are constructed.
@@ -148,61 +253,35 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
     /// - Panics if `spin` is `Spin::Both` instead of a single spin sector.
     pub fn new(
         ao: &AoData,
-        eri: &dyn ERITransform<T>,
         g: &ParentDeterminant<T>,
         l: &ParentDeterminant<T>,
         spin: Spin,
         tol: f64,
         branch: usize,
     ) -> Self {
+        let eri = &ao.eri_coul;
         let h_munu = &ao.h;
         let s_munu = &ao.s;
 
-        // Extract the selected spin orbital coefficients and numbers of occupied orbitals for
-        // the bra reference x and ket reference w.
-        let (g_c, go, l_c, lo) = match spin {
-            Spin::Alpha => (g.ca.as_ref(), g.oa, l.ca.as_ref(), l.oa),
-            Spin::Beta => (g.cb.as_ref(), g.ob, l.cb.as_ref(), l.ob),
-            Spin::Both => panic!("SameSpinBuild requires either alpha or beta spin, not both."),
-        };
-
+        let SpinPair {
+            rowc,
+            colc,
+            tilde_s_occ,
+            g_tilde_c_occ,
+            l_tilde_c_occ,
+            phase,
+            zeros,
+            removed,
+            unit,
+            tilde_s_prod,
+            lo,
+            g_c,
+            l_c,
+        } = SpinPair::new(s_munu, g, l, spin, tol, branch);
         let nmo = g_c.ncols();
         let nbas = l_c.nrows();
-        let z = <T as From<f64>>::from(0.0);
-
-        // Construct the orbital spaces used for the rows and columns of the excitation
-        // contraction determinant. The row space is `V_x \cup O_w`, corresponding to the
-        // annihilation operators, while the column space is `O_x \cup V_w`, corresponding
-        // to the creation operators.
-        let nocc = lo.count_ones() as usize;
-        let (rowc, colc) = contraction_orbitals(l_c, g_c, nocc);
-
-        // Extract the occupied orbitals required to construct the reference-pair
-        // occupied orbital overlap matrix.
-        let l_c_occ = occ_coeffs(l_c, lo);
-        let g_c_occ = occ_coeffs(g_c, go);
-
-        // Singular-value decompose the occupied orbital overlap matrix and rotate the
-        // occupied orbitals into the Löwdin paired basis.
-        let (tilde_s_occ, g_tilde_c_occ, l_tilde_c_occ, phase) =
-            Self::perform_ortho_and_svd_and_rotate(s_munu, &l_c_occ, &g_c_occ);
-
-        // Identify the m zero-overlap orbital pairs. When evaluating a matrix element, each pair
-        // must be assigned to one of the fundamental contractions such that the complete
-        // distribution satisfies `\sum_i m_i = m`.
-        let (zeros, removed, unit) = branch_pairs(&tilde_s_occ, tol, branch);
+        let z = T::zero();
         let m = zeros.len();
-
-        // Form the reduced overlap by multiplying the non-zero singular values of the regular
-        // pairs. Each removed near-zero pair contributes the corner weight `\tilde S_k - 1` and
-        // each unit-weight pair contributes one. The phase arising from the occupied orbital
-        // rotations is stored separately.
-        let tilde_s_prod = tilde_s_occ
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| !zeros.contains(k) && !unit.contains(k))
-            .map(|(k, &x)| if removed.contains(&k) { x - 1.0 } else { x })
-            .product::<f64>();
 
         // Construct the AO matrices used for the `m_i = 0` and `m_i = 1` fundamental
         // contractions.
@@ -255,8 +334,8 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
             Array2::<T>::zeros((nbas, nbas)),
         ];
         for mi in 0..2 {
-            let j = eri.build_j_coulomb(&mao[mi]);
-            let k = eri.build_k_exchange(&mao[mi]);
+            let j = Self::build_j_coulomb(eri, &mao[mi]);
+            let k = Self::build_k_exchange(eri, &mao[mi]);
             jkao[mi] = &j - &k;
         }
 
@@ -349,31 +428,39 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
         let xc_conj = [xc[0].mapv(|z| z.conj()), xc[1].mapv(|z| z.conj())];
         let j: Vec<(usize, Array4<T>)> = combos
             .into_par_iter()
-            .map(|(slot, (mi, mj, mk, ml))| {
-                let mut blk = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
-                let mut exch = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
-
-                // Transform the direct two-electron contribution.
-                eri.eri_ao2mo_hermitian_into(&cx[mi], &xc[mj], &cx[mk], &xc[ml], blk.view_mut());
-
-                // Transform the exchange contribution with the second pair of excitation indices
-                // interchanged.
-                eri.eri_ao2mo_hermitian_into(
-                    &cx[mi],
-                    &cx_conj[mk],
-                    &xc_conj[mj],
-                    &xc[ml],
-                    exch.view_mut(),
-                );
-
-                // Antisymmetrise the transformed integrals to give the same-spin
-                // direct-minus-exchange intermediate, `blk_{pqrs} -= exch_{prqs}`.
-                Zip::from(&mut blk)
-                    .and(&exch.view().permuted_axes([0, 2, 1, 3]))
-                    .par_for_each(|b, &e| *b -= e);
-
-                (slot, blk)
-            })
+            .map_init(
+                || ERIAO2MOScratch::new(eri, nmo, nmo, nmo),
+                |scratch, (slot, (mi, mj, mk, ml))| {
+                    let mut blk = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
+                    let mut exch = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
+                    // Transform the direct two-electron contribution.
+                    eri_ao2mo_hermitian_into(
+                        eri,
+                        &cx[mi],
+                        &xc[mj],
+                        &cx[mk],
+                        &xc[ml],
+                        blk.view_mut(),
+                        scratch,
+                    );
+                    // Transform the exchange contribution with the second pair of excitation indices interchanged.
+                    eri_ao2mo_hermitian_into(
+                        eri,
+                        &cx[mi],
+                        &cx_conj[mk],
+                        &xc_conj[mj],
+                        &xc[ml],
+                        exch.view_mut(),
+                        scratch,
+                    );
+                    // Antisymmetrise the transformed integrals to give the same-spin
+                    // direct-minus-exchange intermediate, `blk_{pqrs} -= exch_{prqs}`.
+                    Zip::from(&mut blk)
+                        .and(&exch.view().permuted_axes([0, 2, 1, 3]))
+                        .par_for_each(|b, &e| *b -= e);
+                    (slot, blk)
+                },
+            )
             .collect();
 
         Self {
@@ -701,6 +788,72 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
 
         (f0, ff)
     }
+
+    /// Construct the Coulomb contraction required by the same-spin and different-spin two-body intermediates.
+    /// The AO contraction is:
+    /// `J_{st}^{(m_i)} = \sum_{\mu\nu}(st|\mu\nu){}^{xw}M_{\mu\nu}^{(m_i)}.`
+    /// # Arguments:
+    /// - `eri`: Non-antisymmetrised AO two-electron integrals.
+    /// - `m`: `AO fundamental contraction {}^{xw}M^{(m_i)}.`
+    /// # Returns
+    /// - `Array2<T>`: `Coulomb contraction J^{(m_i)}.`
+    fn build_j_coulomb(
+        eri: &Array4<f64>,
+        m: &Array2<T>,
+    ) -> Array2<T> {
+        let n = m.nrows();
+        let mut j = Array2::<T>::zeros((n, n));
+
+        // Each row of `J^{(m_i)}` is independent and may be evaluated in parallel.
+        j.axis_iter_mut(Axis(0))
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(s, mut row)| {
+                for t in 0..n {
+                    let mut acc = <T as From<f64>>::from(0.0);
+                    for mu in 0..n {
+                        for nu in 0..n {
+                            acc += <T as From<f64>>::from(eri[(s, t, mu, nu)]) * m[(mu, nu)];
+                        }
+                    }
+                    row[t] = acc;
+                }
+            });
+        j
+    }
+
+    /// Construct the exchange contraction required by the same-spin two-body intermediates.
+    /// The AO contraction is:
+    /// `K_{st}^{(m_i)} = \sum_{\mu\nu}(s\mu|\nu t){}^{xw}M_{\mu\nu}^{(m_i)}.`
+    /// # Arguments:
+    /// - `eri`: Non-antisymmetrised AO two-electron integrals.
+    /// - `m`: `AO fundamental contraction {}^{xw}M^{(m_i)}.`
+    /// # Returns
+    /// - `Array2<T>`: `Exchange contraction K^{(m_i)}.`
+    fn build_k_exchange(
+        eri: &Array4<f64>,
+        m: &Array2<T>,
+    ) -> Array2<T> {
+        let n = m.nrows();
+        let mut k = Array2::<T>::zeros((n, n));
+
+        // Each row of `K^{(m_i)}` is independent and may be evaluated in parallel.
+        k.axis_iter_mut(Axis(0))
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(s, mut row)| {
+                for t in 0..n {
+                    let mut acc = <T as From<f64>>::from(0.0);
+                    for mu in 0..n {
+                        for nu in 0..n {
+                            acc += <T as From<f64>>::from(eri[(s, mu, nu, t)]) * m[(mu, nu)];
+                        }
+                    }
+                    row[t] = acc;
+                }
+            });
+        k
+    }
 }
 
 /// `Distribution (m_{\alpha 0},m_{\alpha z},m_{\beta 0},m_{\beta y}) associated with a stored`
@@ -744,8 +897,7 @@ impl<T: NOCIScalar> DiffSpinBuild<T> {
     /// `m_{\beta 0} + \sum_y m_{\beta y} = m_\beta.`
     /// No exchange term occurs between the alpha- and beta-spin operator pairs.
     /// # Arguments:
-    /// - `ao`: AO overlap matrix.
-    /// - `eri`: AO two-electron integrals, on the host or a GPU.
+    /// - `ao`: AO overlap matrix and two-electron integrals.
     /// - `g`: `Ket reference determinant |{}^w\Psi\rangle.`
     /// - `l`: `Bra reference determinant \langle{}^x\Psi|.`
     /// - `tol`: `Singular values satisfying |{}^{xw}\tilde S_{\sigma i}| \leq \mathtt{tol} are treated as zero.`
@@ -755,13 +907,13 @@ impl<T: NOCIScalar> DiffSpinBuild<T> {
     /// - `DiffSpinBuild<T>`: Different-spin two-body intermediates for the reference determinant pair.
     pub fn new(
         ao: &AoData,
-        eri: &dyn ERITransform<T>,
         g: &ParentDeterminant<T>,
         l: &ParentDeterminant<T>,
         tol: f64,
         branch_a: usize,
         branch_b: usize,
     ) -> Self {
+        let eri = &ao.eri_coul;
         let s_munu = &ao.s;
 
         // Extract the alpha- and beta-spin MO coefficients for the ket reference
@@ -822,8 +974,14 @@ impl<T: NOCIScalar> DiffSpinBuild<T> {
 
         // Construct the alpha- and beta-spin Coulomb contractions. There is no exchange
         // contribution between different spin spaces.
-        let ja = [eri.build_j_coulomb(mao_a[0]), eri.build_j_coulomb(mao_a[1])];
-        let jb = [eri.build_j_coulomb(mao_b[0]), eri.build_j_coulomb(mao_b[1])];
+        let ja = [
+            SameSpinBuild::build_j_coulomb(eri, mao_a[0]),
+            SameSpinBuild::build_j_coulomb(eri, mao_a[1]),
+        ];
+        let jb = [
+            SameSpinBuild::build_j_coulomb(eri, mao_b[0]),
+            SameSpinBuild::build_j_coulomb(eri, mao_b[1]),
+        ];
 
         // Construct the scalar different-spin intermediate
         // `{}^x V_{\alpha\beta,0}^{(m_{\alpha 0},m_{\beta 0})}`
@@ -926,18 +1084,22 @@ impl<T: NOCIScalar> DiffSpinBuild<T> {
         // Transform the AO two-electron integrals for each allowed distribution of zero-overlap orbital pairs.
         let iiab: Vec<IIABBlock<T>> = combos
             .into_par_iter()
-            .map(|(ma0, maz, mb0, mby)| {
-                let mut blk = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
-                eri.eri_ao2mo_hermitian_into(
-                    cx_a[ma0],
-                    xc_a[maz],
-                    cx_b[mb0],
-                    xc_b[mby],
-                    blk.view_mut(),
-                );
-
-                ((ma0, maz, mb0, mby), blk)
-            })
+            .map_init(
+                || ERIAO2MOScratch::new(eri, nmo, nmo, nmo),
+                |scratch, (ma0, maz, mb0, mby)| {
+                    let mut blk = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
+                    eri_ao2mo_hermitian_into(
+                        eri,
+                        cx_a[ma0],
+                        xc_a[maz],
+                        cx_b[mb0],
+                        xc_b[mby],
+                        blk.view_mut(),
+                        scratch,
+                    );
+                    ((ma0, maz, mb0, mby), blk)
+                },
+            )
             .collect();
 
         Self {
