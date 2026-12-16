@@ -19,6 +19,8 @@
 
 #include "gpu/scalar.cuh"
 
+using Index = unsigned long long;
+
 /// @brief A string slot, laid out as `DeviceStringSlot` in `device.rs`.
 struct DeviceStringSlot {
     /// Excitation rank.
@@ -86,6 +88,89 @@ extern "C" __global__ void gather_string_amplitudes(
         unsigned long long pair = j * (j - 1) / 2 + i;
         c2[(pair * v + a) * v + b] += value;
         c2[(pair * v + b) * v + a] -= value;
+    }
+}
+
+/// Linear thread index in one contraction.
+__device__ inline Index item() {
+    return (Index)blockIdx.x * blockDim.x + threadIdx.x;
+}
+
+/// Occupied pair `i < j` in the packed order of `StringAmplitudes::gather`.
+__device__ inline Index hole_pair(Index i, Index j) {
+    return j * (j - 1) / 2 + i;
+}
+
+/// Recover `i < j` from `p = j(j-1)/2 + i` for either orbital space.
+__device__ inline void unpack_pair(Index p, Index &i, Index &j) {
+    j = (Index)((1.0 + sqrt(1.0 + 8.0 * p)) * 0.5);
+    i = p - hole_pair(0, j);
+}
+
+/// @brief Expand `C_{ij}^{ab} = -C_{ji}^{ab}` for a block of virtual pairs `a < b`.
+/// @param c2 Doubles in packed occupied order `[p, a, b]`.
+/// @param o Number of occupied orbitals.
+/// @param v Number of virtual orbitals.
+/// @param first First virtual pair in the block.
+/// @param n Number of virtual pairs in the block.
+/// @param c Expanded amplitudes `[i, u, j]`, where `first + u` labels `(a,b)`.
+extern "C" __global__ void expand_occupied_doubles(
+    const T *c2, Index o, Index v, Index first, Index n, T *c
+) {
+    const Index k = item();
+    if (k >= o * n * o) return;
+    const Index i = k / (n * o), u = (k / o) % n, j = k % o;
+    if (i == j) {
+        c[k] = T(0.0);
+        return;
+    }
+    Index a, b;
+    unpack_pair(first + u, a, b);
+    const Index p = i < j ? hole_pair(i, j) : hole_pair(j, i);
+    const T value = c2[(p * v + a) * v + b];
+    c[k] = i < j ? value : -value;
+}
+
+/// @brief Pack `(C')_{ij}^{ab}` and the occupied terms of `\bar\sigma_{ij}^{ab}`.
+/// @param prime Transformed doubles `G^T C^{ab} G`.
+/// @param work First occupied term `W^{ab} = \bar f_{oo}^T (C')^{ab}`.
+/// @param e0 Occupied trace `\bar e_0`.
+/// @param o Number of occupied orbitals.
+/// @param v Number of virtual orbitals.
+/// @param first First virtual pair in the block.
+/// @param n Number of virtual pairs in the block.
+/// @param c2_prime Transformed doubles in packed occupied order.
+/// @param m2 Occupied Fock contribution, null for an overlap product.
+extern "C" __global__ void pack_occupied_doubles(
+    const T *prime, const T *work, T e0, Index o, Index v, Index first, Index n,
+    T *c2_prime, T *m2
+) {
+    const Index k = item(), pairs = o * (o - 1) / 2;
+    if (k >= pairs * n) return;
+    const Index p = k / n, u = k % n;
+    Index i, j, a, b;
+    unpack_pair(p, i, j);
+    unpack_pair(first + u, a, b);
+    const Index ij = (i * n + u) * o + j;
+    const Index ji = (j * n + u) * o + i;
+    const Index offset = p * v * v;
+    const T value = prime[ij];
+    c2_prime[offset + a * v + b] = value;
+    c2_prime[offset + b * v + a] = -value;
+    if (m2) {
+        const T occupied = e0 * value - work[ij] + work[ji];
+        m2[offset + a * v + b] = occupied;
+        m2[offset + b * v + a] = -occupied;
+    }
+
+    // Pair `(0,b)` owns diagonal `(b,b)` and `(0,1)` also owns `(0,0)`.
+    if (a == 0) {
+        c2_prime[offset + b * v + b] = T(0.0);
+        if (m2) m2[offset + b * v + b] = T(0.0);
+        if (b == 1) {
+            c2_prime[offset] = T(0.0);
+            if (m2) m2[offset] = T(0.0);
+        }
     }
 }
 

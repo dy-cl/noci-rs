@@ -4,7 +4,7 @@
 //! `DeviceContractionPoint` for `ContractionPoint`, `DeviceStringAmplitudes` for
 //! `StringAmplitudes`, and `apply` and `apply_pair` for the host methods. The host builds every
 //! contraction point, as `ContractedPair::new` does, and the device copies its matrices once,
-//! together with the packed products of passes A and B that the host forms within each `apply`.
+//! together with the rows that lower the doubles to singles.
 //! The matrix products run in cuBLAS and the elementwise stages in the kernels. Two layouts differ
 //! from the host's: the doubles of a vector are stored by hole pair, `c2[p, a, b]`, so each pair's
 //! virtual tile is contiguous for batched products, and the columns of class 3 form one batch
@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 // External crate imports.
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError, PushKernelArg};
-use ndarray::{Array1, Array2, Array3, s};
+use ndarray::{Array2, Array3, s};
 
 // Crate-root imports.
 use crate::NOCIScalar;
@@ -29,7 +29,7 @@ use crate::gpu::{Blas, Device, Fatbins, fatbins, threads, upload};
 
 // Parent/sibling imports.
 use super::super::{SpinFactorisation, StringSlot};
-use super::{ContractedPair, ContractionPoint};
+use super::{ContractedPair, ContractionPoint, OCCBLOCK};
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
 const KERNELS: Fatbins = fatbins!("noci/factorise/contracted/device");
@@ -58,6 +58,10 @@ pub(crate) struct DeviceContractedKernels {
     blas: Blas,
     /// Kernel `gather_string_amplitudes`.
     gather: CudaFunction,
+    /// Kernel `expand_occupied_doubles`.
+    expand: CudaFunction,
+    /// Kernel `pack_occupied_doubles`.
+    pack: CudaFunction,
     /// Kernel `contraction_traced`.
     traced: CudaFunction,
     /// Kernel `contraction_fold`.
@@ -82,12 +86,11 @@ pub(crate) struct DeviceContractedKernels {
     targets: CudaFunction,
 }
 
-/// Device counterpart of `ContractionPoint`: one extrapolation point of one spin, with the packed
-/// products of passes A and B formed from it once.
+/// Device counterpart of `ContractionPoint` for one spin and interpolation point.
 struct DeviceContractionPoint<T: NOCIScalar> {
-    /// Lagrange weight of the point times `\det M_0`.
+    /// Lagrange weight of the point times `{}^{xw}S`.
     scale: T::Device,
-    /// `G = M_0^{-1}`, `o x o`.
+    /// `G = ({}^{xw}S_{oo})^{-1}`, `o x o`.
     g: CudaSlice<T::Device>,
     /// `\alpha`, `o x v`.
     alpha: CudaSlice<T::Device>,
@@ -95,21 +98,17 @@ struct DeviceContractionPoint<T: NOCIScalar> {
     beta: CudaSlice<T::Device>,
     /// `Q`, `v x v`.
     q: CudaSlice<T::Device>,
-    /// `f_{oo}`, `o x o`.
+    /// `\bar f_{oo}`, `o x o`.
     f_oo: CudaSlice<T::Device>,
-    /// `f_{ov}`, `o x v`.
+    /// `\bar f_{ov}`, `o x v`.
     f_ov: CudaSlice<T::Device>,
-    /// `f_{vo}`, `v x o`.
+    /// `\bar f_{vo}`, `v x o`.
     f_vo: CudaSlice<T::Device>,
-    /// `f_{vv}`, `v x v`.
+    /// `\bar f_{vv}`, `v x v`.
     f_vv: CudaSlice<T::Device>,
-    /// `e_0 = \operatorname{tr} f_{oo}`.
+    /// `\bar e_0 = \mathrm{tr} \bar f_{oo}`.
     e0: T::Device,
-    /// Pass A, `D_{qp} = (G^T E_q G)_p`, `npair x npair`.
-    d: CudaSlice<T::Device>,
-    /// Pass A for `F c`, `M_{qp} = (e_0 E_q - E_q f_{oo} + (E_q f_{oo})^T)_p`, `npair x npair`.
-    m: CudaSlice<T::Device>,
-    /// Rows `E_p x_b` with `x = \alpha` then `x = \tilde f = f_{ov} Q`, `npair x v x 2o`.
+    /// Rows `E_p x_b` with `x = \alpha` then `x = \bar f_{ov} Q`, `npair x v x 2o`.
     e: CudaSlice<T::Device>,
 }
 
@@ -228,6 +227,8 @@ impl DeviceContractedKernels {
         Ok(Self {
             blas: Blas::new(&device.stream),
             gather: module.load_function("gather_string_amplitudes")?,
+            expand: module.load_function("expand_occupied_doubles")?,
+            pack: module.load_function("pack_occupied_doubles")?,
             traced: module.load_function("contraction_traced")?,
             fold: module.load_function("contraction_fold")?,
             sigma: module.load_function("contraction_sigma")?,
@@ -244,7 +245,7 @@ impl DeviceContractedKernels {
 }
 
 impl<T: NOCIScalar> DeviceContractionPoint<T> {
-    /// Copy one host contraction point and form its packed products.
+    /// Copy one host contraction point and form its rows for lowering the excitation rank.
     /// # Arguments:
     /// - `stream`: Stream of the GPU.
     /// - `point`: Host point, with its one-body operator.
@@ -254,21 +255,21 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
         stream: &Arc<CudaStream>,
         point: &ContractionPoint<T>,
     ) -> Result<Self, DriverError> {
-        let (zero, one) = (T::from_real(0.0), T::from_real(1.0));
+        let zero = T::from_real(0.0);
         let (g, alpha, beta, q) = (&point.g, &point.alpha, &point.beta, &point.q);
         let f = point
             .bar_f
             .as_ref()
             .expect("one-body points carry their operator");
 
-        // Occupied-virtual blocks `f_{oo}`, `f_{ov}`, `f_{vo}` and `f_{vv}` of the operator.
+        // Occupied-virtual blocks `\bar f_{oo}`, `\bar f_{ov}`, `\bar f_{vo}` and `\bar f_{vv}` of the operator.
         let (o, v) = alpha.dim();
         let f_oo = f.slice(s![..o, ..o]).to_owned();
         let f_ov = f.slice(s![..o, o..]).to_owned();
         let f_vo = f.slice(s![o.., ..o]).to_owned();
         let f_vv = f.slice(s![o.., o..]).to_owned();
 
-        // Reference energy `e_0 = \operatorname{tr} f_{oo}`.
+        // Reference energy `\bar e_0 = \mathrm{tr} \bar f_{oo}`.
         let e0 = f_oo.diag().sum();
 
         // Occupied pairs `k < l` in packed order `p = l(l-1)/2 + k`.
@@ -277,44 +278,21 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             .collect::<Vec<_>>();
         let npair = pairs.len();
 
-        // Unit antisymmetric matrix `E_p` of pair `p = (k, l)`, `(E_p)_{kl} = 1 = -(E_p)_{lk}`.
-        let unit = |p: usize| {
-            let (k, l) = pairs[p];
-            let mut e = Array2::from_elem((o, o), zero);
-            e[(k, l)] = one;
-            e[(l, k)] = -one;
-            e
-        };
-
-        // Packed coefficients `x_p = x_{kl}` of an antisymmetric matrix.
-        let pack = |x: &Array2<T>| pairs.iter().map(|&(k, l)| x[(k, l)]).collect::<Array1<_>>();
-
-        // Pass A, `D_{qp} = (G^T E_q G)_p` and
-        // `M_{qp} = (e_0 E_q - E_q f_{oo} + (E_q f_{oo})^T)_p`.
-        let mut d = Array2::from_elem((npair, npair), zero);
-        let mut m = Array2::from_elem((npair, npair), zero);
-        for p in 0..npair {
-            d.row_mut(p).assign(&pack(&g.t().dot(&unit(p)).dot(g)));
-            let ef = unit(p).dot(&f_oo);
-            m.row_mut(p)
-                .assign(&pack(&(unit(p).mapv(|x| x * e0) - &ef + ef.t())));
-        }
-
-        // Pass B rows `E_p x_b`, `x_{lb}` at `k` and `-x_{kb}` at `l`, for `x = \alpha` in the
-        // first `o` columns and `x = \tilde f = f_{ov} Q` in the next `o`.
-        let f_tilde = f_ov.dot(q);
+        // For `p = (k,l)` the row `E_p x_b` holds `x_{lb}` at `k` and `-x_{kb}` at `l`.
+        // Use `x = \alpha` in the first `o` columns and `x = \bar f_{ov} Q` in the next `o`.
+        let bar_f_ov_q = f_ov.dot(q);
         let mut e = Array3::from_elem((npair, v, 2 * o), zero);
 
         for (p, &(k, l)) in pairs.iter().enumerate() {
             for b in 0..v {
                 e[(p, b, k)] = alpha[(l, b)];
                 e[(p, b, l)] = -alpha[(k, b)];
-                e[(p, b, o + k)] = f_tilde[(l, b)];
-                e[(p, b, o + l)] = -f_tilde[(k, b)];
+                e[(p, b, o + k)] = bar_f_ov_q[(l, b)];
+                e[(p, b, o + l)] = -bar_f_ov_q[(k, b)];
             }
         }
 
-        // Copy the matrices, the operator blocks and the packed products in row-major order.
+        // Copy the matrices, operator blocks and lowering rows in row-major order.
         let copy = |a: &Array2<T>| {
             let a = a.as_standard_layout();
             upload(stream, a.as_slice().expect("standard layout"))
@@ -331,10 +309,100 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             f_vo: copy(&f_vo)?,
             f_vv: copy(&f_vv)?,
             e0: e0.to_device(),
-            d: copy(&d)?,
-            m: copy(&m)?,
             e: upload(stream, e.as_slice().expect("standard layout"))?,
         })
+    }
+
+    /// Device counterpart of `StringAmplitudes::occupied_doubles`. Transform the two
+    /// occupied indices of `C_{ij}^{ab}` successively for blocks of pairs `a < b`.
+    /// # Arguments:
+    /// - `self`: Point supplying `G`, `\bar f_{oo}` and `\bar e_0`.
+    /// - `kernels`, `stream`: Device operations and execution stream.
+    /// - `dims`: Occupied and virtual orbital counts.
+    /// - `c2`: Ket doubles in packed occupied order `[p, a, b]`.
+    /// - `c2_prime`: Transformed doubles `(C')_{ij}^{ab}` in the same order.
+    /// - `m2`: Occupied contribution to `\bar\sigma_{ij}^{ab}`, absent for overlap products.
+    /// # Errors
+    /// - Returns the driver error if workspace allocation or a kernel launch fails.
+    fn occupied_doubles_device(
+        &self,
+        kernels: &DeviceContractedKernels,
+        stream: &Arc<CudaStream>,
+        dims: (usize, usize),
+        c2: &CudaSlice<T::Device>,
+        c2_prime: &mut CudaSlice<T::Device>,
+        mut m2: Option<&mut CudaSlice<T::Device>>,
+    ) -> Result<(), DriverError> {
+        let (o, v) = dims;
+        let pairs = o * (o - 1) / 2;
+        let virtuals = v * (v - 1) / 2;
+        let block = (OCCBLOCK / (o * o)).max(1).min(virtuals);
+        let scalars = (T::from_real(1.), T::from_real(0.));
+        let single = (1, [0, 0, 0]);
+
+        // Both arrays are overwritten in full over the active block before each read.
+        let mut c = unsafe { stream.alloc::<T::Device>(o * block * o)? };
+        let mut work = unsafe { stream.alloc::<T::Device>(o * block * o)? };
+        for first in (0..virtuals).step_by(block) {
+            let n = block.min(virtuals - first);
+            let cols = n * o;
+            let (ou, vu, start, size) = (o as u64, v as u64, first as u64, n as u64);
+            let mut launch = stream.launch_builder(&kernels.expand);
+            launch
+                .arg(c2)
+                .arg(&ou)
+                .arg(&vu)
+                .arg(&start)
+                .arg(&size)
+                .arg(&mut c);
+            unsafe { launch.launch(threads(o * cols)) }?;
+
+            // `(C')^{ab} = G^T C^{ab} G`. The layout `[i,u,j]` lets each product
+            // flatten the other axes. All transposes are ordinary, including for complex `G`.
+            kernels.blas.gemm(
+                (true, false),
+                (o, cols, o),
+                (o, cols, cols),
+                (&self.g, &c),
+                scalars,
+                single,
+                &mut work,
+            );
+            kernels.blas.gemm(
+                (false, false),
+                (cols, o, o),
+                (o, o, o),
+                (&work, &self.g),
+                scalars,
+                single,
+                &mut c,
+            );
+
+            // `W^{ab} = \bar f_{oo}^T (C')^{ab}` gives both occupied terms
+            // `-W_{ij}^{ab} + W_{ji}^{ab}` by antisymmetry.
+            if m2.is_some() {
+                kernels.blas.gemm(
+                    (true, false),
+                    (o, cols, o),
+                    (o, cols, cols),
+                    (&self.f_oo, &c),
+                    scalars,
+                    single,
+                    &mut work,
+                );
+            }
+
+            let mut launch = stream.launch_builder(&kernels.pack);
+            launch.arg(&c).arg(&work).arg(&self.e0).arg(&ou).arg(&vu);
+            launch.arg(&start).arg(&size).arg(&mut *c2_prime);
+            match m2.as_deref_mut() {
+                Some(m) => launch.arg(m),
+                None => launch.arg(&0u64),
+            };
+            unsafe { launch.launch(threads(pairs * n)) }?;
+        }
+
+        Ok(())
     }
 
     /// Apply the points of one spin to a batch of string amplitudes, the counterpart of
@@ -402,48 +470,32 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 &mut t1,
             );
 
-            // Pass A, `t_p = \sum_q D_{qp} c_q`, and for `F c` `m_p = \sum_q M_{qp} t_q`, with the
-            // contraction `zy` of the transformed doubles with `\alpha` and `\tilde f`.
-            let doubles_in = c.c2.as_ref().filter(|_| npair > 0);
-
-            let mut t2 = None;
+            // Pass A. Transform the occupied indices before lowering the excitation rank.
+            let doubles_in = c.c2.as_ref().filter(|_| npair > 0 && v > 1);
+            let mut c2_prime = None;
             let mut m2 = None;
             let mut zy = None;
 
             if let Some(c2) = doubles_in {
-                // `t_p = \sum_q D_{qp} c_q`.
-                let mut t = scratch(npair * v * v)?;
-                blas.gemm(
-                    (true, false),
-                    (npair, v * v, npair),
-                    (npair, v * v, v * v),
-                    (&point.d, c2),
-                    (one, zero),
-                    single,
-                    &mut t,
-                );
-
-                // `m_p = \sum_q M_{qp} t_q` for `F c`.
+                let mut prime = scratch(npair * v * v)?;
                 if fock {
-                    let mut m = scratch(npair * v * v)?;
-                    blas.gemm(
-                        (true, false),
-                        (npair, v * v, npair),
-                        (npair, v * v, v * v),
-                        (&point.m, &t),
-                        (one, zero),
-                        single,
-                        &mut m,
-                    );
-                    m2 = Some(m);
+                    m2 = Some(scratch(npair * v * v)?);
                 }
+                point.occupied_doubles_device(
+                    kernels,
+                    stream,
+                    (o, v),
+                    c2,
+                    &mut prime,
+                    m2.as_mut(),
+                )?;
 
-                // `zy_{aw} = \sum_{pb} t_{pab} (E_p x_b)_w` with `x = \alpha` and `x = \tilde f`.
+                // Lower `(C')_{ij}^{ab}` with `\alpha` and `\bar f_{ov} Q`.
                 let mut z = scratch(v * 2 * o)?;
                 let (np, vv, width) = (npair as u64, v as u64, 2 * o as u64);
                 let mut launch = stream.launch_builder(&kernels.lowered);
                 launch
-                    .arg(&t)
+                    .arg(&prime)
                     .arg(&point.e)
                     .arg(&np)
                     .arg(&vv)
@@ -451,7 +503,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                     .arg(&mut z);
                 unsafe { launch.launch(threads(v * 2 * o)) }?;
 
-                t2 = Some(t);
+                c2_prime = Some(prime);
                 zy = Some(z);
             }
 
@@ -488,18 +540,18 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 &mut r1,
             );
 
-            // One-body sigma by the orthogonal rules, `s_0 = e_0 r_0 + \sum_{kc} f_{kc} r_{knc}`
-            // and `s_{ina} = f_{ai} r_0 + e_0 r_{ina} + (r f_{vv}^T)_{ina} - (f_{oo}^T r)_{ina}`,
-            // with the doubles of vector zero through `\tilde f`.
+            // One-body sigma by the orthogonal rules, `s_0 = \bar e_0 r_0 + \sum_{kc} \bar f_{kc} r_{knc}`
+            // and `s_{ina} = \bar f_{ai} r_0 + \bar e_0 r_{ina} + (r \bar f_{vv}^T)_{ina} - (\bar f_{oo}^T r)_{ina}`,
+            // with the doubles of vector zero through `\bar f_{ov} Q`.
             let sigma = if fock {
-                // `s_0 = e_0 r_0 + \sum_{kc} f_{kc} r_{knc}`.
+                // `s_0 = \bar e_0 r_0 + \sum_{kc} \bar f_{kc} r_{knc}`.
                 let mut s0 = scratch(nb)?;
                 let mut launch = stream.launch_builder(&kernels.traced);
                 launch.arg(&r1).arg(&point.f_ov).arg(&r0).arg(&point.e0);
                 launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut s0);
                 unsafe { launch.launch(threads(nb)) }?;
 
-                // `(r f_{vv}^T)_{ina}`.
+                // `(r \bar f_{vv}^T)_{ina}`.
                 let mut vv = scratch(o * nb * v)?;
                 blas.gemm(
                     (false, true),
@@ -511,7 +563,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                     &mut vv,
                 );
 
-                // `(f_{oo}^T r)_{ina}`.
+                // `(\bar f_{oo}^T r)_{ina}`.
                 let mut oo = scratch(o * nb * v)?;
                 blas.gemm(
                     (true, false),
@@ -523,8 +575,8 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                     &mut oo,
                 );
 
-                // Doubles of vector zero through `\tilde f`, `y_{ia} = \sum_b z_{b,o+i} Q_{ab}`
-                // from the `\tilde f` columns of `zy`.
+                // Doubles of vector zero through `\bar f_{ov} Q`, `y_{ia} = \sum_b z_{b,o+i} Q_{ab}`
+                // from the `\bar f_{ov} Q` columns of `zy`.
                 let y = match &zy {
                     Some(z) => {
                         let mut y = scratch(o * v)?;
@@ -592,7 +644,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 continue;
             }
 
-            // Pass B, the tiles `r_p = Q t_p Q^T`, `qm_p = Q m_p Q^T` and `vv_p = r_p f_{vv}^T` of
+            // Pass B, the tiles `r_p = Q (C')_p Q^T`, `qm_p = Q m_p Q^T` and `vv_p = r_p \bar f_{vv}^T` of
             // every hole pair as batched products, then the raised doubles at the target strings.
             // Batches over the hole pairs keep the left factor fixed, or the right one.
             let fixed = (npair, [0, v * v, v * v]);
@@ -625,8 +677,8 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 Ok(out)
             };
 
-            // `r_p = Q t_p Q^T`, and for `F c` `qm_p = Q m_p Q^T` and `vv_p = r_p f_{vv}^T`.
-            let r = t2.as_ref().map(sandwich).transpose()?;
+            // `r_p = Q (C')_p Q^T`, and for `F c` `qm_p = Q m_p Q^T` and `vv_p = r_p \bar f_{vv}^T`.
+            let r = c2_prime.as_ref().map(sandwich).transpose()?;
             let (qm, vvt) = match (&m2, &r) {
                 (Some(m2), Some(r)) => {
                     let qm = sandwich(m2)?;
