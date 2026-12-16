@@ -257,7 +257,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
         let (zero, one) = (T::from_real(0.0), T::from_real(1.0));
         let (g, alpha, beta, q) = (&point.g, &point.alpha, &point.beta, &point.q);
         let f = point
-            .f
+            .bar_f
             .as_ref()
             .expect("one-body points carry their operator");
 
