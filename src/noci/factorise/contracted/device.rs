@@ -5,7 +5,7 @@
 //! in the order of `ContractedPair::apply_pair` on the host.
 //!
 //! Fixed spin matrices and reference values use offsets in one slab as in `DeviceWicks`.
-//! The occupied products D and M and all amplitudes are local to a bounded batch.
+//! The occupied contractions reuse the virtual workspace within each target batch.
 
 // Standard library imports.
 use std::ops::Range;
@@ -25,7 +25,7 @@ use crate::hash::FastMap;
 
 // Parent/sibling imports.
 use super::super::{ParentSpinSpace, SpinFactorisation, StringSlot};
-use super::{ContractedPair, ContractionPoint};
+use super::{ContractedPair, ContractionPoint, OCCBLOCK};
 
 /// Kernels compiled for each chemistry and Krylov scalar pairing.
 const KERNELS: Fatbins = fatbins!("noci/factorise/contracted/device");
@@ -122,7 +122,6 @@ struct DeviceSlab<'a, S: DeviceRepr> {
 #[derive(Default, Clone, Copy)]
 pub(in crate::noci::factorise) struct ContractionSize {
     point: usize,
-    holes: usize,
     doubles: usize,
     ov: usize,
     strings: usize,
@@ -133,8 +132,6 @@ pub(in crate::noci::factorise) struct ContractionSize {
 /// needs storage even for a singular occupied overlap.
 struct DeviceContractionPoint<S> {
     data: CudaSlice<S>,
-    d: CudaSlice<S>,
-    m: CudaSlice<S>,
     c2_prime: CudaSlice<S>,
     m2: CudaSlice<S>,
     half: CudaSlice<S>,
@@ -176,6 +173,8 @@ pub(in crate::noci::factorise) struct DeviceContractedKernels {
     blas: Blas,
     gather: CudaFunction,
     prepare: CudaFunction,
+    expand: CudaFunction,
+    pack: CudaFunction,
     traced: CudaFunction,
     lowered: CudaFunction,
     raise: CudaFunction,
@@ -200,6 +199,8 @@ impl DeviceContractedKernels {
             blas: Blas::new(&device.stream),
             gather: module.load_function("gather_string_amplitudes")?,
             prepare: module.load_function("prepare_contraction_point")?,
+            expand: module.load_function("expand_occupied_doubles")?,
+            pack: module.load_function("pack_occupied_doubles")?,
             traced: module.load_function("contraction_traced")?,
             lowered: module.load_function("contraction_lowered")?,
             raise: module.load_function("contraction_raise")?,
@@ -225,7 +226,6 @@ impl ContractionSize {
     ) {
         let holes = o * o.saturating_sub(1) / 2;
         self.point = self.point.max(2 * (o + v).pow(2) + o * v + 2);
-        self.holes = self.holes.max(holes);
         self.ov = self.ov.max(o * v);
         self.doubles = self.doubles.max(holes * v * v);
         self.strings = self.strings.max(slots.len());
@@ -250,12 +250,7 @@ impl ContractionSize {
         let column = (1 + ov) * rows;
         let double = self.doubles.max(1);
         let source = 2 * (1 + ov + double + column);
-        let spin = self.point
-            + 2 * self.holes.pow(2).max(1)
-            + 6 * double
-            + 2 * ov
-            + 5 * ov * rows
-            + 2 * rows;
+        let spin = self.point + 6 * double + 2 * ov + 5 * ov * rows + 2 * rows;
         let apply = 12 * (1 + ov + self.strings) + 4 * column + 4 * (1 + ov) + 6 * rows * rows;
         let bytes = (spin + apply) * size_of::<T>();
         let max = BATCH.min(targets);
@@ -298,8 +293,6 @@ impl ContractionSize {
             mixed: two(rows * rows)?,
             point: DeviceContractionPoint {
                 data: work(self.point)?,
-                d: work(self.holes.pow(2).max(1))?,
-                m: work(self.holes.pow(2).max(1))?,
                 c2_prime: work(double)?,
                 m2: work(double)?,
                 half: work(double)?,
@@ -868,6 +861,101 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
         Ok(())
     }
 
+    /// Device counterpart of `StringAmplitudes::occupied_doubles`. Transform the two
+    /// occupied indices of `C_{ij}^{ab}` successively for blocks of pairs `a < b`.
+    /// # Arguments:
+    /// - `kernels`, `stream`: Device operations and execution stream.
+    /// - `s`, `count`: Spin dimensions and number of targets sharing the ket doubles.
+    /// - `c2`: Ket doubles in packed occupied order `[p, a, b]`.
+    /// - `w`: Spin points, reusable workspace and outputs `(C')_{ij}^{ab}` and
+    ///   the occupied contribution to `\bar\sigma_{ij}^{ab}`.
+    /// # Errors
+    /// - Returns the driver error if a kernel launch fails.
+    fn occupied_doubles_device(
+        kernels: &DeviceContractedKernels,
+        stream: &Arc<CudaStream>,
+        s: DeviceContractionSpin,
+        count: usize,
+        c2: &CudaView<'_, T::Device>,
+        w: &mut DeviceContractionPoint<T::Device>,
+    ) -> Result<(), DriverError> {
+        let (o, v) = (s.o as usize, s.v as usize);
+        let pairs = o * (o - 1) / 2;
+        let virtuals = v * (v - 1) / 2;
+        let square = (o + v).pow(2);
+        let point = 2 * square + o * v + 2;
+        let bar_f_oo = w.data.slice(square..);
+        let scalars = (T::from_real(1.), T::from_real(0.));
+
+        // The later virtual products overwrite both arrays. Bound each expanded
+        // block by the space for one packed doubles tensor per target.
+        let (c, work) = (&mut w.half, &mut w.bar_c2);
+        let block = (OCCBLOCK.min(pairs * v * v) / (o * o)).max(1).min(virtuals);
+        for first in (0..virtuals).step_by(block) {
+            let n = block.min(virtuals - first);
+            let cols = n * o;
+            let width = o * cols;
+            unsafe {
+                stream
+                    .launch_builder(&kernels.expand)
+                    .arg(c2)
+                    .arg(&s.o)
+                    .arg(&s.v)
+                    .arg(&(first as u64))
+                    .arg(&(n as u64))
+                    .arg(&mut *c)
+                    .launch(threads(width))?;
+            }
+
+            // `(C')^{ab} = G^T C^{ab} G`. Broadcast `[i,u,j]` to the targets in the
+            // first product. All transposes are ordinary, including for complex `G`.
+            kernels.blas.gemm(
+                (true, false),
+                (o, cols, o),
+                (o, cols, cols),
+                (&w.data, &*c),
+                scalars,
+                (count, [point, 0, width]),
+                &mut *work,
+            );
+            kernels.blas.gemm(
+                (false, false),
+                (cols, o, o),
+                (o, o, o),
+                (&*work, &w.data),
+                scalars,
+                (count, [width, point, width]),
+                &mut *c,
+            );
+
+            // `W^{ab} = \bar f_{oo}^T (C')^{ab}` gives both occupied terms
+            // `-W_{ij}^{ab} + W_{ji}^{ab}` by antisymmetry.
+            kernels.blas.gemm(
+                (true, false),
+                (o, cols, o),
+                (o, cols, cols),
+                (&bar_f_oo, &*c),
+                scalars,
+                (count, [point, width, width]),
+                &mut *work,
+            );
+            unsafe {
+                stream
+                    .launch_builder(&kernels.pack)
+                    .arg(&*c)
+                    .arg(&*work)
+                    .arg(&w.data)
+                    .arg(&s)
+                    .arg(&(first as u64))
+                    .arg(&(n as u64))
+                    .arg(&mut w.c2_prime)
+                    .arg(&mut w.m2)
+                    .launch(grid(pairs * n, count))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Interpolate one spin product as in `ContractionPoint::apply`. Stride
     /// zero broadcasts the source to every target. Weighted rows instead have
     /// one independent vector per pair. No conjugation enters these products.
@@ -896,7 +984,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
         let (o, v, nb, ns) = (s.o as usize, s.v as usize, s.nb as usize, s.ns as usize);
         let count = pairs.len();
         let p = o * (o - 1) / 2;
-        let doubles = doubles && p != 0;
+        let doubles = doubles && p != 0 && v > 1;
         let ov = o * v;
         let len = ov * nb;
         let stride = if shared { 0 } else { ov + 1 };
@@ -907,9 +995,6 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
         let scalars = (T::from_real(1.), T::from_real(0.));
         stream.memset_zeros(&mut out.slice_mut(..2 * count * (len + nb + ns)))?;
         for node in 0..steps as u64 {
-            // Occupied contraction, then the contribution of the doubles to
-            // the barred singles and reference. D and M live only in this batch.
-            let items = if doubles { point.max(p * p) } else { point };
             unsafe {
                 stream
                     .launch_builder(&kernels.prepare)
@@ -917,15 +1002,9 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                     .arg(&self.slab)
                     .arg(&s)
                     .arg(&node)
-                    .arg(&(doubles as i32))
                     .arg(&mut w.data)
-                    .arg(&mut w.d)
-                    .arg(&mut w.m)
-                    .launch(grid(items, count))?;
+                    .launch(grid(point, count))?;
             }
-            let q = w.data.slice(square - v * v..);
-            let f_oo = w.data.slice(square..);
-            let f_vv = w.data.slice(2 * square - v * v..);
             blas.gemm(
                 (true, false),
                 (o, nb * v, o),
@@ -937,24 +1016,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
             );
             if doubles {
                 let c2 = input.slice(ov + 1..);
-                blas.gemm(
-                    (true, false),
-                    (p, v * v, p),
-                    (p, v * v, v * v),
-                    (&w.d, &c2),
-                    scalars,
-                    (count, [p * p, 0, tile]),
-                    &mut w.c2_prime,
-                );
-                blas.gemm(
-                    (true, false),
-                    (p, v * v, p),
-                    (p, v * v, v * v),
-                    (&w.m, &w.c2_prime),
-                    scalars,
-                    (count, [p * p, tile, tile]),
-                    &mut w.m2,
-                );
+                Self::occupied_doubles_device(kernels, stream, s, count, &c2, w)?;
                 unsafe {
                     stream
                         .launch_builder(&kernels.lowered)
@@ -965,6 +1027,9 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                         .launch(grid(ov, count))?;
                 }
             }
+            let q = w.data.slice(square - v * v..);
+            let f_oo = w.data.slice(square..);
+            let f_vv = w.data.slice(2 * square - v * v..);
             let reference = input.slice(len..);
             unsafe {
                 stream

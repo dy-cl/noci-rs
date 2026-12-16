@@ -45,6 +45,8 @@ pub(super) const EPSNODES: [f64; 6] = [1.0, -1.0, 2.0, -2.0, 3.0, -3.0];
 pub(super) const DOTCHUNK: usize = 64;
 /// Class-3 columns applied together as one batch per Rayon task.
 const COLCHUNK: usize = 64;
+/// Maximum number of scalars in one occupied-index work array, allowing at least one virtual pair.
+const OCCBLOCK: usize = 1 << 17;
 
 /// Double replacements of a target spin, grouped by occupied pair.
 type TargetDoubles = Arc<[Vec<(usize, usize, usize)>]>;
@@ -793,8 +795,8 @@ impl<T: NOCIScalar> ContractionPoint<T> {
     /// The bra transformation through `\beta` and multiplication by `{}^{xw}S`
     /// recover the original action. The overlap product uses `\bar C` in place of `\bar\sigma`.
     ///
-    /// Occupied and virtual products on doubles commute. Pass A transforms the occupied
-    /// pairs `p = (k < l)` and applies the occupied part of `\bar\sigma`. Pass B transforms
+    /// Occupied and virtual products on doubles commute. Pass A transforms the two
+    /// occupied indices successively and applies the occupied part of `\bar\sigma`. Pass B transforms
     /// each virtual tile by `Q`, adds the virtual part and reads only the target doubles.
     /// # Arguments:
     /// - `points`: Extrapolation points of one spin and parent pair.
@@ -866,20 +868,6 @@ impl<T: NOCIScalar> ContractionPoint<T> {
                 .unwrap()
         };
 
-        // The unit antisymmetric occupied matrix `E_p` of pair `p = (k, l)`, `+1` at `(k, l)` and
-        // `-1` at `(l, k)`, so an antisymmetric `x = \sum_p x_p E_p`.
-        let unit = |p: usize| {
-            let (k, l) = pairs[p];
-            let mut e = Array2::from_elem((o, o), zero);
-            e[(k, l)] = one;
-            e[(l, k)] = -one;
-
-            e
-        };
-
-        // The packed coefficients `x_p = x_{kl}` of an antisymmetric occupied matrix.
-        let pack = |x: &Array2<R>| Array1::from_iter(pairs.iter().map(|&(k, l)| x[(k, l)]));
-
         // `P(ij)P(ab)\, x_{ia} y_{bj} = x_{ia}y_{bj} - x_{ja}y_{bi} - x_{ib}y_{aj} + x_{jb}y_{ai}`.
         let outer =
             |x: ArrayView2<R>, y: &Array2<R>, (i, j): (usize, usize), (a, b): (usize, usize)| {
@@ -910,41 +898,17 @@ impl<T: NOCIScalar> ContractionPoint<T> {
             // Ket singles: `G` on the occupied index, `(C')_{knb} = \sum_j G_{jk} C_{jnb}`.
             let mut c1_prime = left(&g, &c.c1);
 
-            // Pass A, as products over the packed occupied pair of every virtual pair `ab`. First
-            // `(C')_{ab} = C_{ab} D` with `D_{qp} = (G^T E_q G)_p`, which is
-            // `(C')_{klab} = \sum_{ij} G_{ik} G_{jl} C_{ijab}`.
-            let doubles_in = c.c2.as_ref().filter(|_| npair > 0);
-            let c2_prime = doubles_in.map(|c2| {
-                let mut d = Array2::from_elem((npair, npair), zero);
-                for p in 0..npair {
-                    d.row_mut(p).assign(&pack(&g.t().dot(&unit(p)).dot(&g)));
-                }
-
-                c2.view().into_shape((v * v, npair)).unwrap().dot(&d)
-            });
-
-            // Then, for `F C`, `m_{ab} = (C')_{ab} M` with
-            // `M_{qp} = (\bar e_0 E_q - E_q \bar f_{oo} + (E_q \bar f_{oo})^T)_p`, the
-            // occupied terms of `\bar\sigma_{ij}^{ab}`. They commute with `Q`.
-            let m2 = c2_prime.as_ref().zip(blocks.as_ref()).map(
-                |(c2_prime, (bar_f_oo, _, _, _, bar_e0))| {
-                    let mut m = Array2::from_elem((npair, npair), zero);
-                    for p in 0..npair {
-                        let ef = unit(p).dot(bar_f_oo);
-                        m.row_mut(p)
-                            .assign(&pack(&(unit(p).mapv(|x| x * *bar_e0) - &ef + ef.t())));
-                    }
-
-                    c2_prime.dot(&m).into_shape((v, v, npair)).unwrap()
-                },
-            );
-
-            // Both indexed `[a, b, p]`, so pass B reads one `v \times v` tile per pair.
-            let c2_prime = c2_prime.map(|c2_prime| c2_prime.into_shape((v, v, npair)).unwrap());
+            // Pass A. The occupied part of `\bar\sigma_{ij}^{ab}` commutes with the
+            // virtual transformations by `Q`, so apply it to `(C')_{ij}^{ab}` here.
+            let occupied = blocks
+                .as_ref()
+                .map(|(bar_f_oo, _, _, _, bar_e0)| (bar_f_oo, *bar_e0));
+            let (c2_prime, m2) = c.occupied_doubles(&pairs, &g, occupied);
 
             // `z_{ka} = \sum_{lb} (C')_{klab}\alpha_{lb}` and, for `F C`, the contraction of
             // `\bar C_{klcd}` with `\bar f_{ov}` through `\bar f_{ov}Q`, as one product
             // `\sum_{bp} (C')_{abp} (E_p x_b)_k` with `x = \alpha` and `x = (\bar f_{ov}Q)`.
+            // Here `E_p` is the antisymmetric unit matrix for the occupied pair `p=(k,l)`.
             let contracted = c2_prime.as_ref().map(|c2_prime| {
                 let bar_f_ov_q = blocks
                     .as_ref()
@@ -1148,6 +1112,98 @@ impl<R: NOCIScalar> StringAmplitudes<R> {
         }
 
         out
+    }
+
+    /// Transform the occupied indices of `C_{ij}^{ab}` successively,
+    /// `(C')_{kl}^{ab} = \sum_j G_{jl} \sum_i G_{ik} C_{ij}^{ab}`.
+    /// For a one-body product also form the occupied contribution to `\bar\sigma`
+    /// before transforming either virtual index,
+    /// `m_{ij}^{ab} = \bar e_0 (C')_{ij}^{ab}
+    /// - \sum_k [\bar f_{ki}(C')_{kj}^{ab} + \bar f_{kj}(C')_{ik}^{ab}]`.
+    /// These occupied contractions cost `\mathcal O(o^3v^2)` for one spin.
+    /// The virtual transformations by `Q` add `\mathcal O(o^2v^3)`.
+    /// # Arguments:
+    /// - `self`: Ket amplitudes with the occupied pairs packed in the last dimension.
+    /// - `pairs`: Occupied indices `i < j` in packed order.
+    /// - `g`: Inverse occupied overlap `G = ({}^{xw}S_{oo})^{-1}`.
+    /// - `fock`: The block `\bar f_{oo}` and its trace `\bar e_0`, absent for overlap products.
+    /// # Returns
+    /// - The transformed doubles and optional one-body contribution, both indexed by
+    ///   `[a, b, p]` with `p = j(j-1)/2 + i`. Both are absent if the ket has no doubles.
+    fn occupied_doubles(
+        &self,
+        pairs: &[(usize, usize)],
+        g: &Array2<R>,
+        fock: Option<(&Array2<R>, R)>,
+    ) -> (Option<Array3<R>>, Option<Array3<R>>) {
+        let Some(c2) = &self.c2 else {
+            return (None, None);
+        };
+        let (o, v) = (g.nrows(), c2.dim().0);
+        if pairs.is_empty() || v < 2 {
+            return (None, None);
+        }
+
+        // Only `a < b` is independent. Keep the virtual pair between the two occupied
+        // indices so each contraction can flatten the other two axes into one.
+        let virtuals = (0..v)
+            .flat_map(|a| (a + 1..v).map(move |b| (a, b)))
+            .collect::<Vec<_>>();
+        let mut c2_prime = Array3::<R>::zeros(c2.raw_dim());
+        let mut m2 = fock.map(|_| Array3::<R>::zeros(c2.raw_dim()));
+        let (one, zero) = (R::one(), R::from_real(0.0));
+
+        for block in virtuals.chunks((OCCBLOCK / (o * o)).max(1)) {
+            let n = block.len();
+            let mut c = Array3::<R>::zeros((o, n, o));
+            for (u, &(a, b)) in block.iter().enumerate() {
+                for (p, &(i, j)) in pairs.iter().enumerate() {
+                    let value = c2[(a, b, p)];
+                    c[(i, u, j)] = value;
+                    c[(j, u, i)] = -value;
+                }
+            }
+
+            // `(C')^{ab} = G^T C^{ab} G`. Both transposes below are ordinary
+            // transposes, including for complex orbitals.
+            let mut work = g.t().dot(&c.view().into_shape((o, n * o)).unwrap());
+            general_mat_mul(
+                one,
+                &work.view().into_shape((o * n, o)).unwrap(),
+                g,
+                zero,
+                &mut c.view_mut().into_shape((o * n, o)).unwrap(),
+            );
+
+            // Reuse the first product for `W_{ij}^{ab} = \sum_k \bar f_{ki} (C')_{kj}^{ab}`.
+            // Antisymmetry gives the second occupied term as `+W_{ji}^{ab}`.
+            if let Some((bar_f_oo, _)) = fock {
+                general_mat_mul(
+                    one,
+                    &bar_f_oo.t(),
+                    &c.view().into_shape((o, n * o)).unwrap(),
+                    zero,
+                    &mut work,
+                );
+            }
+
+            // Restore `(C')_{ij}^{ba} = -(C')_{ij}^{ab}` for the virtual contractions.
+            let work = work.into_shape((o, n, o)).unwrap();
+            for (u, &(a, b)) in block.iter().enumerate() {
+                for (p, &(i, j)) in pairs.iter().enumerate() {
+                    let value = c[(i, u, j)];
+                    c2_prime[(a, b, p)] = value;
+                    c2_prime[(b, a, p)] = -value;
+                    if let (Some((_, bar_e0)), Some(m)) = (fock, &mut m2) {
+                        let occupied = bar_e0 * value - work[(i, u, j)] + work[(j, u, i)];
+                        m[(a, b, p)] = occupied;
+                        m[(b, a, p)] = -occupied;
+                    }
+                }
+            }
+        }
+
+        (Some(c2_prime), m2)
     }
 
     /// Read the applied amplitude of one target string of one vector in the determinant convention
