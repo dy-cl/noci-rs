@@ -1,5 +1,12 @@
 // maths/eri.rs
 
+#[cfg(feature = "gpu")]
+mod device;
+
+// Crate-visible type re-exports.
+#[cfg(feature = "gpu")]
+pub(crate) use device::DeviceERIs;
+
 // External crate imports.
 use ndarray::linalg::general_mat_mul;
 use ndarray::{Array2, Array4, ArrayView2, ArrayViewMut2, ArrayViewMut4, Axis};

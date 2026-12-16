@@ -1,6 +1,17 @@
 // elements/nonorthogonalwicks/build.rs
 //! Construction of Löwdin-paired nonorthogonal Wick intermediates.
 
+#[cfg(feature = "gpu")]
+mod device;
+
+// Restricted type re-exports.
+#[cfg(feature = "gpu")]
+pub(super) use device::DeviceWicksBuild;
+
+// Restricted function re-exports.
+#[cfg(feature = "gpu")]
+pub(super) use device::update_wicks_fock_device;
+
 // External crate imports.
 use ndarray::{Array1, Array2, Array4, Axis, Zip, s};
 use ndarray_linalg::{Determinant, SVD};
@@ -78,6 +89,101 @@ pub(crate) const SAME_SPIN_J_BRANCHES: [(usize, usize, usize, usize); 10] = [
     (1, 0, 1, 1),
     (1, 1, 1, 1),
 ];
+
+/// Löwdin pairing and near-zero branch chosen once for either backend. Both
+/// use the same singular values, phase, reduced overlap and excitation order.
+struct SpinPair<'a, T: NOCIScalar> {
+    rowc: Array2<T>,
+    colc: Array2<T>,
+    tilde_s_occ: Array1<f64>,
+    g_tilde_c_occ: Array2<T>,
+    l_tilde_c_occ: Array2<T>,
+    phase: T,
+    zeros: Vec<usize>,
+    removed: Vec<usize>,
+    unit: Vec<usize>,
+    tilde_s_prod: f64,
+    lo: Bits,
+    g_c: &'a Array2<T>,
+    l_c: &'a Array2<T>,
+}
+
+impl<'a, T: NOCIScalar> SpinPair<'a, T> {
+    /// Pair the occupied orbitals and determine the weight of this corner.
+    /// # Arguments:
+    /// - `s_munu`: AO overlap.
+    /// - `g`, `l`: Ket and bra parents.
+    /// - `spin`: One spin sector.
+    /// - `tol`: Zero-overlap tolerance.
+    /// - `branch`: Near-zero corner.
+    /// # Returns
+    /// - `Self`: Orbital data for the same-spin contractions.
+    fn new(
+        s_munu: &Array2<f64>,
+        g: &'a ParentDeterminant<T>,
+        l: &'a ParentDeterminant<T>,
+        spin: Spin,
+        tol: f64,
+        branch: usize,
+    ) -> Self {
+        // Extract the selected spin orbital coefficients and numbers of occupied orbitals for
+        // the bra reference x and ket reference w.
+        let (g_c, go, l_c, lo) = match spin {
+            Spin::Alpha => (g.ca.as_ref(), g.oa, l.ca.as_ref(), l.oa),
+            Spin::Beta => (g.cb.as_ref(), g.ob, l.cb.as_ref(), l.ob),
+            Spin::Both => panic!("SameSpinBuild requires either alpha or beta spin, not both."),
+        };
+
+        // Construct the orbital spaces used for the rows and columns of the excitation
+        // contraction determinant. The row space is `V_x \cup O_w`, corresponding to the
+        // annihilation operators, while the column space is `O_x \cup V_w`, corresponding
+        // to the creation operators.
+        let nocc = lo.count_ones() as usize;
+        let (rowc, colc) = contraction_orbitals(l_c, g_c, nocc);
+
+        // Extract the occupied orbitals required to construct the reference-pair
+        // occupied orbital overlap matrix.
+        let l_c_occ = occ_coeffs(l_c, lo);
+        let g_c_occ = occ_coeffs(g_c, go);
+
+        // Singular-value decompose the occupied orbital overlap matrix and rotate the
+        // occupied orbitals into the Löwdin paired basis.
+        let (tilde_s_occ, g_tilde_c_occ, l_tilde_c_occ, phase) =
+            SameSpinBuild::perform_ortho_and_svd_and_rotate(s_munu, &l_c_occ, &g_c_occ);
+
+        // Identify the m zero-overlap orbital pairs. When evaluating a matrix element, each pair
+        // must be assigned to one of the fundamental contractions such that the complete
+        // distribution satisfies `\sum_i m_i = m`.
+        let (zeros, removed, unit) = branch_pairs(&tilde_s_occ, tol, branch);
+
+        // Form the reduced overlap by multiplying the non-zero singular values of the regular
+        // pairs. Each removed near-zero pair contributes the corner weight `\tilde S_k - 1` and
+        // each unit-weight pair contributes one. The phase arising from the occupied orbital
+        // rotations is stored separately.
+        let tilde_s_prod = tilde_s_occ
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| !zeros.contains(k) && !unit.contains(k))
+            .map(|(k, &x)| if removed.contains(&k) { x - 1.0 } else { x })
+            .product::<f64>();
+
+        Self {
+            rowc,
+            colc,
+            tilde_s_occ,
+            g_tilde_c_occ,
+            l_tilde_c_occ,
+            phase,
+            zeros,
+            removed,
+            unit,
+            tilde_s_prod,
+            lo,
+            g_c,
+            l_c,
+        }
+    }
+}
 
 /// Precomputed same-spin intermediates for a pair of non-orthogonal reference determinants.
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -157,51 +263,25 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
         let h_munu = &ao.h;
         let s_munu = &ao.s;
 
-        // Extract the selected spin orbital coefficients and numbers of occupied orbitals for
-        // the bra reference x and ket reference w.
-        let (g_c, go, l_c, lo) = match spin {
-            Spin::Alpha => (g.ca.as_ref(), g.oa, l.ca.as_ref(), l.oa),
-            Spin::Beta => (g.cb.as_ref(), g.ob, l.cb.as_ref(), l.ob),
-            Spin::Both => panic!("SameSpinBuild requires either alpha or beta spin, not both."),
-        };
-
+        let SpinPair {
+            rowc,
+            colc,
+            tilde_s_occ,
+            g_tilde_c_occ,
+            l_tilde_c_occ,
+            phase,
+            zeros,
+            removed,
+            unit,
+            tilde_s_prod,
+            lo,
+            g_c,
+            l_c,
+        } = SpinPair::new(s_munu, g, l, spin, tol, branch);
         let nmo = g_c.ncols();
         let nbas = l_c.nrows();
-        let z = <T as From<f64>>::from(0.0);
-
-        // Construct the orbital spaces used for the rows and columns of the excitation
-        // contraction determinant. The row space is `V_x \cup O_w`, corresponding to the
-        // annihilation operators, while the column space is `O_x \cup V_w`, corresponding
-        // to the creation operators.
-        let nocc = lo.count_ones() as usize;
-        let (rowc, colc) = contraction_orbitals(l_c, g_c, nocc);
-
-        // Extract the occupied orbitals required to construct the reference-pair
-        // occupied orbital overlap matrix.
-        let l_c_occ = occ_coeffs(l_c, lo);
-        let g_c_occ = occ_coeffs(g_c, go);
-
-        // Singular-value decompose the occupied orbital overlap matrix and rotate the
-        // occupied orbitals into the Löwdin paired basis.
-        let (tilde_s_occ, g_tilde_c_occ, l_tilde_c_occ, phase) =
-            Self::perform_ortho_and_svd_and_rotate(s_munu, &l_c_occ, &g_c_occ);
-
-        // Identify the m zero-overlap orbital pairs. When evaluating a matrix element, each pair
-        // must be assigned to one of the fundamental contractions such that the complete
-        // distribution satisfies `\sum_i m_i = m`.
-        let (zeros, removed, unit) = branch_pairs(&tilde_s_occ, tol, branch);
+        let z = T::zero();
         let m = zeros.len();
-
-        // Form the reduced overlap by multiplying the non-zero singular values of the regular
-        // pairs. Each removed near-zero pair contributes the corner weight `\tilde S_k - 1` and
-        // each unit-weight pair contributes one. The phase arising from the occupied orbital
-        // rotations is stored separately.
-        let tilde_s_prod = tilde_s_occ
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| !zeros.contains(k) && !unit.contains(k))
-            .map(|(k, &x)| if removed.contains(&k) { x - 1.0 } else { x })
-            .product::<f64>();
 
         // Construct the AO matrices used for the `m_i = 0` and `m_i = 1` fundamental
         // contractions.

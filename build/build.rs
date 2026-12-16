@@ -557,7 +557,9 @@ fn compile_gpu_kernels() {
     let newest = archs.last().copied().unwrap_or(86);
     gencode.push(format!("arch=compute_{newest},code=compute_{newest}"));
 
-    // Every `.cu` file below `src/`, searched depth first; `.cuh` headers are only watched.
+    // Each CUDA source has a separate module. The Wick build, density extensions and
+    // packed Fock products can load independently of the matrix-element evaluators.
+    // Track the headers too, since several modules share the same scalar definitions.
     let mut sources = Vec::new();
     let mut pending = vec![PathBuf::from("src")];
     while let Some(dir) = pending.pop() {

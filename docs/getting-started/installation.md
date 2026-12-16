@@ -103,14 +103,15 @@ does not need it.
 cargo build --release --features gpu
 ```
 
-This moves the SNOCI couplings and NOCI-PT2 solves onto NVIDIA GPUs, one per MPI rank: each rank
-takes a GPU of its node in turn, so two ranks on a node with two GPUs use one each. It needs the CUDA
-toolkit at build time, with `nvcc` on `PATH` or named by the `NVCC` environment variable, and the
-CUDA libraries on `LD_LIBRARY_PATH` at run time. The kernels are compiled at build time to native
-code for the RTX 30 series (compute capability 8.6) and the H100 and H200 (9.0); newer GPUs compile
-the bundled 9.0 PTX on their first run. List other compute capabilities in `CUDA_ARCHS`, for example
-`CUDA_ARCHS="90"` for the H200 alone. Each kernel is compiled three times, for real calculations,
-for real calculations with complex vectors (imaginary shifts) and for complex calculations.
+This moves the Wick's intermediates build, the SNOCI couplings and the NOCI-PT2 solves onto NVIDIA
+GPUs, one per MPI rank: each rank takes a GPU of its node in turn, so two ranks on a node with two
+GPUs use one each. It needs the CUDA toolkit at build time, with `nvcc` on `PATH` or named by the
+`NVCC` environment variable, and the CUDA libraries on `LD_LIBRARY_PATH` at run time. The kernels
+are compiled at build time to native code for the RTX 30 series (compute capability 8.6) and the
+H100 and H200 (9.0); newer GPUs compile the bundled 9.0 PTX on their first run. List other compute
+capabilities in `CUDA_ARCHS`, for example `CUDA_ARCHS="90"` for the H200 alone. Each kernel is
+compiled three times, for real calculations, for real calculations with complex vectors (imaginary
+shifts) and for complex calculations.
 
 :::{note}
 The native compile needs more than 16 GB of memory per GPU architecture. On a machine with less,
@@ -120,6 +121,18 @@ variants with `CUDA_CACHE_MAXSIZE=4294967296`. The complex kernels need more tha
 even this way; a smaller `MAXEXCIT`, such as `MAXEXCIT=2`, shrinks them at some cost in speed.
 :::
 
-Real and complex calculations, with or without imaginary shifts, use the GPU. The parts of a
-calculation the GPU does not cover run on the CPU as before. Results agree with a CPU build to
-within the GMRES tolerance.
+The CPU and GPU share the occupied-orbital SVD, zero-overlap decisions and tensor offsets.
+The GPU constructs the Wick contractions, updates the Fock columns for each root and extends
+the contractions for the density. The calculation uses double precision throughout.
+
+For an in-memory run with one rank per node, four-index Wick tensors stay on the GPU. A CPU
+evaluator can request individual tensors on first use. A disk cache or multiple ranks sharing
+a node require a complete host copy. The cache format is unchanged.
+
+During construction the GPU must hold the AO integrals, transformation buffers and the final
+Wick tensors together. If an allocation fails, the program reports the error and builds the
+intermediates on the CPU. The completed tensors can still be uploaded for evaluation if they
+fit once the temporary buffers have been released. During SNOCI, each rank retains its
+same-parent Hamiltonian integrals across roots and iterations. Candidate rows are shared
+between roots of the current iteration. Allow for these arrays as well as the GMRES vectors
+when choosing a restart length.

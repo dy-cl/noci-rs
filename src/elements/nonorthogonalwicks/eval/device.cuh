@@ -436,22 +436,23 @@ __device__ void xw_onebody_m_const(
 /// @param slab Device slab of `DeviceWicks`.
 /// @param s `0` for alpha, `1` for beta.
 /// @param l Contraction order.
-/// @param w Scratch of this thread, with the labels of spin `s` written.
+/// @param rows Row labels.
+/// @param cols Column labels.
+/// @param w Matrix workspace of this thread.
 /// @param overlap Overlap factor to write.
 /// @param fock Generalised-Fock factor to write.
+template <typename Rows, typename Cols>
 __device__ void xw_onebody_gen(
     const DeviceWicksSpin &spin,
     const T *slab,
     int s,
     int l,
+    Rows rows,
+    Cols cols,
     const WickScratch &w,
     T *overlap,
     T *fock
 ) {
-    // Labels of spin `s` from the scratch.
-    Interleaved<int> rows = w.rows[s];
-    Interleaved<int> cols = w.cols[s];
-
     // No distribution satisfies `m_1 + \sum_z m_z = m` when `m > L + 1`.
     int m = (int)spin.m;
     *overlap = 0.0;
@@ -468,7 +469,9 @@ __device__ void xw_onebody_gen(
         for (int z = 0; z < l; ++z) {
             unsigned long long at = rows[eta] * n + cols[z];
             w.d0[s][eta * l + z] = (slab + (eta >= z ? spin.x[0] : spin.y[0]))[at];
-            w.d1[s][eta * l + z] = (slab + (eta >= z ? spin.x[1] : spin.y[1]))[at];
+            if (m != 0) {
+                w.d1[s][eta * l + z] = (slab + (eta >= z ? spin.x[1] : spin.y[1]))[at];
+            }
         }
     }
 
@@ -477,20 +480,24 @@ __device__ void xw_onebody_gen(
     T sum_s = 0.0;
     T sum_f = 0.0;
     do {
-        // Column `z` of `D` comes from the endpoint of its assignment `m_z`.
-        for (int z = 0; z < l; ++z) {
-            Interleaved<T> source = ((bits >> (z + 1)) & 1) ? w.d1[s] : w.d0[s];
-            for (int row = 0; row < l; ++row) {
-                w.mixed[s][row * l + z] = source[row * l + z];
+        // The zero-nullity branch uses its sole endpoint directly, as on the CPU.
+        Interleaved<T> d = w.d0[s];
+        if (m != 0) {
+            d = w.mixed[s];
+            for (int z = 0; z < l; ++z) {
+                Interleaved<T> source = ((bits >> (z + 1)) & 1) ? w.d1[s] : w.d0[s];
+                for (int row = 0; row < l; ++row) {
+                    d[row * l + z] = source[row * l + z];
+                }
             }
         }
 
         // `\det D` and cofactors; the overlap takes only distributions with `m_1 = 0`.
         int m1 = bits & 1;
         T det;
-        if (!adjugate_transpose_dynamic(&det, w.cof[s], w.mixed[s], l, w.work)) {
+        if (!adjugate_transpose_dynamic(&det, w.cof[s], d, l, w.work)) {
             // As on the host, retain only the overlap if the cofactors cannot be evaluated.
-            if (m1 == 0 && det_dynamic(&det, w.mixed[s], l, w.work)) {
+            if (m1 == 0 && det_dynamic(&det, d, l, w.work)) {
                 sum_s += det;
             }
             continue;
@@ -503,7 +510,7 @@ __device__ void xw_onebody_gen(
         // `R_F` with each column reading the transposed block of its own assignment.
         T replacement = 0.0;
         for (int z = 0; z < l; ++z) {
-            const T *ff = slab + spin.ff[m1][(bits >> (z + 1)) & 1];
+            const T *ff = slab + spin.ff[m1][m == 0 ? 0 : (bits >> (z + 1)) & 1];
             for (int eta = 0; eta < l; ++eta) {
                 replacement = multiply_add(
                     w.cof[s][eta * l + z], ff[cols[z] * n + rows[eta]], replacement);
@@ -551,6 +558,32 @@ __device__ void dispatch_spin_ranks(
     }
 }
 
+/// Sum one spin's branches using the same labels for each branch. Alpha visits combinations
+/// (k, 0) and beta visits (0, k). Include both strings' excitation phases in the result.
+template <bool Fixed, typename Rows, typename Cols>
+__device__ void xw_spin_factor_prepared(
+    const DeviceWicksPair &pair, const DeviceWicksCombination *combinations, const T *slab,
+    int s, int l, Rows rows, Cols cols, const WickScratch &w, double phase, T *overlap, T *fock
+) {
+    unsigned long long branches = s == 0 ? pair.na : pair.nb;
+    unsigned long long step = s == 0 ? pair.nb : 1;
+    T sum_s = 0.0;
+    T sum_f = 0.0;
+    for (unsigned long long k = 0; k < branches; ++k) {
+        const DeviceWicksSpin &spin = combinations[pair.start + k * step].spin[s];
+        T so, fo;
+        if constexpr (Fixed) {
+            dispatch_spin_ranks<0>(l, spin, slab, rows, cols, &so, &fo);
+        } else {
+            xw_onebody_gen(spin, slab, s, l, rows, cols, w, &so, &fo);
+        }
+        sum_s += so;
+        sum_f += fo;
+    }
+    *overlap = phase * sum_s;
+    *fock = phase * sum_f;
+}
+
 /// @brief Overlap and generalised-Fock factors of one pair of spin strings, summed over the
 /// near-zero branches of their spin and carrying both excitation phases, the counterpart of one
 /// source of `xw_spin_factor_row`. Ranks within `MAXEXCIT` take the fixed-order kernels and larger
@@ -576,50 +609,22 @@ __device__ void xw_spin_factor(
     T *overlap,
     T *fock
 ) {
-    // Branch `k` of this spin is combination `(k, 0)` for alpha and `(0, k)` for beta; every
-    // branch shares the orbital spaces and so the labels.
-    unsigned long long branches = s == 0 ? pair.na : pair.nb;
-    unsigned long long step = s == 0 ? pair.nb : 1;
     const DeviceWicksSpin &first = combinations[pair.start].spin[s];
     int nocc = (int)first.nocc;
-
-    // A spin string's excitation rank is the number of reference orbitals, the first `N_occ` of
-    // its frame, it leaves empty.
-    bool fixed = nocc - count_below(bra.occupation, nocc) <= MAXEXCIT
-        && nocc - count_below(ket.occupation, nocc) <= MAXEXCIT;
-
-    // Sum `S` and `F` over the branches.
-    T sum_s = 0.0;
-    T sum_f = 0.0;
-
-    if (fixed) {
-        // Fixed ranks: labels in registers and the order-`L` kernels.
+    double phase = bra.phase * ket.phase;
+    if (nocc - count_below(bra.occupation, nocc) <= MAXEXCIT
+        && nocc - count_below(ket.occupation, nocc) <= MAXEXCIT) {
         int rows[MAXL], cols[MAXL];
         int l = construct_determinant_indices(first, bra.occupation, ket.occupation, rows, cols);
-        for (unsigned long long k = 0; k < branches; ++k) {
-            const DeviceWicksSpin &spin = combinations[pair.start + k * step].spin[s];
-            T so, fo;
-            dispatch_spin_ranks<0>(l, spin, slab, rows, cols, &so, &fo);
-            sum_s += so;
-            sum_f += fo;
-        }
+        xw_spin_factor_prepared<true>(pair, combinations, slab, s, l, rows, cols, w, phase,
+                                      overlap, fock);
     } else {
-        // Larger ranks: labels in the scratch and the generic evaluator.
-        int l = construct_determinant_indices(
-            first, bra.occupation, ket.occupation, w.rows[s], w.cols[s]);
-        for (unsigned long long k = 0; k < branches; ++k) {
-            const DeviceWicksSpin &spin = combinations[pair.start + k * step].spin[s];
-            T so, fo;
-            xw_onebody_gen(spin, slab, s, l, w, &so, &fo);
-            sum_s += so;
-            sum_f += fo;
-        }
+        auto rows = w.rows[s];
+        auto cols = w.cols[s];
+        int l = construct_determinant_indices(first, bra.occupation, ket.occupation, rows, cols);
+        xw_spin_factor_prepared<false>(pair, combinations, slab, s, l, rows, cols, w, phase,
+                                       overlap, fock);
     }
-
-    // Both excitation phases `p_x p_w` of this spin.
-    double phase = bra.phase * ket.phase;
-    *overlap = phase * sum_s;
-    *fock = phase * sum_f;
 }
 
 /// @brief Determinant, cofactors, one-column term `R` and two-column term `Q` of one spin with
