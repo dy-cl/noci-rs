@@ -9,7 +9,7 @@ use std::sync::Arc;
 use itertools::Itertools;
 
 // Crate-root imports.
-use crate::basis::{excitation_between, undo_excitation};
+use crate::basis::excitation_between;
 use crate::determinant::{
     DeterminantState, ParentDeterminant, ParentSpinStrings, SpinStringIndex, SpinStringPair,
     SpinStringState,
@@ -84,6 +84,74 @@ fn excitation_label(
     format!("({})", labels.join("; "))
 }
 
+/// Generate occupations with a given number of substitutions in one spin string.
+/// # Arguments:
+/// - `source`: Occupied and virtual orbitals of the source spin string.
+/// - `rank`: Number of holes and particles.
+/// # Returns:
+/// - `impl Iterator<Item = Bits>`: Occupations in hole order, then particle order.
+fn spin_excitations(
+    source: &SpinStringState,
+    rank: usize,
+) -> impl Iterator<Item = Bits> + '_ {
+    source
+        .occupied
+        .iter()
+        .copied()
+        .combinations(rank)
+        .flat_map(move |holes| {
+            let occupied = holes
+                .into_iter()
+                .fold(source.occupation, |occ, i| occ & !Bits::bit(i));
+            source
+                .virtuals
+                .iter()
+                .copied()
+                .combinations(rank)
+                .map(move |parts| {
+                    parts
+                        .into_iter()
+                        .fold(occupied, |occ, a| occ | Bits::bit(a))
+                })
+        })
+}
+
+/// Visit the requested excitations in the same order for NOCI and SNOCI.
+/// # Arguments:
+/// - `alpha`: Source alpha spin string.
+/// - `beta`: Source beta spin string.
+/// - `input`: Requested excitation orders.
+/// - `visit`: Receives the two physical occupations of each child.
+/// # Returns:
+/// - `()`: Visits each excitation without constructing a determinant space.
+pub(crate) fn for_each_excitation(
+    alpha: &SpinStringState,
+    beta: &SpinStringState,
+    input: &Input,
+    mut visit: impl FnMut(Bits, Bits),
+) {
+    let mut orders = if input.excit.all {
+        let maximum = (alpha.occupied.len() + beta.occupied.len())
+            .min(alpha.virtuals.len() + beta.virtuals.len());
+        (1..=maximum).collect::<Vec<_>>()
+    } else {
+        input.excit.orders.clone()
+    };
+    orders.sort_unstable();
+    orders.dedup();
+
+    for order in orders {
+        for alpha_rank in 0..=order {
+            let beta_rank = order - alpha_rank;
+            for oa in spin_excitations(alpha, alpha_rank) {
+                for ob in spin_excitations(beta, beta_rank) {
+                    visit(oa, ob);
+                }
+            }
+        }
+    }
+}
+
 impl<T: StateScalar> NOCISpace<T> {
     /// Construct reference topology from selected SCF solutions in their existing order.
     /// # Arguments:
@@ -145,71 +213,19 @@ impl<T: StateScalar> NOCISpace<T> {
                 );
             }
 
-            let mut orders = if input.excit.all {
-                let maximum = (alpha.occupied.len() + beta.occupied.len())
-                    .min(alpha.virtuals.len() + beta.virtuals.len());
-                (1..=maximum).collect::<Vec<_>>()
-            } else {
-                input.excit.orders.clone()
-            };
-            orders.sort_unstable();
-            orders.dedup();
-
-            for &order in &orders {
-                for alpha_rank in 0..=order {
-                    let beta_rank = order - alpha_rank;
-
-                    for alpha_holes in alpha.occupied.iter().copied().combinations(alpha_rank) {
-                        for alpha_parts in alpha.virtuals.iter().copied().combinations(alpha_rank) {
-                            for beta_holes in beta.occupied.iter().copied().combinations(beta_rank)
-                            {
-                                for beta_parts in
-                                    beta.virtuals.iter().copied().combinations(beta_rank)
-                                {
-                                    // Apply the requested excitation to the supplied source,
-                                    // then let `push` derive total metadata from its parent.
-                                    let oa =
-                                        alpha_holes.iter().fold(alpha.occupation, |occ, &hole| {
-                                            occ & !Bits::bit(hole)
-                                        });
-                                    let oa = alpha_parts
-                                        .iter()
-                                        .fold(oa, |occ, &part| occ | Bits::bit(part));
-                                    let ob = beta_holes
-                                        .iter()
-                                        .fold(beta.occupation, |occ, &hole| occ & !Bits::bit(hole));
-                                    let ob = beta_parts
-                                        .iter()
-                                        .fold(ob, |occ, &part| occ | Bits::bit(part));
-
-                                    // Undo the source's parent-relative excitation before
-                                    // labeling the total parent-to-child excitation.
-                                    let parent_oa = undo_excitation(
-                                        alpha.occupation,
-                                        alpha.data.excitation.holes,
-                                        alpha.data.excitation.parts,
-                                    );
-                                    let parent_ob = undo_excitation(
-                                        beta.occupation,
-                                        beta.data.excitation.holes,
-                                        beta.data.excitation.parts,
-                                    );
-                                    let (aholes, aparts) = excitation_between(parent_oa, oa);
-                                    let (bholes, bparts) = excitation_between(parent_ob, ob);
-                                    let label = excitation_label(aholes, aparts, bholes, bparts);
-
-                                    out.push(
-                                        state.parent,
-                                        oa,
-                                        ob,
-                                        format!("{} {}", self.labels[source.0], label),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // Labels describe the total excitation from the original orbital frame.
+            let parent = &self.parents[state.parent];
+            for_each_excitation(alpha, beta, input, |oa, ob| {
+                let (aholes, aparts) = excitation_between(parent.oa, oa);
+                let (bholes, bparts) = excitation_between(parent.ob, ob);
+                let label = excitation_label(aholes, aparts, bholes, bparts);
+                out.push(
+                    state.parent,
+                    oa,
+                    ob,
+                    format!("{} {}", self.labels[source.0], label),
+                );
+            });
         }
 
         out
@@ -234,7 +250,7 @@ impl<T: StateScalar> NOCISpace<T> {
     }
 
     /// Build an ordered temporary NOCI topology for a numerical determinant subset.
-    /// Parent orbital frames remain shared; spin-string payloads is interned in subset order.
+    /// The subset shares parent frames and interns spin strings in subset order.
     /// # Arguments:
     /// - `self`: Source retained space.
     /// - `indices`: Determinants required by the numerical operation.
@@ -249,14 +265,21 @@ impl<T: StateScalar> NOCISpace<T> {
             spin_strings: (0..self.parents.len())
                 .map(|_| ParentSpinStrings::new())
                 .collect(),
-            pairs: Vec::new(),
-            labels: Vec::new(),
+            pairs: Vec::with_capacity(indices.len()),
+            labels: Vec::with_capacity(indices.len()),
         };
 
+        // The subset has its own dense IDs, but its spin strings refer to the same parent.
         for &index in indices {
             let state = self.spin_string_pair(index);
-            let (oa, ob) = self.occupations(index);
-            out.push(state.parent, oa, ob, self.labels[index.0].clone());
+            let parent = state.parent;
+            let strings = &mut out.spin_strings[parent];
+            let alpha = self.alpha(index);
+            let beta = self.beta(index);
+            let aid = strings.intern_alpha(alpha.occupation, || alpha.clone());
+            let bid = strings.intern_beta(beta.occupation, || beta.clone());
+            out.pairs.push(SpinStringPair { parent, aid, bid });
+            out.labels.push(self.labels[index.0].clone());
         }
 
         out
@@ -280,9 +303,12 @@ impl<T: StateScalar> NOCISpace<T> {
         let reference = &self.parents[parent];
         let strings = &mut self.spin_strings[parent];
 
-        let aid =
-            strings.intern_alpha(SpinStringState::new(reference.oa, oa, reference.ca.ncols()));
-        let bid = strings.intern_beta(SpinStringState::new(reference.ob, ob, reference.cb.ncols()));
+        let aid = strings.intern_alpha(oa, || {
+            SpinStringState::new(reference.oa, oa, reference.ca.ncols())
+        });
+        let bid = strings.intern_beta(ob, || {
+            SpinStringState::new(reference.ob, ob, reference.cb.ncols())
+        });
 
         let index = NOCIIndex(self.pairs.len());
 

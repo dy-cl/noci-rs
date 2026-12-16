@@ -258,41 +258,39 @@ impl<I: SpinStringIndex> ParentSpinStrings<I> {
     /// Intern an alpha spin string by physical occupation within this parent.
     /// # Arguments:
     /// - `self`: Parent-local spin-string storage.
-    /// - `state`: Canonical alpha spin string to intern.
+    /// - `occupation`: Physical alpha occupation.
+    /// - `build`: Constructs the spin string only on its first occurrence.
     /// # Returns:
     /// - `I`: Existing or newly assigned alpha spin-string ID.
     pub(crate) fn intern_alpha(
         &mut self,
-        state: SpinStringState,
+        occupation: Bits,
+        build: impl FnOnce() -> SpinStringState,
     ) -> I {
-        if let Some(&id) = self.aids.get(&state.occupation) {
-            return id;
-        }
-
-        let id = I::from_usize(self.alpha.len());
-        self.aids.insert(state.occupation, id);
-        self.alpha.push(state);
-        id
+        *self.aids.entry(occupation).or_insert_with(|| {
+            let id = I::from_usize(self.alpha.len());
+            self.alpha.push(build());
+            id
+        })
     }
 
     /// Intern a beta spin string by physical occupation within this parent.
     /// # Arguments:
     /// - `self`: Parent-local spin-string storage.
-    /// - `state`: Canonical beta spin string to intern.
+    /// - `occupation`: Physical beta occupation.
+    /// - `build`: Constructs the spin string only on its first occurrence.
     /// # Returns:
     /// - `I`: Existing or newly assigned beta spin-string ID.
     pub(crate) fn intern_beta(
         &mut self,
-        state: SpinStringState,
+        occupation: Bits,
+        build: impl FnOnce() -> SpinStringState,
     ) -> I {
-        if let Some(&id) = self.bids.get(&state.occupation) {
-            return id;
-        }
-
-        let id = I::from_usize(self.beta.len());
-        self.bids.insert(state.occupation, id);
-        self.beta.push(state);
-        id
+        *self.bids.entry(occupation).or_insert_with(|| {
+            let id = I::from_usize(self.beta.len());
+            self.beta.push(build());
+            id
+        })
     }
 }
 
