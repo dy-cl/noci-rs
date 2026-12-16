@@ -1013,7 +1013,11 @@ impl<R: NOCIScalar> StringAmplitudes<R> {
     /// Transform the occupied indices of `C_{ij}^{ab}` successively,
     /// `(C')_{kl}^{ab} = \sum_j G_{jl} \sum_i G_{ik} C_{ij}^{ab}`.
     /// For a one-body product also form the occupied contribution to `\bar\sigma`
-    /// before transforming either virtual index.
+    /// before transforming either virtual index,
+    /// `m_{ij}^{ab} = \bar e_0 (C')_{ij}^{ab}
+    /// - \sum_k [\bar f_{ki}(C')_{kj}^{ab} + \bar f_{kj}(C')_{ik}^{ab}]`.
+    /// These occupied contractions cost `\mathcal O(o^3v^2)` for one spin.
+    /// The virtual transformations by `Q` add `\mathcal O(o^2v^3)`.
     /// # Arguments:
     /// - `self`: Ket amplitudes with the occupied pairs packed in the last dimension.
     /// - `pairs`: Occupied indices `i < j` in packed order.
@@ -1125,7 +1129,7 @@ impl<R: NOCIScalar> StringAmplitudes<R> {
 
 /// Whether an ordered parent pair `QP` can be applied in contraction form: both parents' determinants
 /// have at most `CONTRACTRANK` replacements in total. A same-parent pair is the special case whose
-/// frame is the parent's own: for orthonormal orbitals `M_0 = I`, so `G = I`, `\alpha = \beta = 0`,
+/// frame is the parent's own: for orthonormal orbitals `{}^{xw}S_{oo} = I`, so `G = I`, `\alpha = \beta = 0`,
 /// `Q = I` and a single point, and the orthogonal one-body rules apply directly.
 /// # Arguments:
 /// - `spin`: Shared determinant-space factorisation.
