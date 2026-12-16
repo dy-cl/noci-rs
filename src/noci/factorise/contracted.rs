@@ -34,6 +34,8 @@ const EPSNODES: [f64; 6] = [1.0, -1.0, 2.0, -2.0, 3.0, -3.0];
 pub(super) const DOTCHUNK: usize = 64;
 /// Class-3 columns applied together as one batch per Rayon task.
 const COLCHUNK: usize = 64;
+/// Maximum number of scalars in one occupied-index work array, allowing at least one virtual pair.
+const OCCBLOCK: usize = 1 << 17;
 
 /// Parent pair `QP`, same-parent or not, applied in contraction form: every same-spin factor is
 /// applied to whole amplitude vectors through orbital-indexed matrices, never element by element.
@@ -61,44 +63,37 @@ pub(super) struct ContractedPair<T: NOCIScalar> {
     doubles_beta: Vec<Vec<(usize, usize, usize)>>,
 }
 
-/// Same-spin intermediates of one parent pair at one extrapolation point `\epsilon`. Near-zero
-/// occupied overlaps are deformed to `\hat S_k + \epsilon`, which makes every factor a polynomial
-/// in `\epsilon`, so the factors at `\epsilon = 0` are a weighted sum over a few points. The bra
-/// occupied orbitals are `\phi_i`; the ket occupied orbitals are made biorthogonal to them,
-/// `\tilde\phi = C^x_o G`; and both virtual spaces are reduced to their remainders outside the
-/// occupied spaces, `\tilde v_a` and `\hat q_c`, biorthogonal to each other.
+/// One spin at one deformation point. The bra is `x` and the ket is `w`.
+/// Tildes denote Löwdin-paired occupied orbitals. Bars denote the dual orbital
+/// sets with `\langle{}^x\bar\psi_p|{}^w\bar\psi_q\rangle = \delta_{pq}`.
 struct ContractionPoint<T: NOCIScalar> {
-    /// Lagrange weight of the point times `\det M_0`, with `M_0 = C^{w\dagger}_o S C^x_o`.
+    /// Lagrange weight times the reference overlap `{}^{xw}S = \det {}^{xw}S_{oo}`.
     scale: T,
-    /// `G = M_0^{-1}`.
+    /// `G = ({}^{xw}S_{oo})^{-1}`, giving `{}^w\bar C_o = {}^w C_o G`.
     g: Array2<T>,
-    /// `\alpha_{kb} = \phi_k^\dagger S u_b`, the ket virtual `u_b` along `\tilde\phi_k`.
+    /// `\alpha_{ib} = \langle{}^x\psi_i|{}^w\psi_b\rangle`.
     alpha: Array2<T>,
-    /// `\beta_{ai} = v_a^\dagger S \tilde\phi_i`, the bra virtual `v_a` along `\phi_i`.
+    /// `\beta_{ai} = \langle{}^x\psi_a|{}^w\bar\psi_i\rangle`.
     beta: Array2<T>,
-    /// `Q_{ab} = \tilde v_a^\dagger S q_b`, the overlap of the virtual remainders.
+    /// `Q_{ab} = \langle{}^x\bar\psi_a|{}^w q_b\rangle`.
     q: Array2<T>,
-    /// One-body operator in the biorthogonal frame, absent for overlap-only products, with
-    /// occupied-occupied block
-    /// `f_{ik} = \phi_i^\dagger F \tilde\phi_k`, occupied-virtual block
-    /// `f_{ic} = \phi_i^\dagger F \hat q_c`, virtual-occupied block
-    /// `f_{ak} = \tilde v_a^\dagger F \tilde\phi_k` and virtual-virtual block
-    /// `f_{ac} = \tilde v_a^\dagger F \hat q_c`.
-    f: Option<Array2<T>>,
+    /// `\bar f_{pq} = \langle{}^x\bar\psi_p|\hat f|{}^w\bar\psi_q\rangle`,
+    /// absent for overlap-only products.
+    bar_f: Option<Array2<T>>,
 }
 
 /// Same-spin amplitudes over the strings of one parent with at most two replacements, as
 /// in-place replacements of occupied positions by virtual positions, for a batch of `N` vectors
-/// applied together: `c_0`, `c_{ia}` and the antisymmetric `c_{ijab}`, held only for a single
+/// applied together: `C_0`, `C_{ia}` and the antisymmetric `C_{ijab}`, held only for a single
 /// vector and absent when every double is zero. Applied amplitudes hold their doubles only at
 /// the target strings.
 struct StringAmplitudes<R: NOCIScalar> {
-    /// Reference amplitudes `c^n_0`, one per vector.
+    /// Reference amplitudes `C^n_0`, one per vector.
     c0: Array1<R>,
-    /// Single replacement amplitudes `c^n_{ia}`, indexed `[i, n, a]` so that products over the
+    /// Single replacement amplitudes `C^n_{ia}`, indexed `[i, n, a]` so that products over the
     /// occupied or the virtual index act on the whole batch at once.
     c1: Array3<R>,
-    /// Double replacement amplitudes `c_{ijab}` of a single vector, indexed `[a, b, p]` by the
+    /// Double replacement amplitudes `C_{ijab}` of a single vector, indexed `[a, b, p]` by the
     /// virtual pair and the packed occupied pair `p = j(j-1)/2 + i` of `i < j`.
     c2: Option<Array3<R>>,
     /// Applied double replacement amplitudes of a single vector at every target string, by string
@@ -247,7 +242,7 @@ impl<T: NOCIScalar> ContractedPair<T> {
         // In the identity frame the overlap is `S^{PP} = I` on the parent's strings, so an
         // overlap-only product reduces to occupation matching: every target receives the source
         // amplitudes with the same alpha and beta strings. The string phases cancel in pairs.
-        if self.identity && self.alpha[0].f.is_none() {
+        if self.identity && self.alpha[0].bar_f.is_none() {
             let mut matched: HashMap<(usize, usize), R> = HashMap::new();
             for &(a, b, value) in sources {
                 *matched.entry((a, b)).or_insert(R::from_real(0.0)) += value;
@@ -539,14 +534,13 @@ impl<T: NOCIScalar> ContractedPair<T> {
 }
 
 impl<T: NOCIScalar> ContractionPoint<T> {
-    /// Prepare the extrapolation points of the same-spin factors between the strings of a bra
-    /// reference `w` and a ket reference `x`. With the Löwdin pairing
-    /// `M_0 = U \tilde S V^\dagger`, every pair with `\tilde S_k < \mathtt{SINGULARTOL}` is
-    /// deformed along `(C^w_o u_k) v_k^\dagger` to `\hat S_k + \epsilon`, where `\hat S_k = 0` when
-    /// `\tilde S_k \le \mathtt{tol}`, as in the Wick kernels, and `\hat S_k = \tilde S_k`
-    /// otherwise. Every factor is then a polynomial of degree at most the number of deformed pairs
-    /// in `\epsilon`, and the factors at `\epsilon = 0` follow exactly from Lagrange weights at
-    /// well-conditioned points.
+    /// Pair the occupied orbitals of the bra `x` and ket `w` by
+    /// `{}^{xw}S_{oo} = U \,\mathrm{diag}(s_k)\, V^\dagger`. Deform each ket
+    /// column `j` by `\epsilon \sum_{k\in\mathcal Z} |{}^x\tilde\psi_k\rangle V_{jk}^*`.
+    /// Here `\mathcal Z` also includes small singular values below `\mathtt{SINGULARTOL}`.
+    /// Only values at or below `\mathtt{tol}` are set to zero, as in the Wick kernels.
+    /// For `m = |\mathcal Z|` the determinant is a polynomial of degree at most `m`.
+    /// Recover its action at zero by Lagrange interpolation at `m+1` nonsingular points.
     /// # Arguments:
     /// - `bra`: Bra orbitals and occupation of this spin.
     /// - `ket`: Ket orbitals and occupation of this spin.
@@ -574,31 +568,31 @@ impl<T: NOCIScalar> ContractionPoint<T> {
             };
             (pick(true), pick(false))
         };
-        let (wo, wv) = split(bra.0, bra.1);
-        let (xo, xv) = split(ket.0, ket.1);
-        let o = wo.ncols();
-        if xo.ncols() != o || o == 0 || wv.ncols() == 0 {
+        let (x_occ, x_virt) = split(bra.0, bra.1);
+        let (w_occ, w_virt) = split(ket.0, ket.1);
+        let o = x_occ.ncols();
+        if w_occ.ncols() != o || o == 0 || x_virt.ncols() == 0 {
             return None;
         }
 
-        // Löwdin pairing of the occupied overlap, `C^w_o U` and `C^x_o V`, and
-        // `V^\dagger = (C^x_o V)^\dagger S C^x_o` for orthonormal ket orbitals.
-        let (sv, x_paired, w_paired, _) =
-            SameSpinBuild::perform_ortho_and_svd_and_rotate(s, &wo, &xo);
+        // The shared SVD returns the paired ket before the paired bra.
+        // `V^\dagger = ({}^w\tilde C_o)^\dagger S {}^w C_o` for orthonormal ket orbitals.
+        let (sv, w_tilde, x_tilde, _) =
+            SameSpinBuild::perform_ortho_and_svd_and_rotate(s, &x_occ, &w_occ);
         let st = s.mapv(T::from_real);
-        let vh = adjoint(&x_paired).dot(&st).dot(&xo);
+        let vh = adjoint(&w_tilde).dot(&st).dot(&w_occ);
         let small = (0..o).filter(|&k| sv[k] < SINGULARTOL).collect::<Vec<_>>();
         if small.len() >= EPSNODES.len() {
             return None;
         }
 
-        // Occupied ket orbitals at `\epsilon`: `C^x_o + B + \epsilon E`, where `B` moves each
-        // deformed pair to `\hat S_k` and `E` lifts it by `\epsilon`.
-        let mut base = Array2::<T>::zeros(xo.raw_dim());
-        let mut lift = Array2::<T>::zeros(xo.raw_dim());
+        // Occupied ket orbitals at `\epsilon`: `{}^w C_o + B + \epsilon E`, where `B` moves each
+        // deformed pair to its value at zero and `E` lifts it by `\epsilon`.
+        let mut base = Array2::<T>::zeros(w_occ.raw_dim());
+        let mut lift = Array2::<T>::zeros(w_occ.raw_dim());
         for &k in &small {
-            let (a, b) = (w_paired.column(k), vh.row(k));
-            let outer = Array2::from_shape_fn(xo.raw_dim(), |(mu, j)| a[mu] * b[j]);
+            let (a, b) = (x_tilde.column(k), vh.row(k));
+            let outer = Array2::from_shape_fn(w_occ.raw_dim(), |(mu, j)| a[mu] * b[j]);
             let target = if sv[k] <= tol { 0.0 } else { sv[k] };
 
             base.scaled_add(T::from_real(target - sv[k]), &outer);
@@ -619,58 +613,64 @@ impl<T: NOCIScalar> ContractionPoint<T> {
                     .filter(|&&p| p != e)
                     .map(|&p| p / (p - e))
                     .product::<f64>();
-                let xo = &xo + &base + &lift.mapv(|z| z * T::from_real(e));
-                Self::new((&wo, &wv), (&xo, &xv), (&st, f), weight)
+                let w_occ = &w_occ + &base + &lift.mapv(|z| z * T::from_real(e));
+                Self::new((&x_occ, &x_virt), (&w_occ, &w_virt), (&st, f), weight)
             })
             .collect()
     }
 
-    /// Form the intermediates of one point, for invertible `M_0` and `Q`. The ket occupied
-    /// orbitals are made biorthogonal to the bra ones, `\tilde\phi = C^x_o G`; the virtual
-    /// orbitals keep their remainders outside the occupied spaces, `q_b = (1 - P) u_b` with
-    /// `P = \tilde\phi C^{w\dagger}_o S`, and `\tilde v_a = v_a - C^w_o \beta_a^*`; and the ket
-    /// remainders are made biorthogonal to the bra ones, `\hat q = q Q^{-1}`.
+    /// Form one biorthogonal frame. Remove `\alpha` from the ket virtuals and
+    /// `\beta` from the bra virtuals, then transform the ket remainders with `Q^{-1}`.
     /// # Arguments:
     /// - `bra`: Bra occupied and virtual orbitals.
     /// - `ket`: Ket occupied and virtual orbitals.
     /// - `operators`: AO overlap matrix and, when present, the one-body operator.
     /// - `weight`: Lagrange weight of this point.
     /// # Returns
-    /// - `Option<Self>`: The intermediates, or `None` for a singular `M_0` or `Q`.
+    /// - `Option<Self>`: The intermediates, or `None` for a singular `{}^{xw}S_{oo}` or `Q`.
     fn new(
         bra: (&Array2<T>, &Array2<T>),
         ket: (&Array2<T>, &Array2<T>),
         operators: (&Array2<T>, Option<&Array2<T>>),
         weight: f64,
     ) -> Option<Self> {
-        let ((wo, wv), (xo, xv), (s, f)) = (bra, ket, operators);
-        let (o, v) = (wo.ncols(), wv.ncols());
-        let woh = adjoint(wo);
+        let ((x_occ, x_virt), (w_occ, w_virt), (s, f)) = (bra, ket, operators);
+        let (o, v) = (x_occ.ncols(), x_virt.ncols());
+        let x_occ_h = adjoint(x_occ);
 
-        // Biorthogonal ket occupied orbitals, `\tilde\phi = C^x_o M_0^{-1}`.
-        let m0 = woh.dot(s).dot(xo);
-        let d = m0.det().ok()?;
-        let g = m0.inv().ok()?;
-        let bt = xo.dot(&g);
+        // Biorthogonal ket occupied orbitals, `|{}^w\bar\psi_k\rangle = \sum_j |{}^w\psi_j\rangle G_{jk}`.
+        let s_oo = x_occ_h.dot(s).dot(w_occ);
+        let d = s_oo.det().ok()?;
+        let g = s_oo.inv().ok()?;
+        let w_bar_occ = w_occ.dot(&g);
 
-        // Occupied components and virtual remainders on both sides.
-        let alpha = woh.dot(s).dot(xv);
-        let beta = adjoint(wv).dot(s).dot(&bt);
-        let q_orb = xv - &bt.dot(&alpha);
-        let vth = adjoint(&(wv - &wo.dot(&adjoint(&beta))));
+        // `|{}^w q_b\rangle = |{}^w\psi_b\rangle - \sum_i |{}^w\bar\psi_i\rangle \alpha_{ib}`.
+        // `\langle{}^x\bar\psi_a| = \langle{}^x\psi_a| - \sum_i \beta_{ai}\langle{}^x\psi_i|`.
+        let alpha = x_occ_h.dot(s).dot(w_virt);
+        let beta = adjoint(x_virt).dot(s).dot(&w_bar_occ);
+        let w_q = w_virt - &w_bar_occ.dot(&alpha);
+        let x_bar_virt_h = adjoint(&(x_virt - &x_occ.dot(&adjoint(&beta))));
 
-        // Biorthogonal ket virtual remainders, `\hat q = q Q^{-1}`.
-        let q = vth.dot(s).dot(&q_orb);
-        let qh = q_orb.dot(&q.inv().ok()?);
+        // Biorthogonal ket virtual remainders, `{}^w\bar C_v = {}^w q Q^{-1}`.
+        let q = x_bar_virt_h.dot(s).dot(&w_q);
+        let w_bar_virt = w_q.dot(&q.inv().ok()?);
 
-        // One-body operator in the biorthogonal frame, blocks `[[f_oo, f_ov], [f_vo, f_vv]]`.
-        let f = f.map(|f| {
-            let mut fb = Array2::<T>::zeros((o + v, o + v));
-            fb.slice_mut(s![..o, ..o]).assign(&woh.dot(f).dot(&bt));
-            fb.slice_mut(s![..o, o..]).assign(&woh.dot(f).dot(&qh));
-            fb.slice_mut(s![o.., ..o]).assign(&vth.dot(f).dot(&bt));
-            fb.slice_mut(s![o.., o..]).assign(&vth.dot(f).dot(&qh));
-            fb
+        // One-body operator in the biorthogonal frame, blocks `[[bar_f_oo, bar_f_ov], [bar_f_vo, bar_f_vv]]`.
+        let bar_f = f.map(|f| {
+            let mut bar_f = Array2::<T>::zeros((o + v, o + v));
+            bar_f
+                .slice_mut(s![..o, ..o])
+                .assign(&x_occ_h.dot(f).dot(&w_bar_occ));
+            bar_f
+                .slice_mut(s![..o, o..])
+                .assign(&x_occ_h.dot(f).dot(&w_bar_virt));
+            bar_f
+                .slice_mut(s![o.., ..o])
+                .assign(&x_bar_virt_h.dot(f).dot(&w_bar_occ));
+            bar_f
+                .slice_mut(s![o.., o..])
+                .assign(&x_bar_virt_h.dot(f).dot(&w_bar_virt));
+            bar_f
         });
 
         Some(Self {
@@ -679,33 +679,29 @@ impl<T: NOCIScalar> ContractionPoint<T> {
             alpha,
             beta,
             q,
-            f,
+            bar_f,
         })
     }
 
-    /// Apply the same-spin factors of every point to a batch of amplitude vectors over the ket
-    /// strings, returning `F c` and `S c` with their reference and single replacements, and their
-    /// double replacements at the requested target strings. `F c` stays zero for overlap-only
-    /// points. At each point the ket amplitudes are carried into the biorthogonal frame,
-    /// `t_{kb} = \sum_j G_{jk} c_{jb}` and `t_{klab} = \sum_{ij} G_{ik} G_{jl} c_{ijab}`; their
-    /// virtual orbitals split as `u_b = \tilde\phi\alpha_b + \sum_c \hat q_c Q_{cb}`; the operator
-    /// acts by the orthogonal one-body rules with `f`; and the bra virtual orbitals split as
-    /// `v_a = \tilde v_a + \phi\beta_a^*`. Every product over an occupied or a virtual index acts on
-    /// the whole batch at once; doubles are carried only for a single vector. The doubles take two
-    /// passes, because every product over occupied indices commutes with every product over
-    /// virtual indices. Pass A acts on the occupied pair of every virtual pair as one product over
-    /// the packed pairs `p = (k < l)`: `t = G \otimes G` on `c` and, for `F c`, the occupied part
-    /// of `\sigma`. Pass B takes one occupied pair at a time and applies `Q \otimes Q`, the
-    /// virtual part of `\sigma` and the rank raise in one `v \times v` tile, read at once at the
-    /// target strings with those holes, so no double-replacement output is stored whole.
+    /// Apply a spin factor to a batch of source vectors `C`. Transform the occupied
+    /// indices first, `(C')_k^a = \sum_i G_{ik} C_i^a` and
+    /// `(C')_{kl}^{ab} = \sum_{ij} G_{ik} G_{jl} C_{ij}^{ab}`. Lower the rank
+    /// through `\alpha` and transform virtual indices with `Q` to obtain `\bar C`.
+    /// Apply the orthogonal one-body rules with `\bar f` to form `\bar\sigma`.
+    /// The bra transformation through `\beta` and multiplication by `{}^{xw}S`
+    /// recover the original action. The overlap product uses `\bar C` in place of `\bar\sigma`.
+    ///
+    /// Occupied and virtual products on doubles commute. Pass A transforms the two
+    /// occupied indices successively and applies the occupied part of `\bar\sigma`. Pass B transforms
+    /// each virtual tile by `Q`, adds the virtual part and reads only the target doubles.
     /// # Arguments:
     /// - `points`: Extrapolation points of one spin and parent pair.
     /// - `c`: Ket string amplitudes of every vector.
-    /// - `fock`: Whether `F c` is needed; when false it stays zero.
+    /// - `fock`: Whether `F C` is needed; when false it stays zero.
     /// - `doubles`: Target double replacements grouped by packed hole pair, each with its string
     ///   index and particle positions; empty when no double-replacement output is needed.
     /// # Returns
-    /// - `(StringAmplitudes<R>, StringAmplitudes<R>)`: `F c` and `S c`.
+    /// - `(StringAmplitudes<R>, StringAmplitudes<R>)`: `F C` and `S C`.
     fn apply<R>(
         points: &[Self],
         c: &StringAmplitudes<R>,
@@ -768,20 +764,6 @@ impl<T: NOCIScalar> ContractionPoint<T> {
                 .unwrap()
         };
 
-        // The unit antisymmetric occupied matrix `E_p` of pair `p = (k, l)`, `+1` at `(k, l)` and
-        // `-1` at `(l, k)`, so an antisymmetric `x = \sum_p x_p E_p`.
-        let unit = |p: usize| {
-            let (k, l) = pairs[p];
-            let mut e = Array2::from_elem((o, o), zero);
-            e[(k, l)] = one;
-            e[(l, k)] = -one;
-
-            e
-        };
-
-        // The packed coefficients `x_p = x_{kl}` of an antisymmetric occupied matrix.
-        let pack = |x: &Array2<R>| Array1::from_iter(pairs.iter().map(|&(k, l)| x[(k, l)]));
-
         // `P(ij)P(ab)\, x_{ia} y_{bj} = x_{ia}y_{bj} - x_{ja}y_{bi} - x_{ib}y_{aj} + x_{jb}y_{ai}`.
         let outer =
             |x: ArrayView2<R>, y: &Array2<R>, (i, j): (usize, usize), (a, b): (usize, usize)| {
@@ -798,60 +780,36 @@ impl<T: NOCIScalar> ContractionPoint<T> {
                 cast(point.q.view()),
             );
 
-            // Operator blocks, for points with a one-body operator when `F c` is needed.
-            let blocks = point.f.as_ref().filter(|_| fock).map(|f| {
-                let f_oo = cast(f.slice(s![..o, ..o]));
-                let f_ov = cast(f.slice(s![..o, o..]));
-                let f_vo = cast(f.slice(s![o.., ..o]));
-                let f_vv = cast(f.slice(s![o.., o..]));
-                let e0 = f_oo.diag().sum();
+            // Operator blocks, for points with a one-body operator when `F C` is needed.
+            let blocks = point.bar_f.as_ref().filter(|_| fock).map(|f| {
+                let bar_f_oo = cast(f.slice(s![..o, ..o]));
+                let bar_f_ov = cast(f.slice(s![..o, o..]));
+                let bar_f_vo = cast(f.slice(s![o.., ..o]));
+                let bar_f_vv = cast(f.slice(s![o.., o..]));
+                let bar_e0 = bar_f_oo.diag().sum();
 
-                (f_oo, f_ov, f_vo, f_vv, e0)
+                (bar_f_oo, bar_f_ov, bar_f_vo, bar_f_vv, bar_e0)
             });
 
-            // Ket singles: `G` on the occupied index, `t_{knb} = \sum_j G_{jk} c_{jnb}`.
-            let mut t1 = left(&g, &c.c1);
+            // Ket singles: `G` on the occupied index, `(C')_{knb} = \sum_j G_{jk} C_{jnb}`.
+            let mut c1_prime = left(&g, &c.c1);
 
-            // Pass A, as products over the packed occupied pair of every virtual pair `ab`. First
-            // `t_{ab} = c_{ab} D` with `D_{qp} = (G^T E_q G)_p`, which is
-            // `t_{klab} = \sum_{ij} G_{ik} G_{jl} c_{ijab}`.
-            let doubles_in = c.c2.as_ref().filter(|_| npair > 0);
-            let t2 = doubles_in.map(|c2| {
-                let mut d = Array2::from_elem((npair, npair), zero);
-                for p in 0..npair {
-                    d.row_mut(p).assign(&pack(&g.t().dot(&unit(p)).dot(&g)));
-                }
-
-                c2.view().into_shape((v * v, npair)).unwrap().dot(&d)
-            });
-
-            // Then, for `F c`, `m_{ab} = t_{ab} M` with
-            // `M_{qp} = (e_0 E_q - E_q f_{oo} + (E_q f_{oo})^T)_p`, the
-            // `e_0 r_{ijab} - P(ij) \sum_k f_{kj} r_{ikab}` part of `\sigma`, which commutes with
-            // `Q`.
-            let m2 = t2
+            // Pass A. The occupied part of `\bar\sigma_{ij}^{ab}` commutes with the
+            // virtual transformations by `Q`, so apply it to `(C')_{ij}^{ab}` here.
+            let occupied = blocks
                 .as_ref()
-                .zip(blocks.as_ref())
-                .map(|(t2, (f_oo, _, _, _, e0))| {
-                    let mut m = Array2::from_elem((npair, npair), zero);
-                    for p in 0..npair {
-                        let ef = unit(p).dot(f_oo);
-                        m.row_mut(p)
-                            .assign(&pack(&(unit(p).mapv(|x| x * *e0) - &ef + ef.t())));
-                    }
+                .map(|(bar_f_oo, _, _, _, bar_e0)| (bar_f_oo, *bar_e0));
+            let (c2_prime, m2) = c.occupied_doubles(&pairs, &g, occupied);
 
-                    t2.dot(&m).into_shape((v, v, npair)).unwrap()
-                });
-
-            // Both indexed `[a, b, p]`, so pass B reads one `v \times v` tile per pair.
-            let t2 = t2.map(|t2| t2.into_shape((v, v, npair)).unwrap());
-
-            // `z_{ka} = \sum_{lb} t_{klab}\alpha_{lb}` and, for `F c`, the contraction of
-            // `r_{klcd}` with `f_{ov}` through `\tilde f = f_{ov} Q`, as one product
-            // `\sum_{bp} t_{abp} (E_p x_b)_k` with `x = \alpha` and `x = \tilde f`.
-            let contracted = t2.as_ref().map(|t2| {
-                let f_tilde = blocks.as_ref().map(|(_, f_ov, _, _, _)| f_ov.dot(&q));
-                let width = if f_tilde.is_some() { 2 * o } else { o };
+            // `z_{ka} = \sum_{lb} (C')_{klab}\alpha_{lb}` and, for `F C`, the contraction of
+            // `\bar C_{klcd}` with `\bar f_{ov}` through `\bar f_{ov}Q`, as one product
+            // `\sum_{bp} (C')_{abp} (E_p x_b)_k` with `x = \alpha` and `x = (\bar f_{ov}Q)`.
+            // Here `E_p` is the antisymmetric unit matrix for the occupied pair `p=(k,l)`.
+            let contracted = c2_prime.as_ref().map(|c2_prime| {
+                let bar_f_ov_q = blocks
+                    .as_ref()
+                    .map(|(_, bar_f_ov, _, _, _)| bar_f_ov.dot(&q));
+                let width = if bar_f_ov_q.is_some() { 2 * o } else { o };
 
                 // Row `(b, p)` holds `E_p x_b`: `x_{lb}` at `k` and `-x_{kb}` at `l`.
                 let mut e = Array2::from_elem((v * npair, width), zero);
@@ -860,52 +818,55 @@ impl<T: NOCIScalar> ContractionPoint<T> {
                         let mut row = e.row_mut(b * npair + p);
                         row[k] = alpha[(l, b)];
                         row[l] = -alpha[(k, b)];
-                        if let Some(ft) = &f_tilde {
+                        if let Some(ft) = &bar_f_ov_q {
                             row[o + k] = ft[(l, b)];
                             row[o + l] = -ft[(k, b)];
                         }
                     }
                 }
 
-                t2.view().into_shape((v, v * npair)).unwrap().dot(&e)
+                c2_prime.view().into_shape((v, v * npair)).unwrap().dot(&e)
             });
 
             // Ket: lower the rank through `\alpha`, then carry the virtual index through `Q`,
-            // `r_{knd} = \sum_b (t_{knb} + z_{kb}) Q_{db}`, with `z` for the single vector.
-            let mut r0 = &c.c0 + &traced(&t1, &alpha);
+            // `\bar C_{knd} = \sum_b ((C')_{knb} + z_{kb}) Q_{db}`, with `z` for the single vector.
+            let mut bar_c0 = &c.c0 + &traced(&c1_prime, &alpha);
             if let Some(zy) = &contracted {
                 let z = zy.slice(s![.., ..o]).t().to_owned();
-                r0[0] += half * (&z * &alpha).sum();
-                t1.index_axis_mut(Axis(1), 0).scaled_add(one, &z);
+                bar_c0[0] += half * (&z * &alpha).sum();
+                c1_prime.index_axis_mut(Axis(1), 0).scaled_add(one, &z);
             }
 
-            let r1 = right(&t1, &q);
+            let bar_c1 = right(&c1_prime, &q);
 
-            // One-body sigma by the orthogonal rules: the one-body Slater-Condon rules of
-            // `elements::orthogonal`, contracted over whole amplitude arrays rather than evaluated
-            // per determinant pair, which would visit the `O(ov)` connections of every string.
-            // `\sigma^n_0 = e_0 r^n_0 + \sum_{kc} f_{kc} r_{knc}`,
-            // `\sigma_{ina} = f_{ai} r^n_0 + e_0 r_{ina} + \sum_c f_{ac} r_{inc}
-            //  - \sum_k f_{ki} r_{kna} + \sum_{kc} f_{kc} r_{ikac}`, the last term from pass A as
-            // `\sum_{a'} Q_{aa'} \sum_{kb} t_{ika'b} \tilde f_{kb}`.
-            let sigma = blocks.as_ref().map(|(f_oo, f_ov, f_vo, f_vv, e0)| {
-                let s0 = r0.mapv(|z| *e0 * z) + traced(&r1, f_ov);
-                let mut s1 = Array3::from_shape_fn((o, nb, v), |(i, n, a)| f_vo[(a, i)] * r0[n])
-                    + r1.mapv(|z| z * *e0)
-                    + right(&r1, f_vv)
-                    - left(f_oo, &r1);
+            // Apply the Slater-Condon rules of `elements::orthogonal` to whole batches.
+            // `\bar\sigma^n_0 = \bar e_0 \bar C^n_0 + \sum_{kc} \bar f_{kc} \bar C_{knc}`,
+            // `\bar\sigma_{ina} = \bar f_{ai} \bar C^n_0 + \bar e_0 \bar C_{ina}
+            //  + \sum_c \bar f_{ac} \bar C_{inc} - \sum_k \bar f_{ki} \bar C_{kna}
+            //  + [n=0] \sum_{kc} \bar f_{kc} \bar C_{ikac}`, with the last term from pass A
+            // as `\sum_{b} Q_{ab} \sum_{kc} (C')_{ikbc} (\bar f_{ov}Q)_{kc}`.
+            let bar_sigma =
+                blocks
+                    .as_ref()
+                    .map(|(bar_f_oo, bar_f_ov, bar_f_vo, bar_f_vv, bar_e0)| {
+                        let bar_sigma0 = bar_c0.mapv(|z| *bar_e0 * z) + traced(&bar_c1, bar_f_ov);
+                        let mut bar_sigma1 = Array3::from_shape_fn((o, nb, v), |(i, n, a)| {
+                            bar_f_vo[(a, i)] * bar_c0[n]
+                        }) + bar_c1.mapv(|z| z * *bar_e0)
+                            + right(&bar_c1, bar_f_vv)
+                            - left(bar_f_oo, &bar_c1);
 
-                if let Some(zy) = &contracted {
-                    let y = zy.slice(s![.., o..]).t().dot(&q.t());
-                    s1.index_axis_mut(Axis(1), 0).scaled_add(one, &y);
-                }
+                        if let Some(zy) = &contracted {
+                            let y = zy.slice(s![.., o..]).t().dot(&q.t());
+                            bar_sigma1.index_axis_mut(Axis(1), 0).scaled_add(one, &y);
+                        }
 
-                (s0, s1)
-            });
+                        (bar_sigma0, bar_sigma1)
+                    });
 
-            // Bra: raise the rank through `\beta`, for `F c` from `\sigma` and for `S c` from `r`,
-            // `w^n_0 = s^n_0` and `w_{ina} = s_{ina} + \beta_{ai} s^n_0`, weighted by the point's
-            // Lagrange weight.
+            // Back-transform the bra and include `{}^{xw}S` in the interpolation weight.
+            // `{}^{xw}\sigma_i^a = {}^{xw}S (\bar\sigma_i^a + \beta_{ai}\bar\sigma_0)`.
+            // Use the same transformation with `\bar C` for the overlap.
             let scale = <R as From<T>>::from(point.scale);
             let raise = |out: &mut StringAmplitudes<R>, x0: &Array1<R>, x1: &Array3<R>| {
                 out.c0.scaled_add(scale, x0);
@@ -914,29 +875,29 @@ impl<T: NOCIScalar> ContractionPoint<T> {
                     .for_each(|(i, n, a), c, &x| *c += scale * (x + beta[(a, i)] * x0[n]));
             };
 
-            if let Some((s0, s1)) = &sigma {
-                raise(&mut sf, s0, s1);
+            if let Some((bar_sigma0, bar_sigma1)) = &bar_sigma {
+                raise(&mut sf, bar_sigma0, bar_sigma1);
             }
-            raise(&mut ss, &r0, &r1);
+            raise(&mut ss, &bar_c0, &bar_c1);
 
             if doubles.is_empty() {
                 continue;
             }
 
-            // Pass B, one hole pair `ij` at a time: `r_{ij} = Q t_{ij} Q^T`, and for `F c`
-            // `\sigma_{ij} = Q m_{ij} Q^T + V - V^T + P(ij)P(ab) r_{ia} f_{bj}` with
-            // `V = r_{ij} f_{vv}^T`. Each tile is raised,
+            // Pass B, one hole pair `ij` at a time: `\bar C_{ij} = Q (C')_{ij} Q^T`, and for `F C`
+            // `\bar\sigma_{ij} = Q m_{ij} Q^T + V - V^T + P(ij)P(ab) \bar C_{ia} \bar f_{bj}` with
+            // `V = \bar C_{ij} \bar f_{vv}^T`. Each tile is raised,
             // `w_{ijab} = x_{ijab} + P(ij)P(ab) x_{ia}\beta_{bj}
             //  + x_0 (\beta_{ai}\beta_{bj} - \beta_{aj}\beta_{bi})`,
             // and read at the target strings with holes `ij`.
-            let r1 = r1.index_axis(Axis(1), 0);
-            let s01 = sigma
+            let bar_c1 = bar_c1.index_axis(Axis(1), 0);
+            let bar_sigma01 = bar_sigma
                 .as_ref()
-                .map(|(s0, s1)| (s0[0], s1.index_axis(Axis(1), 0)));
+                .map(|(bar_sigma0, bar_sigma1)| (bar_sigma0[0], bar_sigma1.index_axis(Axis(1), 0)));
 
             // Tiles reused for every pair.
             let mut half_tile = Array2::from_elem((v, v), zero);
-            let mut r = Array2::from_elem((v, v), zero);
+            let mut bar_c2 = Array2::from_elem((v, v), zero);
             let mut qm = Array2::from_elem((v, v), zero);
             let mut vv = Array2::from_elem((v, v), zero);
             for (p, group) in doubles.iter().enumerate() {
@@ -947,29 +908,32 @@ impl<T: NOCIScalar> ContractionPoint<T> {
                 let (i, j) = pairs[p];
 
                 // The tiles, zero when the ket has no doubles.
-                if let Some(t2) = &t2 {
-                    let tp = t2.slice(s![.., .., p]);
+                if let Some(c2_prime) = &c2_prime {
+                    let tp = c2_prime.slice(s![.., .., p]);
                     general_mat_mul(one, &q, &tp, zero, &mut half_tile);
-                    general_mat_mul(one, &half_tile, &q.t(), zero, &mut r);
+                    general_mat_mul(one, &half_tile, &q.t(), zero, &mut bar_c2);
                 }
-                if let (Some(m2), Some((_, _, _, f_vv, _))) = (&m2, &blocks) {
+                if let (Some(m2), Some((_, _, _, bar_f_vv, _))) = (&m2, &blocks) {
                     let mp = m2.slice(s![.., .., p]);
                     general_mat_mul(one, &q, &mp, zero, &mut half_tile);
                     general_mat_mul(one, &half_tile, &q.t(), zero, &mut qm);
-                    general_mat_mul(one, &r, &f_vv.t(), zero, &mut vv);
+                    general_mat_mul(one, &bar_c2, &bar_f_vv.t(), zero, &mut vv);
                 }
 
                 // Raised tiles at the target strings.
                 for &(k, a, b) in group {
                     let pair = beta[(a, i)] * beta[(b, j)] - beta[(a, j)] * beta[(b, i)];
-                    let ws = r[(a, b)] + outer(r1, &beta, (i, j), (a, b)) + r0[0] * pair;
+                    let ws =
+                        bar_c2[(a, b)] + outer(bar_c1, &beta, (i, j), (a, b)) + bar_c0[0] * pair;
                     ss.d2[k] += scale * ws;
 
-                    if let (Some((s0, s1)), Some((_, _, f_vo, _, _))) = (&s01, &blocks) {
+                    if let (Some((bar_sigma0, bar_sigma1)), Some((_, _, bar_f_vo, _, _))) =
+                        (&bar_sigma01, &blocks)
+                    {
                         let wf = qm[(a, b)] + vv[(a, b)] - vv[(b, a)]
-                            + outer(r1, f_vo, (i, j), (a, b))
-                            + outer(s1.view(), &beta, (i, j), (a, b))
-                            + *s0 * pair;
+                            + outer(bar_c1, bar_f_vo, (i, j), (a, b))
+                            + outer(bar_sigma1.view(), &beta, (i, j), (a, b))
+                            + *bar_sigma0 * pair;
                         sf.d2[k] += scale * wf;
                     }
                 }
@@ -1044,6 +1008,94 @@ impl<R: NOCIScalar> StringAmplitudes<R> {
         }
 
         out
+    }
+
+    /// Transform the occupied indices of `C_{ij}^{ab}` successively,
+    /// `(C')_{kl}^{ab} = \sum_j G_{jl} \sum_i G_{ik} C_{ij}^{ab}`.
+    /// For a one-body product also form the occupied contribution to `\bar\sigma`
+    /// before transforming either virtual index.
+    /// # Arguments:
+    /// - `self`: Ket amplitudes with the occupied pairs packed in the last dimension.
+    /// - `pairs`: Occupied indices `i < j` in packed order.
+    /// - `g`: Inverse occupied overlap `G = ({}^{xw}S_{oo})^{-1}`.
+    /// - `fock`: The block `\bar f_{oo}` and its trace `\bar e_0`, absent for overlap products.
+    /// # Returns
+    /// - The transformed doubles and optional one-body contribution, both indexed by
+    ///   `[a, b, p]` with `p = j(j-1)/2 + i`. Both are absent if the ket has no doubles.
+    fn occupied_doubles(
+        &self,
+        pairs: &[(usize, usize)],
+        g: &Array2<R>,
+        fock: Option<(&Array2<R>, R)>,
+    ) -> (Option<Array3<R>>, Option<Array3<R>>) {
+        let Some(c2) = &self.c2 else {
+            return (None, None);
+        };
+        let (o, v) = (g.nrows(), c2.dim().0);
+        if pairs.is_empty() || v < 2 {
+            return (None, None);
+        }
+
+        // Only `a < b` is independent. Keep the virtual pair between the two occupied
+        // indices so each contraction can flatten the other two axes into one.
+        let virtuals = (0..v)
+            .flat_map(|a| (a + 1..v).map(move |b| (a, b)))
+            .collect::<Vec<_>>();
+        let mut c2_prime = Array3::<R>::zeros(c2.raw_dim());
+        let mut m2 = fock.map(|_| Array3::<R>::zeros(c2.raw_dim()));
+        let (one, zero) = (R::one(), R::from_real(0.0));
+
+        for block in virtuals.chunks((OCCBLOCK / (o * o)).max(1)) {
+            let n = block.len();
+            let mut c = Array3::<R>::zeros((o, n, o));
+            for (u, &(a, b)) in block.iter().enumerate() {
+                for (p, &(i, j)) in pairs.iter().enumerate() {
+                    let value = c2[(a, b, p)];
+                    c[(i, u, j)] = value;
+                    c[(j, u, i)] = -value;
+                }
+            }
+
+            // `(C')^{ab} = G^T C^{ab} G`. Both transposes below are ordinary
+            // transposes, including for complex orbitals.
+            let mut work = g.t().dot(&c.view().into_shape((o, n * o)).unwrap());
+            general_mat_mul(
+                one,
+                &work.view().into_shape((o * n, o)).unwrap(),
+                g,
+                zero,
+                &mut c.view_mut().into_shape((o * n, o)).unwrap(),
+            );
+
+            // Reuse the first product for `W_{ij}^{ab} = \sum_k \bar f_{ki} (C')_{kj}^{ab}`.
+            // Antisymmetry gives the second occupied term as `+W_{ji}^{ab}`.
+            if let Some((bar_f_oo, _)) = fock {
+                general_mat_mul(
+                    one,
+                    &bar_f_oo.t(),
+                    &c.view().into_shape((o, n * o)).unwrap(),
+                    zero,
+                    &mut work,
+                );
+            }
+
+            // Restore `(C')_{ij}^{ba} = -(C')_{ij}^{ab}` for the virtual contractions.
+            let work = work.into_shape((o, n, o)).unwrap();
+            for (u, &(a, b)) in block.iter().enumerate() {
+                for (p, &(i, j)) in pairs.iter().enumerate() {
+                    let value = c[(i, u, j)];
+                    c2_prime[(a, b, p)] = value;
+                    c2_prime[(b, a, p)] = -value;
+                    if let (Some((_, bar_e0)), Some(m)) = (fock, &mut m2) {
+                        let occupied = bar_e0 * value - work[(i, u, j)] + work[(j, u, i)];
+                        m[(a, b, p)] = occupied;
+                        m[(b, a, p)] = -occupied;
+                    }
+                }
+            }
+        }
+
+        (Some(c2_prime), m2)
     }
 
     /// Read the applied amplitude of one target string of one vector in the determinant convention
