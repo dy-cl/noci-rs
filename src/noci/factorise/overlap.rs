@@ -1011,7 +1011,7 @@ impl SpinFactorisation {
                     .iter()
                     .map(|t| (t.local, t.a, t.b))
                     .collect::<Vec<_>>();
-                pair.apply_pair(self, data, sources, &targets, 1.0)
+                pair.apply_pair(self, data, sources, &targets, None)
             })
             .collect::<Vec<_>>();
         for (local, value) in updates.into_iter().flatten() {
@@ -1193,7 +1193,7 @@ impl SpinFactorisation {
                     .iter()
                     .map(|t| (t.local, t.a, t.b))
                     .collect::<Vec<_>>();
-                pair.apply_pair(self, data, &sources, &targets, 1.0)
+                pair.apply_pair(self, data, &sources, &targets, None)
             })
             .collect::<Vec<_>>();
         for (local, value) in updates.into_iter().flatten() {

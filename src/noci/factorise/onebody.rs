@@ -488,7 +488,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// # Arguments:
     /// - `x`: Source vector over actual candidate determinants.
     /// - `data`: Shared NOCI data used by transient blocks.
-    /// - `lambda`: Scalar shift multiplying the overlap operator.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// - `scratch`: Reusable dense contraction buffers in scalar `R`.
     /// - `partition`: Worker index and worker count for first-stage target rows.
     /// # Returns:
@@ -499,7 +499,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         &self,
         x: &Array1<R>,
         data: &NOCIData<'_, T>,
-        lambda: R,
+        lambda: Option<R>,
         scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) -> Array1<R>
@@ -657,7 +657,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Diagonal entries of `F + \lambda S` and `S`, `F_{II} + \lambda S_{II}` and `S_{II}`, from the
     /// diagonals fixed when the operator was built.
     /// # Arguments:
-    /// - `lambda`: Scalar overlap shift in `F + \lambda S`.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// # Returns
     /// - `(Array1<T>, Array1<T>)`: Diagonal of `F + \lambda S` and diagonal of `S`.
     pub(crate) fn one_body_diagonals(
@@ -750,7 +750,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `block`: Cached spin-factorised one-body factors.
     /// - `x`: Source determinant vector.
     /// - `y`: Output determinant vector to accumulate.
-    /// - `lambda`: Scalar overlap shift.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// - `scratch`: Reusable dense contraction buffers in scalar `R`.
     /// - `partition`: Worker index and worker count for target rows.
     /// # Returns
@@ -760,7 +760,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         block: &FactorisedOneBodyBlock<T>,
         x: &[R],
         y: &mut [R],
-        lambda: R,
+        lambda: Option<R>,
         scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) where
@@ -781,7 +781,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// # Arguments:
     /// - `block`: Same-parent orthogonal action data.
     /// - `vectors`: Source determinant vector and output determinant vector to accumulate.
-    /// - `lambda`: Scalar overlap shift.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// - `partition`: Worker index and worker count for target rows.
     /// # Returns
     /// - `()`: Adds this same-parent contribution into `y`.
@@ -789,7 +789,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         &self,
         block: &OrthogonalOneBodyBlock<T>,
         vectors: (&[R], &mut [R]),
-        lambda: R,
+        lambda: Option<R>,
         partition: (usize, usize),
     ) where
         R: NOCIScalar + From<T>,
@@ -815,12 +815,14 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                 for &(source, f, s) in &block.same[block.same_starts[k]..block.same_starts[k + 1]] {
                     let f = <R as From<T>>::from(f);
                     let s = <R as From<T>>::from(s);
-                    value += (f + lambda * s) * x[source];
+                    value += lambda.map_or(s, |l| f + l * s) * x[source];
                 }
 
                 // A one-body operator also connects `\alpha` or `\beta` single excitations.
-                for &(source, f) in &block.singles[block.starts[k]..block.starts[k + 1]] {
-                    value += <R as From<T>>::from(f) * x[source];
+                if lambda.is_some() {
+                    for &(source, f) in &block.singles[block.starts[k]..block.starts[k + 1]] {
+                        value += <R as From<T>>::from(f) * x[source];
+                    }
                 }
 
                 (entry.det, value)
@@ -838,7 +840,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `block`: Cached parent-pair one-body factors.
     /// - `x`: Source determinant vector.
     /// - `y`: Output determinant vector to accumulate.
-    /// - `lambda`: Scalar overlap shift.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// - `scratch`: Reusable dense contraction buffers in scalar `R`.
     /// - `partition`: Worker index and worker count for target alpha rows.
     /// # Returns
@@ -848,7 +850,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         block: &FactorisedOneBodyBlock<T>,
         x: &[R],
         y: &mut [R],
-        lambda: R,
+        lambda: Option<R>,
         scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) where
@@ -884,7 +886,9 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     let xe = x[entry.det];
 
                     if xe != zero {
-                        tf[entry.b] += <R as From<T>>::from(frow[entry.a]) * xe;
+                        if lambda.is_some() {
+                            tf[entry.b] += <R as From<T>>::from(frow[entry.a]) * xe;
+                        }
                         ts[entry.b] += <R as From<T>>::from(srow[entry.a]) * xe;
                     }
                 }
@@ -906,7 +910,10 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                 for b in 0..block.nsb {
                     let s = <R as From<T>>::from(sbrow[b]);
                     let f = <R as From<T>>::from(fbrow[b]);
-                    value += tf[b] * s + ts[b] * (f + lambda * s);
+                    value += match lambda {
+                        Some(l) => tf[b] * s + ts[b] * (f + l * s),
+                        None => ts[b] * s,
+                    };
                 }
 
                 (entry.det, value)
@@ -924,7 +931,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `block`: Cached parent-pair one-body factors.
     /// - `x`: Source determinant vector.
     /// - `y`: Output determinant vector to accumulate.
-    /// - `lambda`: Scalar overlap shift.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// - `scratch`: Reusable dense contraction buffers in scalar `R`.
     /// - `partition`: Worker index and worker count for target beta rows.
     /// # Returns
@@ -934,7 +941,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         block: &FactorisedOneBodyBlock<T>,
         x: &[R],
         y: &mut [R],
-        lambda: R,
+        lambda: Option<R>,
         scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) where
@@ -970,7 +977,9 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     let xe = x[entry.det];
 
                     if xe != zero {
-                        uf[entry.a] += xe * <R as From<T>>::from(frow[entry.b]);
+                        if lambda.is_some() {
+                            uf[entry.a] += xe * <R as From<T>>::from(frow[entry.b]);
+                        }
                         us[entry.a] += xe * <R as From<T>>::from(srow[entry.b]);
                     }
                 }
@@ -992,7 +1001,10 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                 for a in 0..block.nsa {
                     let s = <R as From<T>>::from(sarow[a]);
                     let f = <R as From<T>>::from(farow[a]);
-                    value += s * uf[a] + (f + lambda * s) * us[a];
+                    value += match lambda {
+                        Some(l) => s * uf[a] + (f + l * s) * us[a],
+                        None => s * us[a],
+                    };
                 }
 
                 (entry.det, value)
@@ -1012,7 +1024,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `block`: Nonpersistent parent-pair metadata.
     /// - `vectors`: Source determinant vector and output determinant vector to accumulate.
     /// - `data`: Shared NOCI data containing Wick intermediates.
-    /// - `lambda`: Scalar overlap shift.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// - `scratch`: Reusable dense first-stage contraction buffers in scalar `R`.
     /// - `partition`: Worker index and worker count for target alpha rows.
     /// # Returns
@@ -1022,7 +1034,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         block: &TransientOneBodyBlock,
         vectors: (&[R], &mut [R]),
         data: &NOCIData<'_, T>,
-        lambda: R,
+        lambda: Option<R>,
         scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) where
@@ -1103,7 +1115,9 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                         let xe = x[entry.det];
 
                         if xe != zero {
-                            tf[entry.b] += <R as From<T>>::from(frow[entry.a]) * xe;
+                            if lambda.is_some() {
+                                tf[entry.b] += <R as From<T>>::from(frow[entry.a]) * xe;
+                            }
                             ts[entry.b] += <R as From<T>>::from(srow[entry.a]) * xe;
                         }
                     }
@@ -1156,7 +1170,10 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                             for b in 0..nsb {
                                 let s = <R as From<T>>::from(srow[b]);
                                 let f = <R as From<T>>::from(frow[b]);
-                                value += tf[b] * s + ts[b] * (f + lambda * s);
+                                value += match lambda {
+                                    Some(l) => tf[b] * s + ts[b] * (f + l * s),
+                                    None => ts[b] * s,
+                                };
                             }
 
                             Some((det, value))
@@ -1181,7 +1198,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// - `block`: Nonpersistent parent-pair metadata.
     /// - `vectors`: Source determinant vector and output determinant vector to accumulate.
     /// - `data`: Shared NOCI data containing Wick intermediates.
-    /// - `lambda`: Scalar overlap shift.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// - `scratch`: Reusable dense first-stage contraction buffers in scalar `R`.
     /// - `partition`: Worker index and worker count for target beta rows.
     /// # Returns
@@ -1191,7 +1208,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         block: &TransientOneBodyBlock,
         vectors: (&[R], &mut [R]),
         data: &NOCIData<'_, T>,
-        lambda: R,
+        lambda: Option<R>,
         scratch: &mut OneBodyScratch<T, R>,
         partition: (usize, usize),
     ) where
@@ -1270,7 +1287,9 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                         let xe = x[entry.det];
 
                         if xe != zero {
-                            uf[entry.a] += xe * <R as From<T>>::from(frow[entry.b]);
+                            if lambda.is_some() {
+                                uf[entry.a] += xe * <R as From<T>>::from(frow[entry.b]);
+                            }
                             us[entry.a] += xe * <R as From<T>>::from(srow[entry.b]);
                         }
                     }
@@ -1322,7 +1341,10 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                             for a in 0..nsa {
                                 let s = <R as From<T>>::from(srow[a]);
                                 let f = <R as From<T>>::from(frow[a]);
-                                value += s * uf[a] + (f + lambda * s) * us[a];
+                                value += match lambda {
+                                    Some(l) => s * uf[a] + (f + l * s) * us[a],
+                                    None => s * us[a],
+                                };
                             }
 
                             Some((det, value))

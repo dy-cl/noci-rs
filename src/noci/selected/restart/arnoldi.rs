@@ -12,7 +12,7 @@ use num_complex::Complex64;
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::input::SNOCIOptions;
+use crate::input::{SNOCIOptions, SNOCIPreconditioner};
 use crate::maths::gmres::{ArnoldiCycle, RestartSpace, interval};
 
 /// A live cycle is read only after its operator, preconditioner and Krylov space exist.
@@ -70,6 +70,12 @@ where
                 .new_dataset_builder()
                 .with_data(opts.preconditioner.as_str().as_bytes())
                 .create("preconditioner")?;
+            if matches!(opts.preconditioner, SNOCIPreconditioner::WallChebyshev) {
+                group
+                    .new_dataset_builder()
+                    .with_data(&[opts.chebyshev_order as u64])
+                    .create("chebyshev_order")?;
+            }
             group
                 .new_dataset_builder()
                 .with_data(&h)
@@ -149,6 +155,22 @@ impl Pending {
         } else {
             0
         };
+        let same = group.dataset("preconditioner")?.read_raw::<u8>()?
+            == opts.preconditioner.as_str().as_bytes()
+            && (!matches!(opts.preconditioner, SNOCIPreconditioner::WallChebyshev)
+                || group.dataset("chebyshev_order")?.read_raw::<u64>()?
+                    == [opts.chebyshev_order as u64]);
+        if !same {
+            // At a cycle boundary only the deflation directions depend on the old right
+            // preconditioner. Discard them and start from the saved amplitudes.
+            if k > 0 && k == retained && total < opts.gmres.max_iter {
+                return Ok(None);
+            }
+            return Err(
+                "An interrupted GMRES cycle requires the same preconditioner and Chebyshev order"
+                    .into(),
+            );
+        }
         if k == 0
             || k - retained > total
             || k > opts.gmres.restart
@@ -156,11 +178,6 @@ impl Pending {
             || total >= opts.gmres.max_iter
         {
             return Err(format!("Saved {k} Arnoldi steps at iteration {total}. Set gmres.restart >= {k} and gmres.max_iter > {total}").into());
-        }
-        if group.dataset("preconditioner")?.read_raw::<u8>()?
-            != opts.preconditioner.as_str().as_bytes()
-        {
-            return Err("An interrupted GMRES cycle requires the same preconditioner".into());
         }
         Ok(Some(Self {
             k,

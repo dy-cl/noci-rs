@@ -725,7 +725,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `self`: Device operator.
     /// - `wicks`: Wick intermediates on the GPU, needed by transient pairs.
     /// - `x`: Source determinant vector on the GPU.
-    /// - `lambda`: Overlap shift `\lambda`.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// - `scratch`: Work buffers.
     /// - `partition`: Worker index and worker count for target rows.
     /// # Returns:
@@ -735,7 +735,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         &self,
         wicks: Option<&DeviceWicks<T>>,
         x: &CudaSlice<R::Device>,
-        lambda: R,
+        lambda: Option<R>,
         scratch: &mut DeviceOneBodyScratch<T, R>,
         partition: (usize, usize),
     ) -> Result<CudaSlice<R::Device>, DriverError> {
@@ -769,6 +769,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                         &block.layout,
                         (&block.f1, &block.s1),
                         x,
+                        lambda.is_none(),
                         0..block.layout.n_t1,
                         scratch,
                         self.factor_partition,
@@ -932,12 +933,14 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         layout: &DeviceOneBodyLayout,
         factors: (&CudaSlice<T::Device>, &CudaSlice<T::Device>),
         x: &CudaSlice<R::Device>,
+        overlap_only: bool,
         rows: Range<u64>,
         scratch: &mut DeviceOneBodyScratch<T, R>,
         partition: (usize, usize),
     ) -> Result<(), DriverError> {
         let (worker, nworker) = (partition.0 as u64, partition.1 as u64);
         let count = rows.end - rows.start;
+        let overlap_only = i32::from(overlap_only);
         let mut launch = self.device.stream.launch_builder(&kernels.first);
         launch.arg(factors.0).arg(factors.1).arg(&layout.n_s1);
         launch
@@ -946,7 +949,10 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             .arg(&layout.sources);
         launch.arg(x).arg(&rows.start).arg(&count).arg(&layout.n_s2);
         launch.arg(&worker).arg(&nworker);
-        launch.arg(&mut scratch.first_f).arg(&mut scratch.first_s);
+        launch
+            .arg(&overlap_only)
+            .arg(&mut scratch.first_f)
+            .arg(&mut scratch.first_s);
         unsafe { launch.launch(threads((count * layout.n_s2) as usize)) }?;
         Ok(())
     }
@@ -961,7 +967,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         layout: &DeviceOneBodyLayout,
         factors: (&CudaSlice<T::Device>, &CudaSlice<T::Device>),
         y: &mut CudaSlice<R::Device>,
-        lambda: R,
+        lambda: Option<R>,
         row_start: u64,
         targets: Range<usize>,
         scratch: &DeviceOneBodyScratch<T, R>,
@@ -972,7 +978,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         let indices = layout.targets.slice(targets.clone());
         let t1 = layout.t1.slice(targets.clone());
         let t2 = layout.t2.slice(targets);
-        let lambda = lambda.to_device();
+        let overlap_only = i32::from(lambda.is_none());
+        let lambda = lambda.unwrap_or_else(|| R::from_real(0.)).to_device();
         let mut launch = self.device.stream.launch_builder(&kernels.second);
         launch.arg(&scratch.first_f).arg(&scratch.first_s);
         launch.arg(factors.0).arg(factors.1).arg(&layout.n_s2);
@@ -982,7 +989,12 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             .arg(&t2)
             .arg(&row_start)
             .arg(&count);
-        launch.arg(&worker).arg(&nworker).arg(&lambda).arg(y);
+        launch
+            .arg(&worker)
+            .arg(&nworker)
+            .arg(&overlap_only)
+            .arg(&lambda)
+            .arg(y);
         unsafe { launch.launch(threads((WARP * count) as usize)) }?;
         Ok(())
     }
@@ -997,7 +1009,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         wicks: &DeviceWicks<T>,
         rows: &mut DeviceTransientRows<T>,
         vectors: (&CudaSlice<R::Device>, &mut CudaSlice<R::Device>),
-        lambda: R,
+        lambda: Option<R>,
         scratch: &mut DeviceOneBodyScratch<T, R>,
         partition: (usize, usize),
     ) -> Result<(), DriverError> {
@@ -1049,6 +1061,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                         layout,
                         factors,
                         vectors.0,
+                        lambda.is_none(),
                         row_start..end as u64,
                         scratch,
                         partition,
@@ -1072,7 +1085,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `kernels`: Kernels of the Krylov scalar.
     /// - `block`: Same-parent orthogonal pair.
     /// - `vectors`: Source vector `x` and the product `y` being accumulated.
-    /// - `lambda`: Overlap shift `\lambda`.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// - `partition`: Worker index and worker count for target alpha rows.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds this pair's contribution into `y`.
@@ -1081,12 +1094,13 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         kernels: &DeviceOneBodyKernels,
         block: &DeviceOrthogonalOneBodyBlock<T>,
         vectors: (&CudaSlice<R::Device>, &mut CudaSlice<R::Device>),
-        lambda: R,
+        lambda: Option<R>,
         partition: (usize, usize),
     ) -> Result<(), DriverError> {
         let (x, y) = vectors;
         let (worker, nworker) = (partition.0 as u64, partition.1 as u64);
-        let lambda = lambda.to_device();
+        let overlap_only = i32::from(lambda.is_none());
+        let lambda = lambda.unwrap_or_else(|| R::from_real(0.)).to_device();
 
         let stream = &self.device.stream;
 
@@ -1105,7 +1119,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             .arg(&block.alphas)
             .arg(&block.ntarget);
         launch.arg(&worker).arg(&nworker).arg(x);
-        launch.arg(&lambda).arg(y);
+        launch.arg(&overlap_only).arg(&lambda).arg(y);
         let items = block.ntarget as usize;
         unsafe { launch.launch(threads(items)) }?;
 

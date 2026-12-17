@@ -624,7 +624,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
     /// targets of a source are independent. Keep the host order between sources.
     /// # Arguments:
     /// - `kernels`, `stream`: Operations for this chemistry and Krylov scalar pairing.
-    /// - `vectors`, `lambda`: Accumulate `(F + lambda S) x` into the output.
+    /// - `vectors`, `lambda`: Accumulate `(F + \lambda S) x` or `S x` for `None`.
     /// - `scratch`: Reusable workspace for this operator.
     /// - `block`: One ordinary parent block or all the generator pairs on this rank.
     /// # Returns:
@@ -634,7 +634,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
         kernels: &DeviceContractedKernels,
         stream: &Arc<CudaStream>,
         vectors: (&CudaSlice<R::Device>, &mut CudaSlice<R::Device>),
-        lambda: R,
+        lambda: Option<R>,
         scratch: &mut DeviceContractedScratch<T>,
         block: Option<usize>,
     ) -> Result<(), DriverError> {
@@ -715,7 +715,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
         stream: &Arc<CudaStream>,
         batch: &DeviceContractionBatch,
         y: &mut CudaSlice<R::Device>,
-        scalars: (R, R),
+        scalars: (Option<R>, R),
         scratch: &mut DeviceContractedScratch<T>,
     ) -> Result<(), DriverError> {
         let pairs = self.pairs.slice(batch.pairs.clone());
@@ -723,6 +723,8 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
         let [a, b] = batch.spins;
         let nc = batch.source.columns;
         let [na, nb] = batch.rows;
+        let (lambda, phase) = scalars;
+        let fock = lambda.is_some();
         let src = &scratch.source;
         let mut apply = |s: DeviceContractionSpin,
                          input: &CudaSlice<T::Device>,
@@ -741,15 +743,15 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                 &mut scratch.point,
             )
         };
-        apply(a, &src.column, &mut scratch.primary[0], true, true, true)?;
-        apply(b, &src.row, &mut scratch.primary[1], true, true, true)?;
+        apply(a, &src.column, &mut scratch.primary[0], fock, true, true)?;
+        apply(b, &src.row, &mut scratch.primary[1], fock, true, true)?;
         if nc != 0 {
             let spins = [a, b].map(|s| DeviceContractionSpin { nb: nc, ns: 0, ..s });
             apply(
                 spins[0],
                 &src.ca,
                 &mut scratch.columns[0],
-                true,
+                fock,
                 false,
                 true,
             )?;
@@ -757,7 +759,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                 spins[1],
                 &src.cb,
                 &mut scratch.columns[1],
-                true,
+                fock,
                 false,
                 true,
             )?;
@@ -785,11 +787,15 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                     .launch(grid((a.o * a.v).max(nc) as usize, count))?;
             }
             for (k, s) in [a, a, b, b].into_iter().enumerate() {
+                // Only the rows weighted by S contribute to a metric product.
+                if !fock && (k == 1 || k == 2) {
+                    continue;
+                }
                 apply(
                     s,
                     &scratch.weights[k],
                     &mut scratch.weighted[k],
-                    k == 0 || k == 3,
+                    fock && (k == 0 || k == 3),
                     false,
                     false,
                 )?;
@@ -819,6 +825,9 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                 for (left, right, beta, out) in
                     [(xf, bs, zero, 0), (xs, bf, one, 0), (xs, bs, zero, 1)]
                 {
+                    if !fock && out == 0 {
+                        continue;
+                    }
                     kernels.blas.gemm(
                         (true, false),
                         (na, nb, n),
@@ -832,7 +841,6 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
             }
         }
         let [ws, wf, uf, us] = &scratch.weighted;
-        let (lambda, phase) = scalars;
         unsafe {
             stream
                 .launch_builder(&kernels.targets)
@@ -853,7 +861,8 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                 .arg(&(na as u64))
                 .arg(&(nb as u64))
                 .arg(&nc)
-                .arg(&lambda.to_device())
+                .arg(&i32::from(!fock))
+                .arg(&lambda.unwrap_or_else(|| R::from_real(0.)).to_device())
                 .arg(&phase.to_device())
                 .arg(y)
                 .launch(grid(batch.targets, count))?;
@@ -867,6 +876,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
     /// - `kernels`, `stream`: Device operations and execution stream.
     /// - `s`, `count`: Spin dimensions and number of targets sharing the ket doubles.
     /// - `c2`: Ket doubles in packed occupied order `[p, a, b]`.
+    /// - `fock`: Whether the occupied Fock contribution is needed.
     /// - `w`: Spin points, reusable workspace and outputs `(C')_{ij}^{ab}` and
     ///   the occupied contribution to `\bar\sigma_{ij}^{ab}`.
     /// # Errors
@@ -877,6 +887,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
         s: DeviceContractionSpin,
         count: usize,
         c2: &CudaView<'_, T::Device>,
+        fock: bool,
         w: &mut DeviceContractionPoint<T::Device>,
     ) -> Result<(), DriverError> {
         let (o, v) = (s.o as usize, s.v as usize);
@@ -930,15 +941,17 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
 
             // `W^{ab} = \bar f_{oo}^T (C')^{ab}` gives both occupied terms
             // `-W_{ij}^{ab} + W_{ji}^{ab}` by antisymmetry.
-            kernels.blas.gemm(
-                (true, false),
-                (o, cols, o),
-                (o, cols, cols),
-                (&bar_f_oo, &*c),
-                scalars,
-                (count, [point, width, width]),
-                &mut *work,
-            );
+            if fock {
+                kernels.blas.gemm(
+                    (true, false),
+                    (o, cols, o),
+                    (o, cols, cols),
+                    (&bar_f_oo, &*c),
+                    scalars,
+                    (count, [point, width, width]),
+                    &mut *work,
+                );
+            }
             unsafe {
                 stream
                     .launch_builder(&kernels.pack)
@@ -948,6 +961,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                     .arg(&s)
                     .arg(&(first as u64))
                     .arg(&(n as u64))
+                    .arg(&(fock as i32))
                     .arg(&mut w.c2_prime)
                     .arg(&mut w.m2)
                     .launch(grid(pairs * n, count))?;
@@ -1016,13 +1030,14 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
             );
             if doubles {
                 let c2 = input.slice(ov + 1..);
-                Self::occupied_doubles_device(kernels, stream, s, count, &c2, w)?;
+                Self::occupied_doubles_device(kernels, stream, s, count, &c2, fock, w)?;
                 unsafe {
                     stream
                         .launch_builder(&kernels.lowered)
                         .arg(&s)
                         .arg(&w.data)
                         .arg(&w.c2_prime)
+                        .arg(&(fock as i32))
                         .arg(&mut w.zy)
                         .launch(grid(ov, count))?;
                 }
@@ -1110,7 +1125,8 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                 continue;
             }
             if doubles {
-                for (x, dest) in [(&w.c2_prime, &mut w.bar_c2), (&w.m2, &mut w.qm)] {
+                let products = [(&w.c2_prime, &mut w.bar_c2), (&w.m2, &mut w.qm)];
+                for (x, dest) in products.into_iter().take(1 + usize::from(fock)) {
                     unsafe {
                         stream
                             .launch_builder(&kernels.virtuals)
@@ -1130,15 +1146,17 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                         dest,
                     );
                 }
-                blas.gemm(
-                    (false, true),
-                    (p * v, v, v),
-                    (v, v, v),
-                    (&w.bar_c2, &f_vv),
-                    scalars,
-                    (count, [tile, point, tile]),
-                    &mut w.vv2,
-                );
+                if fock {
+                    blas.gemm(
+                        (false, true),
+                        (p * v, v, v),
+                        (v, v, v),
+                        (&w.bar_c2, &f_vv),
+                        scalars,
+                        (count, [tile, point, tile]),
+                        &mut w.vv2,
+                    );
+                }
             }
             unsafe {
                 stream

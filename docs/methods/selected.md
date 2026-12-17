@@ -66,13 +66,15 @@ E_\text{PT2}^{(k)} = \sum_{xI\in\mathcal S_N^{(k)}}a_{xI}^{(k)*}\,{}^{xI}V^{(k)}
 $$
 
 The zeroth-order operator is not diagonal in a nonorthogonal candidate space, so the amplitude
-equation is solved iteratively by restarted GMRES {cite}`saad1986`. Two preconditioners are
-available:
+equation is solved iteratively by restarted GMRES {cite}`saad1986`. The right preconditioner is fixed throughout each solve. The choices are
 
-- `diag` uses the diagonal of ${}^{xJ,wI}M^{(k)} = {}^{xJ,wI}F^{(k)} - E_0^{(k)}\,{}^{xJ,wI}S^{(k)}$.
+- `none` leaves the system unchanged.
+- `diag` uses the inverse diagonal of the projected operator including the imaginary shift.
 - `woodbury` adds a low-rank correction to the diagonal through the Woodbury identity
   {cite}`woodbury1950`, capturing the projection against $|\Psi^{(k)}\rangle$ that the diagonal
   misses.
+- `wall-chebyshev` combines a Fock-scaled Woodbury inverse with a polynomial approximation
+  to the inverse of the projected overlap.
 
 When all $P$ MPI ranks use the GPU operator and there are $N\geq P$ candidates,
 each rank stores at most $\lceil N/P\rceil$ rows of each Arnoldi vector. With one
@@ -92,6 +94,52 @@ state is fixed only up to a phase, which carries into both $\mathbf V^{(k)}$ and
 $\mathbf a^{(k)}$, so the previous amplitudes are rescaled by the phase of
 $\langle \mathbf V^{(k)}_{\text{prev}}, \mathbf V^{(k)}\rangle$. The solution is unchanged to
 within the GMRES tolerance.
+
+### Wall-Chebyshev preconditioning
+
+Let $S$ be the candidate overlap, $s_d=\langle d|\Psi^{(k)}\rangle$ for the normalised
+reference state and $Q=S-ss^\dagger$. For a candidate $d$ in its parent frame, define
+
+$$
+D_d=F_{dd}-E_0 S_{dd}+i\epsilon S_{dd},\qquad
+v_d=\sum_{\sigma}\sum_{i\in\mathrm{occ}_\sigma(d)}
+    \sum_{a\in\mathrm{virt}_\sigma(d)} |f^\sigma_{ai}|^2 .
+$$
+
+Acting on $d$ with the one-body Fock operator gives the diagonal term and all singles
+from $d$. These determinants are mutually orthogonal within the parent frame. Consequently
+$v_d$ is the Fock variance, including substitutions outside the candidate space. Replace
+$D_d$ by a number of the same phase with magnitude $\sqrt{|D_d|^2+v_d}$, using positive
+real phase at zero. Combining this diagonal with the original rank-two projection
+correction gives the Fock-scaled Woodbury inverse $B_F$.
+
+If there are $L$ parent frames, each frame contributes a projector onto an orthonormal
+subset of determinants. The sum of those projectors is bounded by $L I$ and has the same
+nonzero eigenvalues as $S$. Projection can only reduce the norm, so $0\le Q\le L I$.
+The right preconditioner is $B=p_{m-1}(Q)B_F$, where
+
+$$
+1-q p_{m-1}(q)=g_m(q)=\frac{W_m(1-2q/L)}{2m+1}.
+$$
+
+Here $W_m$ is the Chebyshev polynomial of the fourth kind. The wall-Chebyshev
+projector used in projector CI and quantum Monte Carlo {cite}`zhang2016pci,zhao2024wall`
+is the **residual polynomial** $g_m$ of the auxiliary problem $Qy=b$. For
+$b=B_F x$, the update $y=p_{m-1}(Q)b$ leaves residual $g_m(Q)b$. At $q=0$ the
+inverse polynomial has the finite value $p_{m-1}(0)=2m(m+1)/(3L)$.
+
+Starting with $y_0=z_0=0$, the fourth-kind recurrence {cite}`lottes2023` gives
+
+$$
+z_j=\frac{2j-3}{2j+1}z_{j-1}
+    +\frac{8j-4}{(2j+1)L}(b-Qy_{j-1}),\qquad
+y_j=y_{j-1}+z_j,\qquad j=1,\ldots,m.
+$$
+
+The first update only scales $b$, leaving $m-1$ projected overlap products. CPU and GPU
+use the same recurrence. The spectral bound applies to $Q$ alone. The shifted amplitude
+equation, true residual test and energy expression are unchanged. Whether fewer GMRES
+steps offset the extra products depends on the system.
 
 ### One-body products
 

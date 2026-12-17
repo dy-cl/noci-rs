@@ -149,11 +149,12 @@ extern "C" __global__ void expand_occupied_doubles(
 /// @param s Spin dimensions of the batch.
 /// @param first First virtual pair in the block.
 /// @param n Number of virtual pairs in the block.
+/// @param fock Whether to form the occupied Fock contribution.
 /// @param c2_prime Transformed doubles in packed occupied order.
 /// @param m2 Occupied Fock contribution.
 extern "C" __global__ void pack_occupied_doubles(
     const T *prime, const T *work, const T *points, DeviceContractionSpin s,
-    Index first, Index n,
+    Index first, Index n, int fock,
     T *c2_prime, T *m2
 ) {
     const Index k = item(), pairs = s.holes(), o = s.o, v = s.v;
@@ -171,17 +172,19 @@ extern "C" __global__ void pack_occupied_doubles(
     const T value = prime[ij];
     c2_prime[offset + a * v + b] = value;
     c2_prime[offset + b * v + a] = -value;
-    const T occupied = e0 * value - work[ij] + work[ji];
-    m2[offset + a * v + b] = occupied;
-    m2[offset + b * v + a] = -occupied;
+    if (fock) {
+        const T occupied = e0 * value - work[ij] + work[ji];
+        m2[offset + a * v + b] = occupied;
+        m2[offset + b * v + a] = -occupied;
+    }
 
     // Pair `(0,b)` owns diagonal `(b,b)` and `(0,1)` also owns `(0,0)`.
     if (a == 0) {
         c2_prime[offset + b * v + b] = T(0.0);
-        m2[offset + b * v + b] = T(0.0);
+        if (fock) m2[offset + b * v + b] = T(0.0);
         if (b == 1) {
             c2_prime[offset] = T(0.0);
-            m2[offset] = T(0.0);
+            if (fock) m2[offset] = T(0.0);
         }
     }
 }
@@ -189,7 +192,7 @@ extern "C" __global__ void pack_occupied_doubles(
 /// Contract C'_{ijab} against alpha and bar_f_ov Q. For a given i, only
 /// occupied pairs containing i contribute. Visit them in packed order.
 extern "C" __global__ void contraction_lowered(
-    DeviceContractionSpin s, const T *points, const T *prime, T *zy
+    DeviceContractionSpin s, const T *points, const T *prime, int fock, T *zy
 ) {
     const Index k = item(), o = s.o, v = s.v;
     if (k >= o * v) return;
@@ -204,7 +207,7 @@ extern "C" __global__ void contraction_lowered(
             const T c = prime[(p * v + a) * v + b];
             const T w = i < j ? c : -c;
             z = multiply_add(w, point.alpha[j * v + b], z);
-            y = multiply_add(w, point.ovq[j * v + b], y);
+            if (fock) y = multiply_add(w, point.ovq[j * v + b], y);
         }
     }
     zy[(2 * blockIdx.y) * o * v + k] = z;
@@ -389,7 +392,7 @@ extern "C" __global__ void apply_contracted_targets(
     const DeviceContractedPair *pairs, const T *slab, const Index *entries,
     const DeviceStringSlot *slots, DeviceContractionSpin sa, DeviceContractionSpin sb,
     const T *a1, const T *b2, const T *ws, const T *wf, const T *uf, const T *us,
-    const T *yf, const T *ys, Index na, Index nb, Index ncol, R lambda, R phase, R *y
+    const T *yf, const T *ys, Index na, Index nb, Index ncol, int overlap_only, R lambda, R phase, R *y
 ) {
     const Index k = item(), t = blockIdx.y;
     const auto &pair = pairs[t];
@@ -404,6 +407,16 @@ extern "C" __global__ void apply_contracted_targets(
     auto alpha = [&](const T *c, Index field) { return read_string_amplitudes(c,sa,a,i,field); };
     auto beta = [&](const T *c, Index field) { return read_string_amplitudes(c,sb,b,j,field); };
 
+    if (overlap_only) {
+        T s = alpha(a1, 1) * b0[1] + a0[1] * beta(b2, 1);
+        if (ncol) {
+            if (b.rank == 0) s += alpha(ws, 1);
+            else if (a.rank == 0) s += beta(us, 1);
+            else s += ys[(t * na + a.row) * nb + b.row];
+        }
+        y[entry[0]] += phase * s;
+        return;
+    }
     const T fa1 = alpha(a1, 0), sa1 = alpha(a1, 1);
     const T fb2 = beta(b2, 0), sb2 = beta(b2, 1);
     T f = fa1 * b0[1] + sa1 * b0[0] + a0[0] * sb2 + a0[1] * fb2;

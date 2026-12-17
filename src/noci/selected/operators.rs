@@ -8,7 +8,8 @@ mod packed;
 // Restricted function re-exports.
 #[cfg(feature = "gpu")]
 pub(in crate::noci::selected) use device::{
-    apply_factorised_shifted_omega_m_device, apply_factorised_shifted_omega_m_mpi_device,
+    apply_factorised_omega_s_device, apply_factorised_shifted_omega_m_device,
+    apply_factorised_shifted_omega_m_mpi_device,
 };
 
 // Standard library imports.
@@ -20,18 +21,19 @@ use std::path::Path;
 use cudarc::driver::CudaSlice;
 use memmap2::{MmapMut, MmapOptions};
 use mpi::topology::Communicator;
-use ndarray::Array1;
+use ndarray::{Array1, Array2};
 use num_complex::Complex64;
 use rayon::prelude::*;
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::determinant::NOCIIndex;
+use crate::determinant::{NOCIIndex, SpinStringState};
 use crate::elements::calculate_pairs;
 use crate::elements::nonorthogonalwicks::WickScratchSpin;
 use crate::elements::{
     DetPair, Fock, FockData, HamiltonianOverlap, NOCIData, Overlap, PairOperator,
 };
+use crate::maths::gmres::KrylovSpace;
 use crate::mpiutils::all_reduce_array1;
 #[cfg(feature = "gpu")]
 use crate::noci::DeviceNOCIRows;
@@ -615,7 +617,7 @@ where
     let sx = p.s_0a.dot(x);
     let fx = p.f_0a.dot(x);
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
-    let mut y = one_body.apply_one_body(x, op.data, lambda, scratch, (0, 1));
+    let mut y = one_body.apply_one_body(x, op.data, Some(lambda), scratch, (0, 1));
     apply_projection_correction(&mut y, p, sx, fx, R::from_imag(imag_shift));
     y
 }
@@ -656,7 +658,7 @@ where
     let partial = one_body.apply_one_body(
         x,
         op.data,
-        lambda,
+        Some(lambda),
         scratch,
         (world.rank() as usize, world.size() as usize),
     );
@@ -731,9 +733,8 @@ where
 }
 
 /// Apply the projected first-order-space overlap matrix `Q` with the factorised one-body tables.
-/// The tables apply `(F + \lambda S)x` for any scalar `\lambda`, so
-/// `S x = (F + S)x - F x`, and then `Q_{ab} = S_{ab} - S_{a0} S_{0b}`. Each rank applies its
-/// share of the target rows and the partial products are summed over ranks.
+/// Contract only the overlap factors, then remove the zeroth-order component
+/// `Q_{ab} = S_{ab} - S_{a0} S_{0b}`. Each rank contributes its share of the target rows.
 /// # Arguments:
 /// - `op`: Matrix-free projected NOCI-PT2 operator data.
 /// - `p`: Projection contractions represented in Krylov scalar `R`.
@@ -757,10 +758,8 @@ where
 {
     let partition = (world.rank() as usize, world.size() as usize);
 
-    // `S x` as the difference of the one-body products at `\lambda = 1` and `\lambda = 0`.
-    let fsx = one_body.apply_one_body(x, op.data, R::from_real(1.0), scratch, partition);
-    let fx = one_body.apply_one_body(x, op.data, R::from_real(0.0), scratch, partition);
-    let mut y = all_reduce_array1(world, fsx - fx);
+    let partial = one_body.apply_one_body(x, op.data, None, scratch, partition);
+    let mut y = all_reduce_array1(world, partial);
 
     // Remove the component along the zeroth-order state.
     let sx = p.s_0a.dot(x);
@@ -782,7 +781,7 @@ pub(in crate::noci::selected) fn apply_shifted_omega_m<R: NOCIScalar>(
     x: &Array1<R>,
     imag_shift: f64,
     fock: &mut impl FnMut(&Array1<R>) -> Array1<R>,
-    overlap: &mut impl FnMut(&Array1<R>) -> Array1<R>,
+    overlap: impl Fn(&Array1<R>) -> Array1<R>,
 ) -> Array1<R> {
     let mut y = fock(x);
     if imag_shift != 0.0 {
@@ -817,10 +816,110 @@ fn apply_projection_correction<R: NOCIScalar>(
     }
 }
 
+/// Fock variance `v_d = \sum_{\sigma i a} |f^\sigma_{ai}|^2` in each candidate's own frame.
+/// A spin string contributes once for every occupied-to-virtual substitution, including
+/// substitutions outside the candidate set. Reuse it wherever that spin string occurs.
+/// # Arguments:
+/// - `op`: Candidate space and generalised Fock matrices in the original parent frames.
+/// # Returns:
+/// - `Array1<f64>`: Variances in candidate order, independent of the imaginary shift.
+/// # Panics
+/// - If a parent does not have internally orthonormal orbitals.
+pub(in crate::noci::selected) fn fock_variance<T: NOCIScalar>(
+    op: &PT2ProjectedOperator<'_, '_, '_, T>
+) -> Array1<f64> {
+    let variance = |strings: &[SpinStringState], f: &Array2<T>| {
+        strings
+            .par_iter()
+            .map(|string| {
+                let mut v = 0.;
+                for &a in &string.virtuals {
+                    for &i in &string.occupied {
+                        v += f[(a as usize, i as usize)].abs().powi(2);
+                    }
+                }
+                v
+            })
+            .collect::<Vec<_>>()
+    };
+    let frames = op
+        .fock
+        .fock_mocache
+        .iter()
+        .enumerate()
+        .map(|(parent, f)| {
+            assert!(
+                f.orthogonal_slater_condon,
+                "wall-chebyshev requires orthonormal orbitals within each parent"
+            );
+            let strings = op.data.space.parent_spin_strings(parent);
+            (
+                variance(&strings.alpha, &f.fa),
+                variance(&strings.beta, &f.fb),
+            )
+        })
+        .collect::<Vec<_>>();
+    Array1::from_iter(op.candidates.iter().map(|&index| {
+        let d = op.data.space.spin_string_pair(index);
+        let (alpha, beta) = &frames[d.parent];
+        alpha[d.aid.0] + beta[d.bid.0]
+    }))
+}
+
+/// Apply `p_{m-1}(Q) b` using the fourth-kind Chebyshev recurrence (Lottes, Eq. 9).
+/// The wall polynomial is the residual `1 - q p_{m-1}(q) = W_m(1 - 2q/L)/(2m+1)`.
+/// Starting at zero saves the first metric product and avoids division by an eigenvalue.
+/// # Arguments:
+/// - `space`: Host or device vector operations.
+/// - `b`: Result of the Fock-scaled Woodbury inverse.
+/// - `wall`: Order `m` and spectral bound `L`, or `None` to leave `b` unchanged.
+/// - `metric`: Product with the projected overlap `Q` on the same storage.
+/// # Returns:
+/// - `S::Vector`: Right-preconditioned vector.
+/// # References
+/// - J. Lottes, *Numer. Linear Algebra Appl.* **30**, e2518 (2023),
+///   [doi:10.1002/nla.2518](https://doi.org/10.1002/nla.2518).
+/// - Z. Zhao, M.-A. Filip and A. J. W. Thom, *Faraday Discuss.* **254**, 429 (2024),
+///   [doi:10.1039/D4FD00035H](https://doi.org/10.1039/D4FD00035H).
+pub(in crate::noci::selected) fn wall_chebyshev<R, S>(
+    space: &S,
+    b: S::Vector,
+    wall: Option<(usize, f64)>,
+    mut metric: impl FnMut(&S::Vector) -> S::Vector,
+) -> S::Vector
+where
+    R: NOCIScalar,
+    S: KrylovSpace<R>,
+{
+    let Some((order, bound)) = wall else {
+        return b;
+    };
+    let mut y = space.copy(&b);
+    space.scale(R::from_real(4. / (3. * bound)), &mut y);
+    if order == 1 {
+        return y;
+    }
+
+    // `z_j = (2j-3)/(2j+1) z_{j-1} + (8j-4)/((2j+1)L) (b - Q y_{j-1})`.
+    let mut z = space.copy(&y);
+    for j in 2..=order {
+        let j = j as f64;
+        let alpha = R::from_real((2. * j - 3.) / (2. * j + 1.));
+        let beta = R::from_real((8. * j - 4.) / ((2. * j + 1.) * bound));
+        let qy = metric(&y);
+        space.scale(alpha, &mut z);
+        space.scaled_add(beta, &b, &mut z);
+        space.scaled_add(-beta, &qy, &mut z);
+        space.scaled_add(R::from_real(1.), &z, &mut y);
+    }
+    y
+}
+
 /// Build a preconditioner for the projected NOCI-PT2 shifted Fock matrix.
 /// # Arguments:
 /// - `m_diag`: Diagonal of the unprojected candidate-candidate matrix `M`.
 /// - `s_diag`: Optional diagonal of the unprojected candidate-candidate overlap matrix `S`.
+/// - `variance`: Candidate Fock variances for the wall-Chebyshev scaling, if requested.
 /// - `p`: Projection contractions used to form `M^Omega`.
 /// - `kind`: Requested SNOCI preconditioner type.
 /// - `imag_shift`: Imaginary shift strength `epsilon`.
@@ -829,6 +928,7 @@ fn apply_projection_correction<R: NOCIScalar>(
 pub(in crate::noci::selected) fn build_preconditioner<T, R>(
     m_diag: &Array1<T>,
     s_diag: Option<&Array1<T>>,
+    variance: Option<&Array1<f64>>,
     p: &PT2Projection<R>,
     kind: crate::input::SNOCIPreconditioner,
     imag_shift: f64,
@@ -837,31 +937,35 @@ where
     T: NOCIScalar,
     R: NOCIScalar + From<T>,
 {
-    if imag_shift != 0.0 {
-        // `diag[M^Omega(epsilon)] = diag[M^Omega] + i epsilon diag[Q]`.
-        let s_diag = s_diag.expect("shifted preconditioner requires S diagonal");
-        let iq = R::from_imag(imag_shift);
-        let diag = if matches!(kind, crate::input::SNOCIPreconditioner::Diag) {
-            let q_diag = build_omega_s_diag(s_diag, p);
-            build_omega_m_diag(m_diag, p) + q_diag.mapv(|q| iq * q)
-        } else {
-            Array1::from_iter(
-                m_diag
-                    .iter()
-                    .zip(s_diag.iter())
-                    .map(|(&m, &s)| <R as From<T>>::from(m) + iq * <R as From<T>>::from(s)),
-            )
-        };
-        return Preconditioner::new(&diag, p, kind, imag_shift);
-    }
-
-    let diag = if matches!(kind, crate::input::SNOCIPreconditioner::Diag) {
+    let projected = matches!(kind, crate::input::SNOCIPreconditioner::Diag);
+    let mut diag = if projected {
         build_omega_m_diag(m_diag, p)
     } else {
         m_diag.mapv(<R as From<T>>::from)
     };
-
-    Preconditioner::new(&diag, p, kind, 0.0)
+    if imag_shift != 0.0 {
+        let s_diag = s_diag.expect("shifted preconditioner requires S diagonal");
+        let iq = R::from_imag(imag_shift);
+        if projected {
+            diag.zip_mut_with(&build_omega_s_diag(s_diag, p), |d, &q| *d += iq * q);
+        } else {
+            diag.zip_mut_with(s_diag, |d, &s| *d += iq * <R as From<T>>::from(s));
+        }
+    }
+    if let Some(variance) = variance {
+        // Replace only `|D_d|` by `\sqrt{|D_d|^2 + v_d}`. The phase of a zero denominator
+        // is undefined, so choose the positive real axis. Keep the rank-two update intact.
+        diag.zip_mut_with(variance, |d, &v| {
+            let magnitude = d.abs();
+            let phase = if magnitude == 0. {
+                R::from_real(1.)
+            } else {
+                *d / R::from_real(magnitude)
+            };
+            *d = phase * R::from_real(magnitude.hypot(v.sqrt()));
+        });
+    }
+    Preconditioner::new(&diag, p, kind, imag_shift)
 }
 
 /// Build the diagonal of the projected candidate-candidate shifted Fock matrix `M^Omega`.

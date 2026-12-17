@@ -59,6 +59,8 @@ pub enum SNOCIPreconditioner {
     Diag,
     /// Apply the diagonal plus rank-2 Woodbury projection correction.
     Woodbury,
+    /// Follow the Fock-scaled Woodbury inverse with a wall-Chebyshev metric correction.
+    WallChebyshev,
 }
 
 impl SNOCIPreconditioner {
@@ -72,6 +74,7 @@ impl SNOCIPreconditioner {
             Self::None => "none",
             Self::Diag => "diag",
             Self::Woodbury => "woodbury",
+            Self::WallChebyshev => "wall-chebyshev",
         }
     }
 }
@@ -91,6 +94,7 @@ impl FromStr for SNOCIPreconditioner {
             "none" => Ok(Self::None),
             "diag" => Ok(Self::Diag),
             "woodbury" => Ok(Self::Woodbury),
+            "wall-chebyshev" => Ok(Self::WallChebyshev),
             _ => Err(format!("invalid SNOCI preconditioner: {s}")),
         }
     }
@@ -128,6 +132,8 @@ pub struct SNOCIOptions {
     pub max_dim: usize,
     /// Linear-solve preconditioner.
     pub preconditioner: SNOCIPreconditioner,
+    /// Wall polynomial order `m`, requiring `m - 1` projected overlap products.
+    pub chebyshev_order: usize,
     /// Inner GMRES options.
     pub gmres: GMRESOptions,
     /// Storage strategy for the full candidate-candidate shifted Fock matrix.
@@ -152,6 +158,7 @@ impl Default for SNOCIOptions {
             growth: 0.0,
             max_dim: 100,
             preconditioner: SNOCIPreconditioner::default(),
+            chebyshev_order: 3,
             gmres: GMRESOptions::default(),
             full_m: SNOCIStorage::None,
             factor_tables: SNOCIStorage::RAM,

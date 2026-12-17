@@ -10,7 +10,9 @@ use hdf5::types::VarLenUnicode;
 use ndarray::{Array1, Array2};
 
 // Crate-root imports.
-use crate::input::{ExcitationGen, InitialShift, Input, MatrixFormat, StateType, WicksStorage};
+use crate::input::{
+    ExcitationGen, InitialShift, Input, MatrixFormat, SNOCIPreconditioner, StateType, WicksStorage,
+};
 use crate::{AoData, NOCIScalar};
 
 const CAMEL: &str = r#"
@@ -253,6 +255,9 @@ pub fn print_input(input: &Input) {
             println!("IMAG_SHIFTS: {:?}", s.imag_shifts);
             println!("ROOTS: {:?}", s.roots);
             println!("PRECONDITIONER: {}", s.preconditioner.as_str());
+            if matches!(s.preconditioner, SNOCIPreconditioner::WallChebyshev) {
+                println!("CHEBYSHEV_ORDER: {}", s.chebyshev_order);
+            }
             println!("FULL_M: {}", s.full_m.as_str());
             println!("FACTOR_TABLES: {}", s.factor_tables.as_str());
             println!("GMRES:");

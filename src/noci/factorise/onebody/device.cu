@@ -48,6 +48,7 @@
 /// @param n_s2 Number of source second-spin strings.
 /// @param worker Index of this worker.
 /// @param nworker Number of workers.
+/// @param overlap_only Form only the overlap intermediate.
 /// @param first_f Output `T^F`, row-major `n_t1 x n_s2`, written only in this worker's rows.
 /// @param first_s Output `T^S`, row-major `n_t1 x n_s2`, written only in this worker's rows.
 extern "C" __global__ void apply_one_body_factorised_first(
@@ -63,6 +64,7 @@ extern "C" __global__ void apply_one_body_factorised_first(
     unsigned long long n_s2,
     unsigned long long worker,
     unsigned long long nworker,
+    int overlap_only,
     R *first_f,
     R *first_s
 ) {
@@ -90,13 +92,13 @@ extern "C" __global__ void apply_one_body_factorised_first(
     R as = 0.0;
     for (unsigned long long k = offsets[s2]; k < offsets[s2 + 1]; ++k) {
         R xe = x[sources[k]];
-        af += f1row[first[k]] * xe;
+        if (!overlap_only) af += f1row[first[k]] * xe;
         as += s1row[first[k]] * xe;
     }
 
     // Write the elements of `T^F` and `T^S`.
     unsigned long long out = row_start * n_s2 + idx;
-    first_f[out] = af;
+    if (!overlap_only) first_f[out] = af;
     first_s[out] = as;
 }
 
@@ -119,6 +121,7 @@ extern "C" __global__ void apply_one_body_factorised_first(
 /// @param ntarget Number of targets.
 /// @param worker Index of this worker.
 /// @param nworker Number of workers.
+/// @param overlap_only Apply the overlap alone.
 /// @param lambda Overlap shift `\lambda`.
 /// @param y Target determinant vector to accumulate into.
 extern "C" __global__ void apply_one_body_factorised_second(
@@ -134,6 +137,7 @@ extern "C" __global__ void apply_one_body_factorised_second(
     unsigned long long ntarget,
     unsigned long long worker,
     unsigned long long nworker,
+    int overlap_only,
     R lambda,
     R *y
 ) {
@@ -153,7 +157,11 @@ extern "C" __global__ void apply_one_body_factorised_second(
     // Each lane sums a strided share of the second-spin strings.
     R value = 0.0;
     for (unsigned long long j = lane; j < n_s2; j += WARP) {
-        value += first_frow[j] * s2row[j] + first_srow[j] * (f2row[j] + lambda * s2row[j]);
+        if (overlap_only) {
+            value += first_srow[j] * s2row[j];
+        } else {
+            value += first_frow[j] * s2row[j] + first_srow[j] * (f2row[j] + lambda * s2row[j]);
+        }
     }
 
     // Reduce the lanes' partial sums into lane zero.
@@ -186,6 +194,7 @@ extern "C" __global__ void apply_one_body_factorised_second(
 /// @param worker Index of this worker.
 /// @param nworker Number of workers.
 /// @param x Source determinant vector.
+/// @param overlap_only Apply the overlap alone.
 /// @param lambda Overlap shift `\lambda`.
 /// @param y Target determinant vector to accumulate into.
 extern "C" __global__ void apply_one_body_orthogonal(
@@ -202,6 +211,7 @@ extern "C" __global__ void apply_one_body_orthogonal(
     unsigned long long worker,
     unsigned long long nworker,
     const R *x,
+    int overlap_only,
     R lambda,
     R *y
 ) {
@@ -213,13 +223,19 @@ extern "C" __global__ void apply_one_body_orthogonal(
 
     // Single-excitation couplings, `F_{ts} x_s`.
     R value = 0.0;
-    for (unsigned long long j = single_offsets[k]; j < single_offsets[k + 1]; ++j) {
-        value += single_f[j] * x[single_source[j]];
+    if (!overlap_only) {
+        for (unsigned long long j = single_offsets[k]; j < single_offsets[k + 1]; ++j) {
+            value += single_f[j] * x[single_source[j]];
+        }
     }
 
     // Identical occupations, `(F_{ts} + \lambda S_{ts}) x_s`.
     for (unsigned long long j = same_offsets[k]; j < same_offsets[k + 1]; ++j) {
-        value += (same_f[j] + lambda * same_s[j]) * x[same_source[j]];
+        if (overlap_only) {
+            value += same_s[j] * x[same_source[j]];
+        } else {
+            value += (same_f[j] + lambda * same_s[j]) * x[same_source[j]];
+        }
     }
 
     // Each target appears once per pair, so the addition is race-free.

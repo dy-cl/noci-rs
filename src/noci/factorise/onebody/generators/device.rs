@@ -65,7 +65,7 @@ impl<T: NOCIScalar> DeviceGeneratorContractions<T> {
     /// - `stream`: Common stream preserving the source order within each row.
     /// - `x`: Replicated input amplitudes.
     /// - `y`: This rank's contributions at the original candidate indices.
-    /// - `lambda`: Overlap coefficient.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// - `scratch`: Workspace shared by all the generator pairs.
     /// # Returns:
     /// - A driver error if any pair cannot be applied.
@@ -75,7 +75,7 @@ impl<T: NOCIScalar> DeviceGeneratorContractions<T> {
         stream: &Arc<CudaStream>,
         x: &CudaSlice<R::Device>,
         y: &mut CudaSlice<R::Device>,
-        lambda: R,
+        lambda: Option<R>,
         scratch: &mut DeviceContractedScratch<T>,
     ) -> Result<(), DriverError> {
         self.pairs

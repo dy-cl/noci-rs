@@ -19,7 +19,7 @@ use crate::elements::nonorthogonalwicks::{SINGULARTOL, SameSpinBuild};
 #[cfg(feature = "gpu")]
 use crate::gpu::Device;
 use crate::hash::FastMap;
-use crate::input::SNOCIStorage;
+use crate::input::{SNOCIPreconditioner, SNOCIStorage};
 
 // Parent/sibling imports.
 use super::super::contracted::{ContractedPair, ContractionPoint, EPSNODES};
@@ -350,11 +350,18 @@ impl OneBodyMemory {
         let device: Option<u128> = None;
 
         let n = data.space.len();
-        let gmres = &data.input.snoci.as_ref().unwrap().gmres;
+        let opts = data.input.snoci.as_ref().unwrap();
+        let gmres = &opts.gmres;
         let column = size_of::<R>() as u128 * (gmres.restart as u128 + 1);
         // Budget 24 replicated vectors for the projections, preconditioner, GMRES
         // temporaries and solution, in addition to the Arnoldi columns.
-        let work = 24 * size_of::<R>() as u128 * n as u128;
+        // The wall recurrence also holds the variance, right-hand side, update and metric
+        // product. Reuse those buffers at every order, independently of the Arnoldi basis.
+        let vectors = match opts.preconditioner {
+            SNOCIPreconditioner::WallChebyshev => 28,
+            _ => 24,
+        };
+        let work = vectors * size_of::<R>() as u128 * n as u128;
         let usable = |bytes: u128| bytes * (100 - RESERVEPERCENT) / 100;
         let mut host = usable(free).saturating_sub(work);
         #[cfg(feature = "gpu")]

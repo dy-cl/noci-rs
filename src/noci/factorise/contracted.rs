@@ -329,7 +329,7 @@ impl<T: NOCIScalar> ContractedPair<T> {
     /// - `data`: Shared NOCI data holding the parent occupations.
     /// - `sources`: Source alpha and beta string IDs with their amplitude.
     /// - `targets`: Target output index with its alpha and beta string IDs.
-    /// - `lambda`: Scalar overlap shift.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     /// # Returns
     /// - `Vec<(usize, R)>`: Target output index and the value to add to it.
     pub(super) fn apply_pair<R>(
@@ -338,7 +338,7 @@ impl<T: NOCIScalar> ContractedPair<T> {
         data: &NOCIData<'_, T>,
         sources: &[(usize, usize, R)],
         targets: &[(usize, usize, usize)],
-        lambda: R,
+        lambda: Option<R>,
     ) -> Vec<(usize, R)>
     where
         R: NOCIScalar + From<T>,
@@ -346,7 +346,7 @@ impl<T: NOCIScalar> ContractedPair<T> {
         // In the identity frame the overlap is `S^{PP} = I` on the parent's strings, so an
         // overlap-only product reduces to occupation matching: every target receives the source
         // amplitudes with the same alpha and beta strings. The string phases cancel in pairs.
-        if self.identity && self.alpha[0].bar_f.is_none() {
+        if self.identity && lambda.is_none() {
             let mut matched: HashMap<(usize, usize), R> = HashMap::new();
             for &(a, b, value) in sources {
                 *matched.entry((a, b)).or_insert(R::from_real(0.0)) += value;
@@ -354,10 +354,11 @@ impl<T: NOCIScalar> ContractedPair<T> {
             return targets
                 .par_iter()
                 .with_min_len(DOTCHUNK)
-                .filter_map(|&(out, a, b)| matched.get(&(a, b)).map(|&value| (out, lambda * value)))
+                .filter_map(|&(out, a, b)| matched.get(&(a, b)).map(|&value| (out, value)))
                 .collect();
         }
 
+        let fock = lambda.is_some();
         let (source, target) = (
             &spin.parents[self.source_parent],
             &spin.parents[self.target_parent],
@@ -407,14 +408,14 @@ impl<T: NOCIScalar> ContractedPair<T> {
         // are kept from construction.
         let class1 = || {
             let c = amplitudes(adims, &source.aslots, column, true);
-            ContractionPoint::apply(&self.alpha, &c, true, alpha_targets)
+            ContractionPoint::apply(&self.alpha, &c, fock, alpha_targets)
         };
 
         // Class 2: the alpha-reference row over excited beta strings, with the alpha factors of
         // the alpha reference.
         let class2 = || {
             let c = amplitudes(bdims, &source.bslots, row, true);
-            ContractionPoint::apply(&self.beta, &c, true, beta_targets)
+            ContractionPoint::apply(&self.beta, &c, fock, beta_targets)
         };
 
         // Class 3: one column of `D^{11}` per beta single. Each column needs only the reference and
@@ -451,8 +452,8 @@ impl<T: NOCIScalar> ContractedPair<T> {
                         StringAmplitudes::gather(bdims, &source.bslots, chunk.len(), values, false);
 
                     // One batched apply per spin, reference and single outputs only.
-                    let alpha = ContractionPoint::apply(&self.alpha, &alpha, true, &[]);
-                    let beta = ContractionPoint::apply(&self.beta, &beta, true, &[]);
+                    let alpha = ContractionPoint::apply(&self.alpha, &alpha, fock, &[]);
+                    let beta = ContractionPoint::apply(&self.beta, &beta, fock, &[]);
 
                     (alpha, beta)
                 })
@@ -505,29 +506,33 @@ impl<T: NOCIScalar> ContractedPair<T> {
             amplitudes(bdims, &source.bslots, values, false)
         };
 
-        // The four applies are independent and run concurrently.
-        let (((fws, sws), (_, swf)), ((_, suf), (fus, sus))) = rayon::join(
+        // Overlap alone uses only the two rows weighted by S.
+        let (((fws, sws), swf), (suf, (fus, sus))) = rayon::join(
             || {
                 rayon::join(
                     || {
                         let w = weighted(&|c| reference(&sb3, c));
-                        ContractionPoint::apply(&self.alpha, &w, true, alpha_targets)
+                        ContractionPoint::apply(&self.alpha, &w, fock, alpha_targets)
                     },
                     || {
-                        let w = weighted(&|c| reference(&fb3, c));
-                        ContractionPoint::apply(&self.alpha, &w, false, alpha_targets)
+                        fock.then(|| {
+                            let w = weighted(&|c| reference(&fb3, c));
+                            ContractionPoint::apply(&self.alpha, &w, false, alpha_targets).1
+                        })
                     },
                 )
             },
             || {
                 rayon::join(
                     || {
-                        let row = reference_row(&|c| reference(&fa3, c));
-                        ContractionPoint::apply(&self.beta, &row, false, beta_targets)
+                        fock.then(|| {
+                            let row = reference_row(&|c| reference(&fa3, c));
+                            ContractionPoint::apply(&self.beta, &row, false, beta_targets).1
+                        })
                     },
                     || {
                         let row = reference_row(&|c| reference(&sa3, c));
-                        ContractionPoint::apply(&self.beta, &row, true, beta_targets)
+                        ContractionPoint::apply(&self.beta, &row, fock, beta_targets)
                     },
                 )
             },
@@ -554,22 +559,41 @@ impl<T: NOCIScalar> ContractedPair<T> {
             (mt, rows)
         };
 
-        // The single rows of `F^\alpha D^{11}`, `S^\alpha D^{11}`, `F^\beta` and `S^\beta`.
-        let (xf, arows) = singles(&target.aslots, &fa3);
-        let (xs, _) = singles(&target.aslots, &sa3);
-        let (bf, brows) = singles(&target.bslots, &fb3);
-        let (bs, _) = singles(&target.bslots, &sb3);
+        let (xs, arows) = singles(&target.aslots, &sa3);
+        let (bs, brows) = singles(&target.bslots, &sb3);
+        let ys = xs.t().dot(&bs);
+        let cast = |x: T| <R as From<T>>::from(x);
+
+        // For a metric product the three classes need only the overlap components.
+        let Some(lambda) = lambda else {
+            return targets
+                .par_iter()
+                .with_min_len(DOTCHUNK)
+                .map(|&(out, i, j)| {
+                    let (a, b) = (&target.aslots[i], &target.bslots[j]);
+                    let mut s = sa1.read(a, 0, i) * cast(self.reference_beta.1[j])
+                        + cast(self.reference_alpha.1[i]) * sb2.read(b, 0, j);
+                    s += match (a.rank, b.rank) {
+                        (_, 0) => sws.read(a, 0, i),
+                        (0, _) => sus.read(b, 0, j),
+                        (1, 1) => ys[(arows[i], brows[j])],
+                        _ => R::from_real(0.),
+                    };
+                    (out, s)
+                })
+                .collect();
+        };
 
         // Both products, side by side for each target pair so one read serves both.
+        let (xf, _) = singles(&target.aslots, &fa3);
+        let (bf, _) = singles(&target.bslots, &fb3);
         let yf = xf.t().dot(&bs) + xs.t().dot(&bf);
-        let ys = xs.t().dot(&bs);
         let y = Array2::from_shape_fn(yf.dim(), |(r, c)| [yf[(r, c)], ys[(r, c)]]);
 
         // Every class at the target strings, packed per string so a target reads one record per
         // spin: alpha `[F_1, S_1, F_0, S_0, F_{ws}, S_{ws}, S_{wf}]` and beta
         // `[F_0, S_0, F_2, S_2, S_{uf}, F_{us}, S_{us}]`.
-        let cast = |x: T| <R as From<T>>::from(x);
-
+        let (swf, suf) = (swf.unwrap(), suf.unwrap());
         let alpha = (0..target.aslots.len())
             .map(|k| {
                 let read = |amp: &StringAmplitudes<R>| amp.read(&target.aslots[k], 0, k);

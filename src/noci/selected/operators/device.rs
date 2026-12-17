@@ -1,5 +1,5 @@
 // noci/selected/operators/device.rs
-//! GPU counterparts of `apply_factorised_shifted_omega_m` and
+//! GPU counterparts of `apply_factorised_omega_s`, `apply_factorised_shifted_omega_m` and
 //! `apply_factorised_shifted_omega_m_mpi` in `operators.rs`, on vectors of the Krylov scalar `R`
 //! resident on the GPU that holds the one-body operator of chemistry scalar `T`.
 
@@ -80,7 +80,7 @@ where
     // `(F + \lambda S) x` with `\lambda = -E_0 + i \epsilon`.
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
     let mut y = one_body
-        .apply_one_body_device(wicks, x, lambda, scratch, (0, 1))
+        .apply_one_body_device(wicks, x, Some(lambda), scratch, (0, 1))
         .expect("GPU one-body product failed");
 
     // Projection terms with the contractions taken before the product.
@@ -129,20 +129,72 @@ where
     // ranks on the host.
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
     let partition = (world.rank() as usize, world.size() as usize);
-    let mut y = one_body
-        .apply_one_body_device(wicks, x, lambda, scratch, partition)
+    let y = one_body
+        .apply_one_body_device(wicks, x, Some(lambda), scratch, partition)
         .expect("GPU one-body product failed");
 
-    // `y = \sum_{\text{ranks}} y_{\text{rank}}`, reduced on the host and copied back.
-    if space.sum_product(&mut y).is_none() {
+    let mut y = sum_product_device(space, y, world);
+
+    // Projection terms with the contractions taken before the product.
+    apply_projection_correction_device(space, &mut y, p, sx, fx, R::from_imag(imag_shift));
+
+    y
+}
+
+/// Sum one partitioned product, keeping the replicated vector on the GPU when possible.
+/// # Arguments:
+/// - `space`: GPU Krylov storage.
+/// - `y`: Local product.
+/// - `world`: MPI communicator.
+/// # Returns:
+/// - `CudaSlice<R::Device>`: Sum over ranks.
+fn sum_product_device<R: NOCIScalar + Into<Complex64>>(
+    space: &DeviceKrylov<R>,
+    mut y: CudaSlice<R::Device>,
+    world: &impl Communicator,
+) -> CudaSlice<R::Device> {
+    // `y = \sum_{\text{ranks}} y_{\text{rank}}`.
+    if world.size() > 1 && space.sum_product(&mut y).is_none() {
         // A mixed CPU/GPU solve uses the existing two-lane host reduction on every rank.
         let partial = Array1::from_vec(space.download(&y));
         let full = all_reduce_array1(world, partial);
         y = space.upload(full.as_slice().expect("reduced vector is contiguous"));
     }
 
-    // Projection terms with the contractions taken before the product.
-    apply_projection_correction_device(space, &mut y, p, sx, fx, R::from_imag(imag_shift));
+    y
+}
 
+/// Apply `Q x = S x - S_{a0} (S_{0b} x_b)`, the counterpart of `apply_factorised_omega_s`.
+/// # Arguments:
+/// - `space`: GPU vector space.
+/// - `p`: Projection contractions on the GPU.
+/// - `one_body`: Spin-factorised operator on the GPU.
+/// - `wicks`: Wick intermediates for transient pairs.
+/// - `scratch`: Reusable one-body buffers.
+/// - `x`: Replicated Krylov vector.
+/// - `world`: MPI communicator.
+/// # Returns:
+/// - `CudaSlice<R::Device>`: Globally reduced projected overlap product.
+/// # Panics
+/// - If the GPU overlap product fails.
+pub(in crate::noci::selected) fn apply_factorised_omega_s_device<T, R>(
+    space: &DeviceKrylov<R>,
+    p: &DevicePT2Projection<R>,
+    one_body: &DeviceOneBodyFactorisation<T>,
+    wicks: Option<&DeviceWicks<T>>,
+    scratch: &mut DeviceOneBodyScratch<T, R>,
+    x: &CudaSlice<R::Device>,
+    world: &impl Communicator,
+) -> CudaSlice<R::Device>
+where
+    T: NOCIScalar,
+    R: NOCIScalar + From<T> + Into<Complex64>,
+{
+    let partition = (world.rank() as usize, world.size() as usize);
+    let partial = one_body
+        .apply_one_body_device(wicks, x, None, scratch, partition)
+        .expect("GPU overlap product failed");
+    let mut y = sum_product_device(space, partial, world);
+    space.scaled_add(-space.dot(&p.s_0a, x), &p.s_a0, &mut y);
     y
 }

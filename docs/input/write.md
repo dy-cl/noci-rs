@@ -75,10 +75,13 @@ the previous complete file.
 
 With periodic writes enabled, hitting `snoci.gmres.max_iter` during an unconverged solve
 also saves and stops before promoting candidates. Increase that cumulative limit to continue.
-For an unfinished solve, keep the same preconditioner and allow more than the saved total
-step count. The restart dimension must accommodate the $k$ occupied columns, including the
-$d$ retained directions, and must exceed $d$. Keeping the same dimension preserves the
-original cycle boundaries.
+To resume a partially completed cycle, keep the same preconditioner and, for
+`"wall-chebyshev"`, the same `snoci.chebyshev_order`. The cumulative step limit must
+exceed the saved step count. The restart dimension must accommodate the $k$ occupied
+columns, including the $d$ retained directions, and must exceed $d$. Keeping the same
+dimension preserves the original cycle boundaries. At a completed cycle boundary,
+changing the preconditioner or wall order keeps the amplitudes and starts a fresh
+cycle without the old deflation directions.
 
 Keep the same molecule, reference orbitals, excitation orders, roots, state following and
 imaginary shifts. The MPI rank count, GMRES restart dimension and operator storage may change.
@@ -119,6 +122,7 @@ completed NOCI-PT2 solve or SNOCI iteration has no `arnoldi` group.
 | `rank_0/arnoldi/leading` | Unitary reduction of the retained block, of order $d+1$, present only in a deflated cycle. |
 | `rank_0/arnoldi/cosines`, `sines` | Givens rotations of fresh columns, indexed by column in the full cycle. |
 | `rank_0/arnoldi/preconditioner` | Right preconditioner used to build the saved Krylov space. |
+| `rank_0/arnoldi/chebyshev_order` | Wall polynomial order, present only for `"wall-chebyshev"`. |
 
 For $N$ candidates, one saved solution uses $24N$ bytes for indices and complex amplitudes.
 A stopped cycle adds approximately $16N(k+1)$ bytes for the basis across all ranks.

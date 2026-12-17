@@ -451,13 +451,13 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
     /// - `data`: Matrix-element data of the original candidate basis.
     /// - `x`: Replicated input amplitudes.
     /// - `y`: This rank's contributions to the output.
-    /// - `lambda`: Overlap coefficient of `F + \lambda S`.
+    /// - `lambda`: Apply `F + \lambda S` for `Some`, or just `S` for `None`.
     pub(super) fn apply<R: NOCIScalar + From<T>>(
         &self,
         data: &NOCIData<'_, T>,
         x: &[R],
         y: &mut [R],
-        lambda: R,
+        lambda: Option<R>,
     ) {
         let local = NOCIData::new(data.ao, &self.references, data.input, data.tol, None);
         let sources = self

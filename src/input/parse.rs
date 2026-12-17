@@ -844,6 +844,15 @@ fn read_snoci(snoci_tbl: Option<Table>) -> Option<SNOCIOptions> {
                 std::process::exit(1);
             });
 
+        let chebyshev_order = match snoci_tbl.get::<_, Value>("chebyshev_order") {
+            Ok(Value::Nil) => defaults.chebyshev_order,
+            Ok(Value::Integer(m)) if m > 0 => m as usize,
+            _ => {
+                eprintln!("snoci.chebyshev_order must be a positive integer");
+                std::process::exit(1);
+            }
+        };
+
         let imag_shifts: Vec<f64> = snoci_tbl
             .get::<_, Option<Table>>("imag_shift")
             .unwrap_or(None)
@@ -891,6 +900,7 @@ fn read_snoci(snoci_tbl: Option<Table>) -> Option<SNOCIOptions> {
             growth: snoci_tbl.get("growth").unwrap_or(defaults.growth),
             max_dim: snoci_tbl.get("max_dim").unwrap_or(defaults.max_dim),
             preconditioner,
+            chebyshev_order,
             gmres,
             full_m,
             factor_tables,

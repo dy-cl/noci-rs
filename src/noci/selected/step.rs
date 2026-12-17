@@ -1,7 +1,7 @@
 // noci/selected/step.rs
 
 // Standard library imports.
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 // External crate imports.
@@ -37,14 +37,14 @@ use super::restart::{Iteration, Restart};
 use super::{CandidatePool, PT2Guess, PT2ProjectedOperator, SNOCIPT2Result, SNOCIState};
 #[cfg(feature = "gpu")]
 use super::{
-    DevicePT2Projection, DevicePreconditioner, apply_factorised_shifted_omega_m_device,
-    apply_factorised_shifted_omega_m_mpi_device,
+    DevicePT2Projection, DevicePreconditioner, apply_factorised_omega_s_device,
+    apply_factorised_shifted_omega_m_device, apply_factorised_shifted_omega_m_mpi_device,
 };
 use super::{
     apply_factorised_omega_s, apply_factorised_shifted_omega_m,
     apply_factorised_shifted_omega_m_mpi, apply_shifted_omega_m, build_candidate_m,
     build_candidate_m_diag, build_candidate_s_diag, build_preconditioner, build_snoci_couplings,
-    projected_fock, projected_overlap, select_candidates,
+    fock_variance, projected_fock, projected_overlap, select_candidates, wall_chebyshev,
 };
 
 /// Hamiltonian, overlap and spin-squared blocks between the selected determinants, in
@@ -427,7 +427,9 @@ fn solve_pt2_state<T, R, C>(
     // Candidate diagonals are needed only for actual preconditioners.
     let (mut m_diag, factorised_s_diag) = match opts.preconditioner {
         SNOCIPreconditioner::None => (None, None),
-        SNOCIPreconditioner::Diag | SNOCIPreconditioner::Woodbury => {
+        SNOCIPreconditioner::Diag
+        | SNOCIPreconditioner::Woodbury
+        | SNOCIPreconditioner::WallChebyshev => {
             if let Some(one_body) = one_body.as_ref() {
                 let (m_diag, s_diag) = one_body.one_body_diagonals(T::from_real(-op.projection.e0));
                 (Some(m_diag), Some(s_diag))
@@ -455,6 +457,17 @@ fn solve_pt2_state<T, R, C>(
         broadcast_array1(world, diagonal);
     }
 
+    // The candidates of each original parent are an orthonormal subset. Summing their
+    // projectors bounds the overlap spectrum by the number of frames. Projecting out
+    // the NOCI state cannot increase this bound.
+    let wall = matches!(opts.preconditioner, SNOCIPreconditioner::WallChebyshev)
+        .then_some((opts.chebyshev_order, candidate_basis.parents().len() as f64));
+    let variance = wall.map(|_| {
+        let mut v = fock_variance(&op);
+        broadcast_array1(world, &mut v);
+        v
+    });
+
     let rhs = v_omega_krylov.mapv(|x| -x);
     let mut one_body_scratch: Option<OneBodyScratch<T, R>> = one_body
         .as_ref()
@@ -463,9 +476,11 @@ fn solve_pt2_state<T, R, C>(
     // Factorised solves never need explicit overlap rows. Prepare them on the first explicit
     // product and reuse them for every GMRES iteration and imaginary shift in this solve.
     let mut apply_m = projected_fock(&op, &krylov_projection, m.as_mut(), world);
-    let mut overlap = None;
-    let mut apply_q = |x: &Array1<R>| {
-        overlap.get_or_insert_with(|| projected_overlap(&op, &krylov_projection, world))(x)
+    let overlap = RefCell::new(None);
+    let apply_q = |x: &Array1<R>| {
+        overlap
+            .borrow_mut()
+            .get_or_insert_with(|| projected_overlap(&op, &krylov_projection, world))(x)
     };
 
     // Only the basis is distributed. The operator and preconditioner see replicated vectors.
@@ -489,6 +504,7 @@ fn solve_pt2_state<T, R, C>(
             build_preconditioner(
                 m_diag,
                 s_diag.as_ref(),
+                variance.as_ref(),
                 &krylov_projection,
                 opts.preconditioner,
                 imag_shift,
@@ -523,10 +539,12 @@ fn solve_pt2_state<T, R, C>(
 
             // `M^\Omega(\epsilon) x` on this rank's GPU, summed over the ranks when there are
             // several.
-            let scratch = one_body_scratch
-                .as_mut()
-                .and_then(|scratch| scratch.device.as_mut())
-                .expect("GPU one-body buffers are allocated with the operator");
+            let scratch = RefCell::new(
+                one_body_scratch
+                    .as_mut()
+                    .and_then(|scratch| scratch.device.as_mut())
+                    .expect("GPU one-body buffers are allocated with the operator"),
+            );
             let apply = |x: &CudaSlice<R::Device>| {
                 if world.size() > 1 {
                     apply_factorised_shifted_omega_m_mpi_device(
@@ -534,7 +552,7 @@ fn solve_pt2_state<T, R, C>(
                         projection,
                         one_body,
                         operator_data.device,
-                        scratch,
+                        &mut scratch.borrow_mut(),
                         x,
                         world,
                         imag_shift,
@@ -545,20 +563,31 @@ fn solve_pt2_state<T, R, C>(
                         projection,
                         one_body,
                         operator_data.device,
-                        scratch,
+                        &mut scratch.borrow_mut(),
                         x,
                         imag_shift,
                     )
                 }
             };
 
-            // GMRES on GPU vectors, with the Woodbury preconditioner or none.
+            // The operator and right preconditioner use the same scratch in succession.
+            let metric = |x: &CudaSlice<R::Device>| {
+                apply_factorised_omega_s_device(
+                    space,
+                    projection,
+                    one_body,
+                    operator_data.device,
+                    &mut scratch.borrow_mut(),
+                    x,
+                    world,
+                )
+            };
             let result = time_call!(crate::timers::selected::add_gmres, {
                 gmres_with_restart(
                     space,
                     apply,
                     |x| match &prec {
-                        Some(prec) => prec.apply(space, x),
+                        Some(prec) => wall_chebyshev(space, prec.apply(space, x), wall, metric),
                         None => space.copy(x),
                     },
                     (&b, x0.as_ref()),
@@ -591,9 +620,10 @@ fn solve_pt2_state<T, R, C>(
             None => {
                 // `M^\Omega(\epsilon) x`, factorised or explicit, summed over the ranks when there
                 // are several.
+                let scratch = RefCell::new(one_body_scratch.as_mut());
                 let mut apply = |x: &Array1<R>| {
                     if let (Some(one_body), Some(scratch)) =
-                        (one_body.as_ref(), one_body_scratch.as_mut())
+                        (one_body.as_ref(), scratch.borrow_mut().as_deref_mut())
                     {
                         if world.size() > 1 {
                             apply_factorised_shifted_omega_m_mpi(
@@ -616,17 +646,32 @@ fn solve_pt2_state<T, R, C>(
                             )
                         }
                     } else {
-                        apply_shifted_omega_m(x, imag_shift, &mut apply_m, &mut apply_q)
+                        apply_shifted_omega_m(x, imag_shift, &mut apply_m, apply_q)
                     }
                 };
 
-                // GMRES on host vectors, with the chosen preconditioner or none.
+                let metric = |x: &Array1<R>| {
+                    if let (Some(one_body), Some(scratch)) =
+                        (one_body.as_ref(), scratch.borrow_mut().as_deref_mut())
+                    {
+                        apply_factorised_omega_s(
+                            &op,
+                            &krylov_projection,
+                            one_body,
+                            scratch,
+                            x,
+                            world,
+                        )
+                    } else {
+                        apply_q(x)
+                    }
+                };
                 time_call!(crate::timers::selected::add_gmres, {
                     gmres_with_restart(
                         &HostKrylov,
                         &mut apply,
                         |x| match &prec {
-                            Some(prec) => prec.apply(x),
+                            Some(prec) => wall_chebyshev(&HostKrylov, prec.apply(x), wall, metric),
                             None => x.clone(),
                         },
                         (&rhs, x0.as_ref()),
@@ -674,7 +719,7 @@ fn solve_pt2_state<T, R, C>(
                 )
             }
         } else {
-            apply_shifted_omega_m(&a.x, imag_shift, &mut apply_m, &mut apply_q)
+            apply_shifted_omega_m(&a.x, imag_shift, &mut apply_m, apply_q)
         };
 
         let ama =
