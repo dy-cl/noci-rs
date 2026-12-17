@@ -75,10 +75,11 @@ the previous complete file.
 
 With periodic writes enabled, hitting `snoci.gmres.max_iter` during an unconverged solve
 also saves and stops before promoting candidates. Increase that cumulative limit to continue.
-For an unfinished solve, keep the same preconditioner and allow more than the saved total
-step count. The restart dimension must accommodate the $k$ occupied columns, including the
-$d$ retained directions, and must exceed $d$. Keeping the same dimension preserves the
-original cycle boundaries.
+To resume partway through a GMRES cycle, keep the same preconditioner and allow more
+than the saved total step count. The restart dimension must accommodate the $k$ occupied
+columns, including the $d$ retained directions, and must exceed $d$. Keeping the same
+dimension preserves the original cycle boundaries. At a completed cycle boundary,
+changing the preconditioner keeps the amplitudes and discards the old deflation directions.
 
 Keep the same molecule, reference orbitals, excitation orders, roots, state following and
 imaginary shifts. The MPI rank count, GMRES restart dimension and operator storage may change.

@@ -149,6 +149,16 @@ impl Pending {
         } else {
             0
         };
+        if group.dataset("preconditioner")?.read_raw::<u8>()?
+            != opts.preconditioner.as_str().as_bytes()
+        {
+            // At a cycle boundary only the retained directions depend on the old
+            // preconditioner. Start a fresh cycle from the saved amplitudes.
+            if k > 0 && k == retained && total < opts.gmres.max_iter {
+                return Ok(None);
+            }
+            return Err("An interrupted GMRES cycle requires the same preconditioner".into());
+        }
         if k == 0
             || k - retained > total
             || k > opts.gmres.restart
@@ -156,11 +166,6 @@ impl Pending {
             || total >= opts.gmres.max_iter
         {
             return Err(format!("Saved {k} Arnoldi steps at iteration {total}. Set gmres.restart >= {k} and gmres.max_iter > {total}").into());
-        }
-        if group.dataset("preconditioner")?.read_raw::<u8>()?
-            != opts.preconditioner.as_str().as_bytes()
-        {
-            return Err("An interrupted GMRES cycle requires the same preconditioner".into());
         }
         Ok(Some(Self {
             k,

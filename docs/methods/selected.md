@@ -66,13 +66,14 @@ E_\text{PT2}^{(k)} = \sum_{xI\in\mathcal S_N^{(k)}}a_{xI}^{(k)*}\,{}^{xI}V^{(k)}
 $$
 
 The zeroth-order operator is not diagonal in a nonorthogonal candidate space, so the amplitude
-equation is solved iteratively by restarted GMRES {cite}`saad1986`. Two preconditioners are
-available:
+equation is solved iteratively by restarted GMRES {cite}`saad1986`. The right preconditioner
+is fixed throughout each solve.
 
-- `diag` uses the diagonal of ${}^{xJ,wI}M^{(k)} = {}^{xJ,wI}F^{(k)} - E_0^{(k)}\,{}^{xJ,wI}S^{(k)}$.
-- `woodbury` adds a low-rank correction to the diagonal through the Woodbury identity
-  {cite}`woodbury1950`, capturing the projection against $|\Psi^{(k)}\rangle$ that the diagonal
-  misses.
+- `none` leaves the system unchanged.
+- `diag` uses the inverse diagonal of the projected operator including the imaginary shift.
+- `woodbury` adds a rank-two correction to the unprojected diagonal through the Woodbury
+  identity {cite}`woodbury1950` to account for the projection against $|\Psi^{(k)}\rangle$.
+- `fock-scaled` uses the same correction with a diagonal scaled by the Fock variance.
 
 When all $P$ MPI ranks use the GPU operator and there are $N\geq P$ candidates,
 each rank stores at most $\lceil N/P\rceil$ rows of each Arnoldi vector. With one
@@ -92,6 +93,39 @@ state is fixed only up to a phase, which carries into both $\mathbf V^{(k)}$ and
 $\mathbf a^{(k)}$, so the previous amplitudes are rescaled by the phase of
 $\langle \mathbf V^{(k)}_{\text{prev}}, \mathbf V^{(k)}\rangle$. The solution is unchanged to
 within the GMRES tolerance.
+
+### Fock-scaled Woodbury preconditioning
+
+For a normalised candidate $|d\rangle$, let $D_d=\langle d|\hat F|d\rangle-E_0+i\epsilon$.
+In the orthonormal orbitals of its parent frame, $\hat F|d\rangle$ has a component along
+$|d\rangle$ and components along its single substitutions. The latter are mutually
+orthogonal, so the Fock variance is
+
+$$
+v_d = \langle d|\hat F^2|d\rangle - \langle d|\hat F|d\rangle^2
+    = \sum_{\sigma}\sum_{i\in\mathrm{occ}_\sigma(d)}
+      \sum_{a\in\mathrm{virt}_\sigma(d)} |f^\sigma_{ai}|^2 .
+$$
+
+This sum includes all single substitutions in the frame, even those outside the candidate
+space. The norm of the unprojected action is therefore
+$\|(\hat F-E_0+i\epsilon)|d\rangle\|=\sqrt{|D_d|^2+v_d}$.
+To use that norm as the denominator magnitude, replace $D_d$ in the Woodbury
+preconditioner by
+
+$$
+\widetilde D_d = \frac{D_d}{|D_d|}\sqrt{|D_d|^2+v_d}
+$$
+
+for $D_d\ne 0$, and use $\sqrt{v_d}$ otherwise. The rank-two projection correction
+is unchanged. The norm identity holds within one frame. Using that norm to scale
+the projected system across frames is an approximation.
+
+Rank zero sums the variance once per distinct spin string and combines the two spin
+contributions for each candidate. The same values serve every imaginary shift for
+that root. Both CPU and GPU use the existing Woodbury application, with no additional
+overlap or Fock products during GMRES. The amplitude equation, true residual test and
+candidate selection rule are unchanged.
 
 ### One-body products
 

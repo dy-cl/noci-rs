@@ -3,6 +3,7 @@
 // Standard library imports.
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::io::{self, Write};
 
 // External crate imports.
 #[cfg(feature = "gpu")]
@@ -44,7 +45,7 @@ use super::{
     apply_factorised_omega_s, apply_factorised_shifted_omega_m,
     apply_factorised_shifted_omega_m_mpi, apply_shifted_omega_m, build_candidate_m,
     build_candidate_m_diag, build_candidate_s_diag, build_preconditioner, build_snoci_couplings,
-    projected_fock, projected_overlap, select_candidates,
+    fock_variance, projected_fock, projected_overlap, select_candidates,
 };
 
 /// Hamiltonian, overlap and spin-squared blocks between the selected determinants, in
@@ -427,7 +428,9 @@ fn solve_pt2_state<T, R, C>(
     // Candidate diagonals are needed only for actual preconditioners.
     let (mut m_diag, factorised_s_diag) = match opts.preconditioner {
         SNOCIPreconditioner::None => (None, None),
-        SNOCIPreconditioner::Diag | SNOCIPreconditioner::Woodbury => {
+        SNOCIPreconditioner::Diag
+        | SNOCIPreconditioner::Woodbury
+        | SNOCIPreconditioner::FockScaled => {
             if let Some(one_body) = one_body.as_ref() {
                 let (m_diag, s_diag) = one_body.one_body_diagonals(T::from_real(-op.projection.e0));
                 (Some(m_diag), Some(s_diag))
@@ -454,6 +457,18 @@ fn solve_pt2_state<T, R, C>(
     for diagonal in [m_diag.as_mut(), s_diag.as_mut()].into_iter().flatten() {
         broadcast_array1(world, diagonal);
     }
+
+    // The variance is independent of the shift. Both backends use the same diagonal
+    // and apply the existing rank-two Woodbury inverse on their own vectors.
+    let variance = matches!(opts.preconditioner, SNOCIPreconditioner::FockScaled).then(|| {
+        let mut v = if world.rank() == 0 {
+            fock_variance(&op)
+        } else {
+            Array1::zeros(op.candidates.len())
+        };
+        broadcast_array1(world, &mut v);
+        v
+    });
 
     let rhs = v_omega_krylov.mapv(|x| -x);
     let mut one_body_scratch: Option<OneBodyScratch<T, R>> = one_body
@@ -489,6 +504,7 @@ fn solve_pt2_state<T, R, C>(
             build_preconditioner(
                 m_diag,
                 s_diag.as_ref(),
+                variance.as_ref(),
                 &krylov_projection,
                 opts.preconditioner,
                 imag_shift,
@@ -509,6 +525,15 @@ fn solve_pt2_state<T, R, C>(
             GMRESPrint::Hylleraas
         } else {
             GMRESPrint::Silent
+        };
+
+        // Flush the status before each Arnoldi step and the preconditioned cycle update
+        // so the work is visible in redirected output as well as on the terminal.
+        let announce_preconditioner = || {
+            if print != GMRESPrint::Silent {
+                println!("  Applying preconditioner...");
+                let _ = io::stdout().flush();
+            }
         };
 
         // The GPU solves the amplitude equation whenever it holds the operator.
@@ -552,13 +577,16 @@ fn solve_pt2_state<T, R, C>(
                 }
             };
 
-            // GMRES on GPU vectors, with the Woodbury preconditioner or none.
+            // GMRES on GPU vectors, with the chosen preconditioner or none.
             let result = time_call!(crate::timers::selected::add_gmres, {
                 gmres_with_restart(
                     space,
                     apply,
                     |x| match &prec {
-                        Some(prec) => prec.apply(space, x),
+                        Some(prec) => {
+                            announce_preconditioner();
+                            prec.apply(space, x)
+                        }
                         None => space.copy(x),
                     },
                     (&b, x0.as_ref()),
@@ -626,7 +654,10 @@ fn solve_pt2_state<T, R, C>(
                         &HostKrylov,
                         &mut apply,
                         |x| match &prec {
-                            Some(prec) => prec.apply(x),
+                            Some(prec) => {
+                                announce_preconditioner();
+                                prec.apply(x)
+                            }
                             None => x.clone(),
                         },
                         (&rhs, x0.as_ref()),
