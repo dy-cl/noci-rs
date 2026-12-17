@@ -290,6 +290,15 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
     type Vector = CudaSlice<R::Device>;
     type Basis = DeviceBasis<R>;
 
+    /// Wait for the stream shared by the preconditioner and operator.
+    /// # Panics
+    /// - If the GPU operation fails.
+    fn synchronise(&self) {
+        self.stream
+            .synchronize()
+            .expect("failed to synchronise the GMRES stream");
+    }
+
     /// Zero vector.
     /// # Arguments:
     /// - `self`: Vector space.
