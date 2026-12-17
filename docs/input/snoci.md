@@ -45,12 +45,17 @@ snoci = {
 | `imag_shift` | list of numbers | `{0.0}` | Imaginary level shifts. NOCI-PT2 is evaluated for each; the **last** drives selection and convergence. Any nonzero shift switches to complex arithmetic. An empty list means `{0.0}`. |
 | `roots` | list of integers | `{0}` | NOCI states to correct, counted from the lowest at `0`. Each listed state receives its own state-specific NOCI-PT2 correction, with its own generalised Fock operator, projector and GMRES solve; the Wick intermediates, candidate pool, candidate overlaps and $H_{ai}$ are shared. The **first** drives selection and convergence. Results print as `State(NOCI-PT2: n i: ε)` together with each state's $\langle S^2\rangle$. With `follow`, the list chooses the states at the first geometry only. |
 | `follow` | boolean | `true` | Follow the corrected states through a scan and through the SNOCI iterations: each later solve corrects the NOCI states with the largest overlaps $\lvert c_\text{prev}^\dagger S c\rvert$ with those corrected before, so the same states are corrected when their energy order changes. Each followed state prints its NOCI state and overlap. `false` corrects the listed roots by energy order everywhere. |
-| `preconditioner` | string | `"woodbury"` | GMRES preconditioner: `"none"`, `"diag"` (inverse diagonal of the projected operator) or `"woodbury"` (diagonal plus a rank-2 correction for the projection). `"none"` skips building the diagonals. |
+| `preconditioner` | string | `"woodbury"` | GMRES right preconditioner. Choose `"none"` to skip the diagonals, `"diag"` for the projected diagonal, `"woodbury"` for the diagonal and rank-two projection correction, or [`"fock-scaled"`](../methods/selected.md#fock-scaled-woodbury-preconditioning) to scale the Woodbury diagonal by the Fock variance. The last choice requires orthonormal orbitals within each parent frame. |
 | `full_m` | string | `"none"` | Store the full candidate–candidate operator ${}^{xJ,wI}M^{(k)}$: `"none"`, `"ram"` or `"disk"`. With `"none"`, products are formed on demand, in contraction form or from the factorised tables; without Wick intermediates this requires every pair of different references to be in contraction form. |
 | `factor_tables` | string | `"ram"` | Storage of the spin-factorised one-body tables used when `full_m = "none"`: `"none"`, `"ram"` or `"disk"`. Contracted blocks need no factor tables. For singles and doubles, SNOCI can also [group candidates by selected determinant](../methods/selected.md#selected-determinants-as-local-references) across orbital frames. SNOCI checks available memory before storing generator pairs or factor tables. |
 | `gmres.max_iter` | integer | `100` | Maximum cumulative GMRES iterations per solve, including restored iterations. |
 | `gmres.restart` | integer | `200` | Total Krylov dimension. [GMRES-DR](../methods/selected.md#deflated-restarting) retains up to one quarter of these directions, capped at 24, after an unconverged full cycle. |
 | `gmres.res_tol` | number | `1e-8` | GMRES residual RMS tolerance. |
+
+Rank 0 prints `Applying preconditioner...` before each application, including the
+solution update at the end of a GMRES cycle. The message is absent for `"none"`.
+The `Apply / s` timer starts after preconditioning. Use `Elapsed / s` to compare
+the cost of reaching the same true residual tolerance.
 
 Disk files for `full_m` and `factor_tables` are written to [`wicks.cachedir`](wicks.md). SNOCI
 runs with real and holomorphic references; holomorphic references always use complex arithmetic.

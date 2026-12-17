@@ -59,7 +59,7 @@ pub(in crate::noci::selected) use operators::{
     apply_factorised_omega_s, apply_factorised_shifted_omega_m,
     apply_factorised_shifted_omega_m_mpi, apply_shifted_omega_m, build_candidate_m,
     build_candidate_m_diag, build_candidate_s_diag, build_preconditioner, build_snoci_couplings,
-    projected_fock, projected_overlap, select_candidates,
+    fock_variance, projected_fock, projected_overlap, select_candidates,
 };
 #[cfg(feature = "gpu")]
 pub(in crate::noci::selected) use operators::{
