@@ -3,7 +3,6 @@
 // Standard library imports.
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::io::{self, Write};
 
 // External crate imports.
 #[cfg(feature = "gpu")]
@@ -527,15 +526,6 @@ fn solve_pt2_state<T, R, C>(
             GMRESPrint::Silent
         };
 
-        // Flush the status before each Arnoldi step and the preconditioned cycle update
-        // so the work is visible in redirected output as well as on the terminal.
-        let announce_preconditioner = || {
-            if print != GMRESPrint::Silent {
-                println!("  Applying preconditioner...");
-                let _ = io::stdout().flush();
-            }
-        };
-
         // The GPU solves the amplitude equation whenever it holds the operator.
         #[cfg(feature = "gpu")]
         let solved = device.as_ref().map(|(space, projection, one_body)| {
@@ -583,10 +573,7 @@ fn solve_pt2_state<T, R, C>(
                     space,
                     apply,
                     |x| match &prec {
-                        Some(prec) => {
-                            announce_preconditioner();
-                            prec.apply(space, x)
-                        }
+                        Some(prec) => prec.apply(space, x),
                         None => space.copy(x),
                     },
                     (&b, x0.as_ref()),
@@ -654,10 +641,7 @@ fn solve_pt2_state<T, R, C>(
                         &HostKrylov,
                         &mut apply,
                         |x| match &prec {
-                            Some(prec) => {
-                                announce_preconditioner();
-                                prec.apply(x)
-                            }
+                            Some(prec) => prec.apply(x),
                             None => x.clone(),
                         },
                         (&rhs, x0.as_ref()),

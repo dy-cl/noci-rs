@@ -60,6 +60,10 @@ pub trait KrylovSpace<T: NOCIScalar> {
     /// Orthonormal Arnoldi basis of one restart cycle.
     type Basis;
 
+    /// Wait for queued operations at the boundaries of a timed product.
+    /// Host operations already complete before returning.
+    fn synchronise(&self) {}
+
     /// Zero vector.
     /// # Arguments:
     /// - `self`: Vector space.
@@ -715,7 +719,7 @@ fn print_gmres_header(print: GMRESPrint) {
 /// - `restart_id`: GMRES restart cycle index.
 /// - `iter`: Total GMRES iteration index.
 /// - `residual_est`: Arnoldi/Givens residual estimate for the current Krylov solve.
-/// - `apply_secs`: Time spent applying the matrix-free operator on this iteration.
+/// - `apply_secs`: Time to apply the right preconditioner and the operator on this iteration.
 /// - `elapsed_secs`: Total elapsed GMRES wall time.
 /// # Returns:
 /// - `()`: Prints the GMRES iteration summary to standard output.
@@ -968,12 +972,17 @@ where
             leading,
             has_next,
         } = &mut cycle;
-        // Apply the right preconditioner first so Arnoldi sees A P^{-1}.
-        let z = space.precondition(q, k, precondition);
-
-        // Apply the expensive matrix-free operator.
+        // Time the full Arnoldi product `A M^{-1} q_k`. Only the reporting rank
+        // needs to wait for queued GPU work at the two timing boundaries.
+        if print != GMRESPrint::Silent {
+            space.synchronise();
+        }
         let t_apply = Instant::now();
+        let z = space.precondition(q, k, precondition);
         let mut w = apply(&z);
+        if print != GMRESPrint::Silent {
+            space.synchronise();
+        }
         let apply_secs = t_apply.elapsed().as_secs_f64();
 
         // Orthogonalise `A M^{-1} q_k` against the basis, filling the raw Hessenberg column.

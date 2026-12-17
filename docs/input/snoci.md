@@ -52,10 +52,9 @@ snoci = {
 | `gmres.restart` | integer | `200` | Total Krylov dimension. [GMRES-DR](../methods/selected.md#deflated-restarting) retains up to one quarter of these directions, capped at 24, after an unconverged full cycle. |
 | `gmres.res_tol` | number | `1e-8` | GMRES residual RMS tolerance. |
 
-Rank 0 prints `Applying preconditioner...` before each application, including the
-solution update at the end of a GMRES cycle. The message is absent for `"none"`.
-The `Apply / s` timer starts after preconditioning. Use `Elapsed / s` to compare
-the cost of reaching the same true residual tolerance.
+Each `Apply / s` entry covers the right preconditioner and the operator product
+for that GMRES step. On multiple GPUs this includes gathering the basis vector.
+`Elapsed / s` also includes orthogonalisation, cycle updates and true residual checks.
 
 Disk files for `full_m` and `factor_tables` are written to [`wicks.cachedir`](wicks.md). SNOCI
 runs with real and holomorphic references; holomorphic references always use complex arithmetic.
