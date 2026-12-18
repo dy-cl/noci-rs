@@ -1243,6 +1243,7 @@ dependencies = [
  "bincode",
  "hdf5",
  "itertools 0.13.0",
+ "lapack",
  "libcint",
  "memmap2",
  "mpi",

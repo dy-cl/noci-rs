@@ -15,6 +15,7 @@ rand = {version = "0.8", default-features = false}
 rand_xoshiro = {version = "0.6"}
 mpi = {version = "0.7", features = ["derive"]}
 ndarray-linalg = {version = "0.15", features = ["openblas-system"], default-features = false}
+lapack = "0.18"
 ndarray = {version = "0.15",   features = ["rayon", "serde"], default-features = false}
 serde = {version = "1", features = ["derive", "rc"]}
 serde_json = {version = "1", features = ["std"], default-features = false}
