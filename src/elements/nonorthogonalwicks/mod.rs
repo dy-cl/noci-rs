@@ -58,6 +58,8 @@ pub(crate) use types::{DiffSpinMeta, PairMeta, PairZeroCounts, SameSpinMeta};
 #[cfg(feature = "gnocc")]
 pub(crate) use view::SameSpinView;
 pub(crate) use view::WicksPairView;
+#[cfg(feature = "gpu")]
+pub(crate) use view::{DeviceRdmFundamentals, DeviceWicks};
 
 // Public function re-exports.
 pub use shared::build_wicks_shared;

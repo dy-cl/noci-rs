@@ -1,5 +1,14 @@
 // noci/selected/operators.rs
 
+#[cfg(feature = "gpu")]
+mod device;
+
+// Restricted function re-exports.
+#[cfg(feature = "gpu")]
+pub(in crate::noci::selected) use device::{
+    apply_factorised_shifted_omega_m_device, apply_factorised_shifted_omega_m_mpi_device,
+};
+
 // Standard library imports.
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -13,6 +22,8 @@ use rayon::prelude::*;
 
 // Crate-root imports.
 use crate::NOCIScalar;
+#[cfg(feature = "gpu")]
+use crate::determinant::DeviceNOCISpace;
 use crate::determinant::NOCIIndex;
 use crate::elements::calculate_pairs;
 use crate::elements::nonorthogonalwicks::WickScratchSpin;
@@ -20,6 +31,8 @@ use crate::elements::{
     DetPair, Fock, FockData, HamiltonianOverlap, NOCIData, Overlap, PairOperator,
 };
 use crate::mpiutils::all_reduce_array1;
+#[cfg(feature = "gpu")]
+use crate::noci::DeviceNOCIRows;
 use crate::noci::contract_noci_rows;
 use crate::noci::{OneBodyFactorisation, OneBodyScratch};
 use crate::time_call;
@@ -95,6 +108,7 @@ impl<T: NOCIScalar> CandidateM<T> {
 /// - `candidates`: Candidate determinant space.
 /// - `coeffs`: Current-space NOCI eigenvector.
 /// - `e_noci`: Current selected-space NOCI energy.
+/// - `spaces`: Sorted selected and candidate subsets reused on the GPU across roots.
 /// # Returns:
 /// - `(PT2Projection<T>, Array1<T>)`: Projection contractions used to form `M^\Omega`, and the
 ///   projected coupling vector `V^\Omega`.
@@ -105,35 +119,77 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
     candidates: &[NOCIIndex],
     coeffs: &Array1<T>,
     e_noci: f64,
+    #[cfg(feature = "gpu")] spaces: Option<&(DeviceNOCISpace, DeviceNOCISpace)>,
 ) -> (PT2Projection<T>, Array1<T>) {
     time_call!(crate::timers::selected::add_build_snoci_couplings, {
         let op = Fock { fock, shift: 0.0 };
-        let fock_row = |y: &mut T, f: T, c: T| *y += f * c;
+        // Contract the same selected and candidate rows in vector order on either backend.
+        let host = || {
+            let fock_rows = |left: &[NOCIIndex]| {
+                contract_noci_rows(
+                    data,
+                    &op,
+                    left,
+                    selected_space,
+                    coeffs,
+                    |y: &mut T, f, c| *y += f * c,
+                )
+            };
+            let f_i0 = fock_rows(selected_space);
+            let f_a0 = fock_rows(candidates);
+            let (v_a, s_a0): (Vec<T>, Vec<T>) = contract_noci_rows(
+                data,
+                &HamiltonianOverlap,
+                candidates,
+                selected_space,
+                coeffs,
+                |y: &mut (T, T), (h, s), c| {
+                    y.0 += h * c;
+                    y.1 += s * c;
+                },
+            )
+            .into_iter()
+            .unzip();
+            (f_i0, f_a0, v_a, s_a0)
+        };
+
+        #[cfg(feature = "gpu")]
+        let rows = spaces.and_then(|(selected, pool)| {
+            let device = DeviceNOCIRows::new(data, Some(fock))?
+                .inspect_err(|e| {
+                    println!("  GPU unavailable for the couplings ({e}), using the host.")
+                })
+                .ok()?;
+            let fock_rows = |left| {
+                device
+                    .contract_noci_rows_fock(
+                        data,
+                        left,
+                        (selected_space, selected),
+                        coeffs,
+                        op.shift,
+                    )
+                    .expect("GPU Fock rows failed")
+            };
+            let f_i0 = fock_rows(selected);
+            let f_a0 = fock_rows(pool);
+            let (v_a, s_a0) = device
+                .contract_noci_rows_hamiltonian_overlap(data, pool, selected, coeffs)
+                .expect("GPU Hamiltonian rows failed");
+            Some((f_i0, f_a0, v_a, s_a0))
+        });
+        #[cfg(feature = "gpu")]
+        let (f_i0, f_a0, v_a, s_a0) = rows.unwrap_or_else(host);
+        #[cfg(not(feature = "gpu"))]
+        let (f_i0, f_a0, v_a, s_a0) = host();
 
         // `E_0 = \sum_{ij} c_i^* F_{ij} c_j` and `F_{a0}` from the Fock rows.
-        let f_i0 = contract_noci_rows(data, &op, selected_space, selected_space, coeffs, fock_row);
         let e0 = coeffs
             .iter()
             .zip(&f_i0)
             .fold(T::from_real(0.0), |acc, (&c, &f)| acc + c.conj() * f);
         let e0 = e0.into().re;
-
-        let f_a0 = contract_noci_rows(data, &op, candidates, selected_space, coeffs, fock_row);
         let f_a0 = Array1::from(f_a0);
-
-        // `V_a` and `S_{a0}` from the fused Hamiltonian and overlap rows.
-        let hs = contract_noci_rows(
-            data,
-            &HamiltonianOverlap,
-            candidates,
-            selected_space,
-            coeffs,
-            |y: &mut (T, T), (h, s), c| {
-                y.0 += h * c;
-                y.1 += s * c;
-            },
-        );
-        let (v_a, s_a0): (Vec<T>, Vec<T>) = hs.into_iter().unzip();
         let (v_a, s_a0) = (Array1::from(v_a), Array1::from(s_a0));
 
         // `V^\Omega_a = V_a - E_{\text{NOCI}} S_{a0}`, and the projection with
@@ -341,21 +397,6 @@ pub(in crate::noci::selected) fn build_candidate_s_diag<T: NOCIScalar>(
         );
 
     Array1::from_vec(diag)
-}
-
-/// Build unprojected candidate-candidate diagonals from factorised `F + \lambda S` and `S`.
-/// # Arguments:
-/// - `op`: Candidate operator whose diagonals are requested.
-/// - `one_body`: Cached spin-factorised one-body operator.
-/// - `lambda`: Scalar overlap shift in `F + \lambda S`.
-/// # Returns:
-/// - `(Array1<T>, Array1<T>)`: Diagonal of `F + \lambda S` and diagonal of `S`.
-pub(in crate::noci::selected) fn build_factorised_candidate_diags<T: NOCIScalar>(
-    op: &PT2ProjectedOperator<'_, '_, '_, T>,
-    one_body: &OneBodyFactorisation<T>,
-    lambda: T,
-) -> (Array1<T>, Array1<T>) {
-    one_body.one_body_diagonals(op.data, op.fock, lambda)
 }
 
 /// Apply the rows of a Hermitian candidate-candidate matrix `A_{ab} = \langle a|\hat O|b\rangle`
@@ -677,7 +718,7 @@ where
     let sx = p.s_0a.dot(x);
     let fx = p.f_0a.dot(x);
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
-    let mut y = one_body.apply_one_body(x, op.data, op.fock, lambda, scratch, (0, 1));
+    let mut y = one_body.apply_one_body(x, op.data, lambda, scratch, (0, 1));
     apply_projection_correction(&mut y, p, sx, fx, R::from_imag(imag_shift));
     y
 }
@@ -718,7 +759,6 @@ where
     let partial = one_body.apply_one_body(
         x,
         op.data,
-        op.fock,
         lambda,
         scratch,
         (world.rank() as usize, world.size() as usize),
@@ -812,8 +852,8 @@ where
     let partition = (world.rank() as usize, world.size() as usize);
 
     // `S x` as the difference of the one-body products at `\lambda = 1` and `\lambda = 0`.
-    let fsx = one_body.apply_one_body(x, op.data, op.fock, R::from_real(1.0), scratch, partition);
-    let fx = one_body.apply_one_body(x, op.data, op.fock, R::from_real(0.0), scratch, partition);
+    let fsx = one_body.apply_one_body(x, op.data, R::from_real(1.0), scratch, partition);
+    let fx = one_body.apply_one_body(x, op.data, R::from_real(0.0), scratch, partition);
     let mut y = all_reduce_array1(world, fsx - fx);
 
     // Remove the component along the zeroth-order state.

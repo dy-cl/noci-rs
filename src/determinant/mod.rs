@@ -22,8 +22,12 @@ pub use space::{NOCIIndex, NOCISpace};
 // Crate-visible type re-exports.
 pub(crate) use auxiliary::{AuxiliaryIndex, AuxiliarySpace, AuxiliarySpinStringIndex};
 pub(crate) use connection::ConnectionState;
+#[cfg(feature = "gpu")]
+pub(crate) use space::DeviceNOCISpace;
 pub(crate) use space::NOCISpinStringIndex;
 pub(crate) use state::{
     DeterminantData, DeterminantState, ParentSpinStrings, SpinStringData, SpinStringIndex,
     SpinStringPair, SpinStringState,
 };
+#[cfg(feature = "gpu")]
+pub(crate) use state::{DeviceDeterminant, DeviceSpinString};

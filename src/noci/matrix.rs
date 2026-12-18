@@ -1,5 +1,12 @@
 // noci/matrix.rs
 
+#[cfg(feature = "gpu")]
+mod device;
+
+// Crate-visible type re-exports.
+#[cfg(feature = "gpu")]
+pub(crate) use device::DeviceNOCIRows;
+
 // Standard library imports.
 use std::time::{Duration, Instant};
 
@@ -382,8 +389,38 @@ pub fn build_noci_hs<T: NOCIScalar>(
             return (h, s, dt);
         }
 
-        // Assemble ordinary H and S elements directly into the dense matrices.
+        // Assemble ordinary H and S elements directly into the dense matrices, on the GPU when it
+        // holds the Wick intermediates.
+        #[cfg(feature = "gpu")]
+        let device = match DeviceNOCIRows::new(data, None) {
+            Some(Ok(device)) => Some(device),
+            Some(Err(e)) => {
+                println!(
+                    "  GPU unavailable for the Hamiltonian and overlap ({e}); using the host."
+                );
+                None
+            }
+            None => None,
+        };
+
+        // `H` and `S` with the time taken, on the GPU when it is available.
+        #[cfg(feature = "gpu")]
+        let elements = device.map(|device| {
+            let t0 = Instant::now();
+            let (h, s) = device
+                .build_noci_hs(data, left, right, symmetric)
+                .expect("GPU Hamiltonian and overlap failed");
+
+            (h, s, t0.elapsed())
+        });
+
+        // Otherwise, or without the `gpu` feature, on the host.
+        #[cfg(feature = "gpu")]
+        let (mut h, mut s, dt) = elements
+            .unwrap_or_else(|| calculate_matrix_elements_dense(data, left, right, symmetric));
+        #[cfg(not(feature = "gpu"))]
         let (mut h, mut s, dt) = calculate_matrix_elements_dense(data, left, right, symmetric);
+
         scatter_matrix_elements_dense(&mut h, &mut s, symmetric);
 
         if data.input.write.write_matrices {
