@@ -5,7 +5,9 @@
 - Rust 1.90.0 with Cargo. The repository's `rust-toolchain.toml` selects this toolchain
   automatically when you use `rustup`.
 - HDF5 development libraries compatible with the `hdf5` Rust crate.
-- OpenBLAS and LAPACK.
+- OpenBLAS and LAPACK. On Linux with glibc, `liblapacke64.so.3` (Ubuntu package
+  `liblapacke64`) enables divide and conquer for matrices of order 32,767 and above.
+  Without it, large matrices use the existing EVR driver.
 - An MPI compiler and runtime.
 - MolSSI Basis Set Exchange data {cite}`pritchard2019` for the named basis sets used by
   libcint {cite}`sun2015`.

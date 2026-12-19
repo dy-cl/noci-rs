@@ -2,8 +2,12 @@
 
 // Standard library imports.
 use std::any::Any;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use std::{any::TypeId, ffi::c_char, sync::OnceLock};
 
 // External crate imports.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use libloading::os::unix::Library;
 use ndarray::{Array1, Array2, ArrayBase, Axis, Data, Ix1, Ix2, ShapeBuilder};
 use ndarray_linalg::{AllocatedArray, Eig, Eigh, EighInto, Inverse, UPLO};
 use num_complex::Complex64;
@@ -11,6 +15,10 @@ use rayon::prelude::*;
 
 // Crate-root imports.
 use crate::StateScalar;
+
+/// ILP64 signature shared by LAPACKE_dsyevd and LAPACKE_zheevd.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type Evd64<T> = unsafe extern "C" fn(i32, c_char, c_char, i64, *mut T, i64, *mut f64) -> i64;
 
 /// Compute the dot product of two real contiguous vectors.
 /// This kernel uses multiple accumulators so LLVM can more easily vectorise
@@ -376,9 +384,49 @@ fn hermitian_eigh<T: StateScalar>(
         return af.eigh_into(uplo).unwrap();
     }
 
-    // The divide-and-conquer workspace must fit a 32-bit LAPACK integer
-    // even for a workspace query. Use the EVR drivers for larger matrices.
+    // The divide-and-conquer workspace exceeds a signed 32-bit integer at n = 32767.
     let divide = 1 + 6 * n + 2 * n * n <= i32::MAX as usize;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if !divide && a.is_square() {
+        const COLMAJOR: i32 = 102;
+        static LAPACK: OnceLock<Option<Library>> = OnceLock::new();
+
+        // SAFETY: a separate namespace isolates the LP64 symbols used by ndarray.
+        // Only a valid handle is transferred to Library, once for the whole process.
+        let lib = LAPACK.get_or_init(|| unsafe {
+            let path = c"liblapacke64.so.3";
+            let handle = libc::dlmopen(libc::LM_ID_NEWLM, path.as_ptr(), libc::RTLD_NOW);
+            (!handle.is_null()).then(|| Library::from_raw(handle))
+        });
+
+        let name = if TypeId::of::<T>() == TypeId::of::<f64>() {
+            Some(b"LAPACKE_dsyevd")
+        } else if TypeId::of::<T>() == TypeId::of::<Complex64>() {
+            Some(b"LAPACKE_zheevd")
+        } else {
+            None
+        };
+
+        // SAFETY: the symbol matches T and the library stays loaded for the process lifetime.
+        if let (Some(lib), Some(name)) = (lib, name)
+            && let Ok(evd) = unsafe { lib.get::<Evd64<T>>(name) }
+        {
+            let mut w = Array1::zeros(n);
+            let job = b'V' as c_char;
+            let tri = uplo as c_char;
+            let n = n as i64;
+
+            // SAFETY: af is square and column-major and w holds all n eigenvalues.
+            let info = unsafe { evd(COLMAJOR, job, tri, n, af.as_mut_ptr(), n, w.as_mut_ptr()) };
+            if info == 0 {
+                return (w, af);
+            }
+
+            // Restore the input before retrying with EVR.
+            af.assign(a);
+        }
+    }
 
     let matrix = &mut af as &mut dyn Any;
     let values = if let Some(real) = matrix.downcast_mut::<Array2<f64>>() {
