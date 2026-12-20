@@ -66,7 +66,7 @@ pub(crate) fn branch_pairs(
 /// `{}^{\chi_\eta\chi_z,\chi_\xi\chi_y}\mathcal J_{\eta z,\xi y}^{(m_1,m_2,m_3,m_4)}`
 /// ` = {}^{\chi_\xi\chi_y,\chi_\eta\chi_z}\mathcal J_{\xi y,\eta z}^{(m_3,m_4,m_1,m_2)}`
 /// `reduces the 16 possible combinations with m_i \in \{0,1\} to the ten combinations stored here.`
-pub(crate) const SAME_SPIN_J_BRANCHES: [(usize, usize, usize, usize); 10] = [
+pub(crate) const SAMESPINJBRANCHES: [(usize, usize, usize, usize); 10] = [
     (0, 0, 0, 0),
     (0, 0, 0, 1),
     (0, 0, 1, 0),
@@ -104,7 +104,7 @@ pub struct SameSpinBuild<T: NOCIScalar> {
     /// `Same-spin one-column intermediates {}^{\chi_\eta\chi_z}\mathcal V_{\eta z}^{(m_i,m_j,m_k)}.`
     pub v: [[[Array2<T>; 2]; 2]; 2],
     /// Sparse symmetry-reduced same-spin two-column intermediates. Each entry contains the
-    /// `SAME_SPIN_J_BRANCHES` slot and corresponding
+    /// `SAMESPINJBRANCHES` slot and corresponding
     /// `{}^{\chi_\eta\chi_z,\chi_\xi\chi_y}\mathcal J` tensor, with unreachable branches omitted.
     pub j: Vec<(usize, Array4<T>)>,
     /// Product of the non-zero singular values forming the magnitude of the reduced overlap.
@@ -333,9 +333,9 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
         // `{}^{\chi_\eta\chi_z,\chi_\xi\chi_y}\mathcal J_{\eta z,\xi y}^{(m_1,m_2,m_3,m_4)}`
         // `[\mathcal C,\mathcal A,\mathcal D,\mathcal B]`. The direct and exchange AO-integral
         // transformations are evaluated separately and then antisymmetrised. Only the ten
-        // symmetry-unique distributions in `SAME_SPIN_J_BRANCHES` are stored, and branches
+        // symmetry-unique distributions in `SAMESPINJBRANCHES` are stored, and branches
         // requiring more than `m` assigned zero-overlap orbital pairs are omitted.
-        let combos: Vec<(usize, (usize, usize, usize, usize))> = SAME_SPIN_J_BRANCHES
+        let combos: Vec<(usize, (usize, usize, usize, usize))> = SAMESPINJBRANCHES
             .iter()
             .copied()
             .enumerate()

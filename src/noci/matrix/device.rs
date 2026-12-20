@@ -103,6 +103,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// - `fock`: Current generalised-Fock data, for the Fock rows.
     /// # Returns:
     /// - `Result<DeviceNOCIRows, DriverError>`: The GPU rows.
+    /// # Errors:
+    /// - The device cannot allocate or copy the operator data.
     fn upload(fock: Option<&FockData<'_, T>>) -> Result<Self, DriverError> {
         let device = Device::new()?;
         let fock_mocache = fock
@@ -132,6 +134,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// - `shift`: Overlap shift of the Fock operator.
     /// # Returns:
     /// - `Result<Vec<T>, DriverError>`: Contracted rows in the order of `left`.
+    /// # Errors:
+    /// - A Fock product or a transfer of the resulting rows fails.
     pub(crate) fn contract_noci_rows_fock(
         &self,
         data: &NOCIData<'_, T>,
@@ -201,6 +205,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// # Returns:
     /// - `Result<(Vec<T>, Vec<T>), DriverError>`: Contracted Hamiltonian and overlap rows in the
     ///   order of `left`.
+    /// # Errors:
+    /// - The joint product or a transfer of either result fails.
     pub(crate) fn contract_noci_rows_hamiltonian_overlap(
         &self,
         data: &NOCIData<'_, T>,
@@ -266,6 +272,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// # Returns:
     /// - `Result<(Array2<T>, Array2<T>), DriverError>`: Hamiltonian and overlap blocks in the order
     ///   of `left` and `right`.
+    /// # Errors:
+    /// - Construction or transfer of the Hamiltonian or overlap block fails.
     pub(crate) fn build_noci_hs(
         &self,
         data: &NOCIData<'_, T>,
@@ -409,6 +417,8 @@ impl<T: NOCIScalar> DeviceSpinRows<T> {
     /// - `batch`: The call's sorted determinants and grid.
     /// # Returns:
     /// - `Result<DeviceSpinRows<T>, DriverError>`: The spin strings and factor rows on the GPU.
+    /// # Errors:
+    /// - Allocation or transfer of the device data fails.
     fn new(
         device: &Device,
         data: &NOCIData<'_, T>,

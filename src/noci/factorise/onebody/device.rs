@@ -221,6 +221,8 @@ impl DeviceOneBodyLayout {
     /// - `alpha`: Whether alpha is the first spin.
     /// # Returns:
     /// - `Result<DeviceOneBodyLayout, DriverError>`: The layout on the GPU.
+    /// # Errors:
+    /// - Allocation or transfer of the device data fails.
     fn new(
         device: &Device,
         parents: (&ParentSpinSpace, &ParentSpinSpace),
@@ -322,6 +324,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `fock`: Fock data the factorisation was built from.
     /// # Returns:
     /// - `Result<DeviceOneBodyFactorisation<T>, DriverError>`: The device operator.
+    /// # Errors:
+    /// - The device cannot allocate or copy the operator data.
     fn upload(
         one_body: &OneBodyFactorisation<T>,
         data: &NOCIData<'_, T>,
@@ -543,6 +547,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `self`: Device operator.
     /// # Returns:
     /// - `Result<&DeviceOneBodyKernels, DriverError>`: The kernels compiled for `T` and `R`.
+    /// # Errors:
+    /// - The module or one of its required kernels cannot be loaded.
     fn kernels<R: NOCIScalar>(&self) -> Result<&DeviceOneBodyKernels, DriverError> {
         // Real Krylov scalars take slot `0` and complex ones slot `1`.
         let slot = &self.kernels[R::LANES - 1];
@@ -569,6 +575,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `self`: Device operator.
     /// # Returns:
     /// - `Result<DeviceOneBodyScratch<R>, DriverError>`: Zeroed buffers.
+    /// # Errors:
+    /// - Workspace for the contraction cannot be allocated.
     pub(super) fn scratch<R: NOCIScalar>(&self) -> Result<DeviceOneBodyScratch<R>, DriverError> {
         let stream = &self.device.stream;
 
@@ -591,6 +599,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// # Returns:
     /// - `Result<CudaSlice<R::Device>, DriverError>`: The partial or complete product `y` on the
     ///   GPU.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     pub(crate) fn apply_one_body<R: NOCIScalar>(
         &self,
         wicks: Option<&DeviceWicks<T>>,
@@ -686,6 +696,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `data`: Shared NOCI data with the GPU copy of the Wick intermediates, if any.
     /// # Returns:
     /// - `Result<(Vec<T>, Vec<T>), DriverError>`: Diagonal of `F` and diagonal of `S`.
+    /// # Errors:
+    /// - A diagonal kernel or a transfer of the results fails.
     pub(crate) fn diagonals_device(
         &self,
         data: &NOCIData<'_, T>,
@@ -836,6 +848,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `partition`: Worker index and worker count for target first-spin rows.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds this pair's contribution into `y`.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     #[allow(clippy::too_many_arguments)]
     fn apply_one_body_transient<R: NOCIScalar>(
         &self,
@@ -909,6 +923,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `partition`: Worker index and worker count for target alpha rows.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds this pair's contribution into `y`.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     fn apply_one_body_orthogonal<R: NOCIScalar>(
         &self,
         kernels: &DeviceOneBodyKernels,

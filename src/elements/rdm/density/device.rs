@@ -53,6 +53,8 @@ unsafe impl DeviceRepr for DeviceLoweredOrbitals {}
 /// - `c`: Coefficients of the NOCI wavefunction.
 /// # Returns:
 /// - `Result<(Array2<T>, Array2<T>), DriverError>`: Alpha and beta AO density matrices.
+/// # Errors:
+/// - A density kernel, allocation or transfer fails.
 pub(super) fn noci_density_device<T: NOCIScalar>(
     data: &NOCIData<'_, T>,
     states: &[NOCIIndex],

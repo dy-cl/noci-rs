@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use crate::NOCIScalar;
 
 const SMALL: f64 = 1e-14_f64;
-const PRINT_STRIDE: usize = 1usize;
+const PRINTSTRIDE: usize = 1usize;
 /// Vector entries per Rayon task. Fixed, so every reduction sums in the same order whatever the
 /// thread count.
 const CHUNK: usize = 4096;
@@ -834,7 +834,7 @@ where
         let iter = params.total_iter + k + 1;
 
         if print != GMRESPrint::Silent
-            && (k == 0 || iter.is_multiple_of(PRINT_STRIDE) || residual_est <= tol)
+            && (k == 0 || iter.is_multiple_of(PRINTSTRIDE) || residual_est <= tol)
         {
             print_gmres_iteration(
                 print,
