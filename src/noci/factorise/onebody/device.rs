@@ -24,7 +24,7 @@ use cudarc::driver::{
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::determinant::{DeviceDeterminant, NOCIIndex, SpinStringData};
+use crate::determinant::{DeviceNOCISpace, NOCIIndex, SpinStringData};
 use crate::elements::nonorthogonalwicks::DeviceWicks;
 use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
 use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
@@ -47,13 +47,7 @@ const THREADS: u32 = 128;
 const BLOCKS: usize = 4;
 
 /// Combined storage budget for a batch of overlap and Fock rows. A single wider row still fits.
-const FACTOR_BATCH_BYTES: usize = 16 * 1024 * 1024;
-
-/// Number of complete rows of `nsource` factors that fit in the combined byte budget.
-/// A row wider than the budget runs on its own.
-fn factor_batch_rows<T>(nsource: usize) -> usize {
-    (FACTOR_BATCH_BYTES / (2 * size_of::<T>()) / nsource.max(1)).max(1)
-}
+const FACTORBATCHBYTES: usize = 16 * 1024 * 1024;
 
 /// Determinant layout of one parent pair contracted in factorised form, with the first spin the one
 /// contracted first: alpha for alpha-first pairs and beta for beta-first pairs. Factorised and
@@ -115,48 +109,6 @@ struct DeviceFactorStrings {
     orbitals: CudaSlice<[u8; 2]>,
     /// Maximum excitation rank, used to size the generic Wick workspace.
     max_rank: usize,
-}
-
-impl DeviceFactorStrings {
-    /// Upload the host's excitation cache, expanding higher ranks once from their complete masks.
-    fn new(
-        device: &Device,
-        reps: &[SpinStringData],
-    ) -> Result<Self, DriverError> {
-        let mut states = Vec::with_capacity(reps.len());
-        let mut orbitals = Vec::new();
-        let mut max_rank = 0;
-        for rep in reps {
-            let cache = &rep.cache;
-            let rank = usize::from(cache.rank);
-            max_rank = max_rank.max(rank);
-            states.push(FactorString {
-                offset: orbitals.len() as u64,
-                rank: rank as u64,
-                phase: rep.phase,
-            });
-            if rank <= cache.holes.len() {
-                orbitals.extend((0..rank).map(|k| [cache.holes[k], cache.particles[k]]));
-            } else {
-                orbitals.extend(
-                    rep.excitation
-                        .holes
-                        .ones()
-                        .zip(rep.excitation.parts.ones())
-                        .map(|(hole, particle)| [hole as u8, particle as u8]),
-                );
-            }
-        }
-        // Keep a valid base pointer even when all strings are unexcited.
-        if orbitals.is_empty() {
-            orbitals.push([0, 0]);
-        }
-        Ok(Self {
-            states: device.stream.clone_htod(&states)?,
-            orbitals: device.stream.clone_htod(&orbitals)?,
-            max_rank,
-        })
-    }
 }
 
 /// Strings for one spin contraction and the order needed by its runtime-rank evaluator.
@@ -278,6 +230,55 @@ pub(crate) struct DeviceOneBodyFactorisation<T: NOCIScalar> {
     kernels: [OnceLock<DeviceOneBodyKernels>; 2],
 }
 
+impl DeviceFactorStrings {
+    /// Upload the host's excitation cache, expanding higher ranks once from their complete masks.
+    /// # Arguments:
+    /// - `device`: GPU receiving the string data.
+    /// - `reps`: Spin strings in the parent layout.
+    /// # Returns:
+    /// - `Self`: Device descriptors and contiguous orbital labels.
+    /// # Errors:
+    /// - Allocation or transfer of the device data fails.
+    fn new(
+        device: &Device,
+        reps: &[SpinStringData],
+    ) -> Result<Self, DriverError> {
+        let mut states = Vec::with_capacity(reps.len());
+        let mut orbitals = Vec::new();
+        let mut max_rank = 0;
+        for rep in reps {
+            let cache = &rep.cache;
+            let rank = usize::from(cache.rank);
+            max_rank = max_rank.max(rank);
+            states.push(FactorString {
+                offset: orbitals.len() as u64,
+                rank: rank as u64,
+                phase: rep.phase,
+            });
+            if rank <= cache.holes.len() {
+                orbitals.extend((0..rank).map(|k| [cache.holes[k], cache.particles[k]]));
+            } else {
+                orbitals.extend(
+                    rep.excitation
+                        .holes
+                        .ones()
+                        .zip(rep.excitation.parts.ones())
+                        .map(|(hole, particle)| [hole as u8, particle as u8]),
+                );
+            }
+        }
+        // Keep a valid base pointer even when all strings are unexcited.
+        if orbitals.is_empty() {
+            orbitals.push([0, 0]);
+        }
+        Ok(Self {
+            states: device.stream.clone_htod(&states)?,
+            orbitals: device.stream.clone_htod(&orbitals)?,
+            max_rank,
+        })
+    }
+}
+
 impl DeviceOneBodyLayout {
     /// Upload the determinant layout of one parent pair contracted in factorised form, with the
     /// sources grouped by second-spin string so column `s_2` of `D_{s_1 s_2}` is contiguous.
@@ -288,6 +289,8 @@ impl DeviceOneBodyLayout {
     /// - `target_entries`: Targets in the order consumed by the second contraction.
     /// # Returns:
     /// - `Result<DeviceOneBodyLayout, DriverError>`: The layout on the GPU.
+    /// # Errors:
+    /// - Allocation or transfer of the device data fails.
     fn new(
         device: &Device,
         parents: (&ParentSpinSpace, &ParentSpinSpace),
@@ -390,6 +393,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `fock`: Fock data the factorisation was built from.
     /// # Returns:
     /// - `Result<DeviceOneBodyFactorisation<T>, DriverError>`: The device operator.
+    /// # Errors:
+    /// - The device cannot allocate or copy the operator data.
     fn upload(
         one_body: &OneBodyFactorisation<T>,
         data: &NOCIData<'_, T>,
@@ -590,7 +595,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         // The factor-row grid aims for `BLOCKS` resident blocks per multiprocessor, and the
         // diagonal pairs of orthonormal parents read their Slater-Condon integrals.
         let grid = (BLOCKS * device.sms).max(1) as u32;
-        let orthogonal = DeviceOrthogonal::new(stream, data, Some(fock))?;
+        let orthogonal = DeviceOrthogonal::build_fock_mo_cache_device(stream, fock.fock_mocache)?;
 
         Ok(Self {
             kernels: [OnceLock::new(), OnceLock::new()],
@@ -612,6 +617,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `self`: Device operator.
     /// # Returns:
     /// - `Result<&DeviceOneBodyKernels, DriverError>`: The kernels compiled for `T` and `R`.
+    /// # Errors:
+    /// - The module or one of its required kernels cannot be loaded.
     fn kernels<R: NOCIScalar>(&self) -> Result<&DeviceOneBodyKernels, DriverError> {
         // Real Krylov scalars take slot `0` and complex ones slot `1`.
         let slot = &self.kernels[R::LANES - 1];
@@ -638,6 +645,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `self`: Device operator.
     /// # Returns:
     /// - `Result<DeviceOneBodyScratch<R>, DriverError>`: Zeroed buffers.
+    /// # Errors:
+    /// - Workspace for the contraction cannot be allocated.
     pub(super) fn scratch<R: NOCIScalar>(&self) -> Result<DeviceOneBodyScratch<R>, DriverError> {
         let stream = &self.device.stream;
 
@@ -660,6 +669,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// # Returns:
     /// - `Result<CudaSlice<R::Device>, DriverError>`: The partial or complete product `y` on the
     ///   GPU.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     pub(crate) fn apply_one_body<R: NOCIScalar>(
         &self,
         wicks: Option<&DeviceWicks<T>>,
@@ -754,6 +765,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `data`: Shared NOCI data with the GPU copy of the Wick intermediates, if any.
     /// # Returns:
     /// - `Result<(Vec<T>, Vec<T>), DriverError>`: Diagonal of `F` and diagonal of `S`.
+    /// # Errors:
+    /// - A diagonal kernel or a transfer of the results fails.
     pub(crate) fn diagonals_device(
         &self,
         data: &NOCIData<'_, T>,
@@ -762,30 +775,24 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         let stream = &self.device.stream;
         let ndet = data.space.len();
 
-        // Every determinant in vector order, with the largest excitation rank of either spin
-        // bounding the contraction order of a diagonal pair.
-        let indices = (0..ndet).map(NOCIIndex).collect::<Vec<_>>();
-        let dets = indices
-            .iter()
-            .map(|&i| DeviceDeterminant::new(data.space, i))
-            .collect::<Vec<_>>();
-        let rank = indices
-            .iter()
-            .map(|&i| {
-                let alpha = usize::from(data.space.alpha(i).data.cache.rank);
-                let beta = usize::from(data.space.beta(i).data.cache.rank);
-                alpha.max(beta)
-            })
-            .max()
-            .unwrap_or(0);
+        // The coupling and diagonal kernels use the same determinant records. Outside
+        // SNOCI the factorisation may also be built without precomputed coupling rows.
+        let owned;
+        let rows = if let Some(rows) = data.device_space {
+            rows
+        } else {
+            let indices = (0..ndet).map(NOCIIndex).collect::<Vec<_>>();
+            owned = DeviceNOCISpace::new(stream, data.space, &indices)?;
+            &owned
+        };
+        let rank = rows.rank;
 
         // A diagonal pair contracts both strings of a spin, so `L = 2 \max(\text{rank})`, with
         // `11 L^2 + 2 L` Wick scratch entries for every thread of the grid.
         let lmax = (2 * rank).max(1);
         let wick = (11 * lmax * lmax + 2 * lmax) * self.grid as usize * THREADS as usize;
 
-        // Upload the determinants and allocate the Wick scratch and both diagonals.
-        let dets = stream.clone_htod(&dets)?;
+        // Allocate the Wick scratch and both diagonals.
         let mut scratch = stream.alloc_zeros::<T::Device>(wick)?;
         let mut f_diag = stream.alloc_zeros::<T::Device>(ndet.max(1))?;
         let mut s_diag = stream.alloc_zeros::<T::Device>(ndet.max(1))?;
@@ -815,7 +822,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         launch
             .arg(&self.orthogonal.parents)
             .arg(&self.orthogonal.integrals);
-        launch.arg(&dets).arg(&ndet64);
+        launch.arg(&rows.determinants).arg(&ndet64);
         launch.arg(&mut scratch).arg(&lmax64);
         launch.arg(&mut f_diag).arg(&mut s_diag);
         unsafe { launch.launch(config) }?;
@@ -826,12 +833,25 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         f_diag.truncate(ndet);
         s_diag.truncate(ndet);
 
-        Ok((f_diag, s_diag))
+        Ok((rows.unsort(f_diag), rows.unsort(s_diag)))
     }
 
     /// Contract `(F_1 D, S_1 D)` for the global target `rows` into `scratch`.
     /// Row zero of each factor buffer corresponds to `rows.start`. The two intermediates keep
     /// global row indices so the second contraction can gather any owned first-spin row.
+    /// # Arguments:
+    /// - `self`: Device operator.
+    /// - `kernels`: Kernels for this scalar combination.
+    /// - `layout`: String and determinant indices of the parent pair.
+    /// - `factors`: Overlap and Fock factors of the first spin.
+    /// - `x`: Input amplitudes.
+    /// - `rows`: First-spin target rows in the current batch.
+    /// - `scratch`: Intermediates for the second contraction.
+    /// - `partition`: Worker index and number of workers.
+    /// # Returns:
+    /// - `()`: Writes the two first-spin intermediates.
+    /// # Errors:
+    /// - The first-spin contraction kernel cannot be launched.
     #[allow(clippy::too_many_arguments)]
     fn contract_first<R: NOCIScalar>(
         &self,
@@ -861,6 +881,21 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// Accumulate the targets that use these second-spin rows, one warp per determinant.
     /// `targets` indexes the pair's determinant layout and `row_start` is the global
     /// second-spin string at row zero of both factor buffers.
+    /// # Arguments:
+    /// - `self`: Device operator.
+    /// - `kernels`: Kernels for this scalar combination.
+    /// - `layout`: String and determinant indices of the parent pair.
+    /// - `factors`: Overlap and Fock factors of the second spin.
+    /// - `y`: Accumulated product.
+    /// - `lambda`: Coefficient of the overlap.
+    /// - `row_start`: Global index of the first factor row.
+    /// - `targets`: Target determinant range.
+    /// - `scratch`: First-spin intermediates.
+    /// - `partition`: Worker index and number of workers.
+    /// # Returns:
+    /// - `()`: Adds the contribution from the target range to `y`.
+    /// # Errors:
+    /// - The second-spin contraction kernel cannot be launched.
     #[allow(clippy::too_many_arguments)]
     fn contract_second<R: NOCIScalar>(
         &self,
@@ -896,6 +931,20 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
 
     /// Generate and consume batches of first-spin rows, then second-spin rows, in the host's
     /// contraction order. A stream orders each read before the next batch overwrites the factors.
+    /// # Arguments:
+    /// - `self`: Resident one-body operator.
+    /// - `kernels`: First- and second-spin contractions.
+    /// - `block`: Ordered parent pair and determinant layout.
+    /// - `wicks`: Wick intermediates for the parent pair.
+    /// - `rows`: Reusable batches of overlap and Fock factors.
+    /// - `vectors`: Input and accumulated output amplitudes.
+    /// - `lambda`: Coefficient of the overlap.
+    /// - `scratch`: First-spin intermediates.
+    /// - `partition`: Worker index and number of workers.
+    /// # Returns:
+    /// - `()`: Accumulates the product using transient factor rows.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     #[allow(clippy::too_many_arguments)]
     fn apply_one_body_transient<R: NOCIScalar>(
         &self,
@@ -983,6 +1032,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// - `partition`: Worker index and worker count for target alpha rows.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds this pair's contribution into `y`.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     fn apply_one_body_orthogonal<R: NOCIScalar>(
         &self,
         kernels: &DeviceOneBodyKernels,
@@ -1018,4 +1069,14 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
 
         Ok(())
     }
+}
+
+/// Number of complete rows of `nsource` factors that fit in the combined byte budget.
+/// A row wider than the budget runs on its own.
+/// # Arguments:
+/// - `nsource`: Number of source strings per row.
+/// # Returns:
+/// - `usize`: Number of target rows that fit, with at least one row per batch.
+fn factor_batch_rows<T>(nsource: usize) -> usize {
+    (FACTORBATCHBYTES / (2 * size_of::<T>()) / nsource.max(1)).max(1)
 }

@@ -106,8 +106,9 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
         v: CudaView<'_, R::Device>,
     ) -> Vec<f64> {
         // SAFETY: the checked layouts contain exactly one or two aligned doubles with no padding.
-        let lanes = device_lanes::<R>();
-        let view = unsafe { v.transmute::<f64>(v.len() * lanes) }.expect("invalid GPU layout");
+        let view = device_lanes::<R>(v.len())
+            .and_then(|len| unsafe { v.transmute::<f64>(len) })
+            .expect("invalid GPU layout");
         self.stream
             .clone_dtoh(&view)
             .expect("failed to download MPI vector")
@@ -127,9 +128,11 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
         values: &[f64],
         v: &mut CudaSlice<R::Device>,
     ) {
-        assert_eq!(values.len(), v.len() * device_lanes::<R>());
-        // SAFETY: every double is a valid entry in the checked real or complex layout.
-        let mut view = unsafe { v.transmute_mut::<f64>(values.len()) }.expect("invalid GPU layout");
+        // SAFETY: only a full vector of the checked real or complex layout is writable.
+        let mut view = device_lanes::<R>(v.len())
+            .filter(|&len| len == values.len())
+            .and_then(|len| unsafe { v.transmute_mut::<f64>(len) })
+            .expect("invalid GPU layout");
         self.stream
             .memcpy_htod(values, &mut view)
             .expect("failed to upload MPI vector");
@@ -497,7 +500,7 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         &self,
         q: &DeviceBasis<R>,
         y: &[R],
-        n: usize,
+        _n: usize,
     ) -> CudaSlice<R::Device> {
         let coefficients = self.upload(y);
         let mut u = self.zeros(q.n);
@@ -516,23 +519,20 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         if let Some(rows) = &self.rows {
             return self.gather(rows, u.as_view());
         }
-        debug_assert_eq!(u.len(), n);
         u
     }
 }
 
-/// Check the representation before viewing device memory as doubles.
+/// Count the real lanes in a device vector before viewing its memory as doubles.
 /// # Arguments:
-/// - None.
+/// - `n`: Number of device scalars.
 /// # Returns:
-/// - `usize`: Number of contiguous doubles per scalar.
-/// # Panics
-/// - If the device representation is neither `f64` nor `DeviceComplex`.
-fn device_lanes<R: NOCIScalar>() -> usize {
+/// - `Option<usize>`: Length in doubles, or `None` for an unsupported layout or overflow.
+fn device_lanes<R: NOCIScalar>(n: usize) -> Option<usize> {
     let layout = TypeId::of::<R::Device>();
-    assert!(
-        (R::LANES == 1 && layout == TypeId::of::<f64>())
-            || (R::LANES == 2 && layout == TypeId::of::<DeviceComplex>())
-    );
-    R::LANES
+    match R::LANES {
+        1 if layout == TypeId::of::<f64>() => Some(n),
+        2 if layout == TypeId::of::<DeviceComplex>() => n.checked_mul(2),
+        _ => None,
+    }
 }

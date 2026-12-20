@@ -121,8 +121,18 @@ variants with `CUDA_CACHE_MAXSIZE=4294967296`. The complex kernels need more tha
 even this way; a smaller `MAXEXCIT`, such as `MAXEXCIT=2`, shrinks them at some cost in speed.
 :::
 
-Real and complex calculations, with or without imaginary shifts, use the GPU. The parts of a
-calculation the GPU does not cover run on the CPU as before, as does the Wick's intermediates
-build when the GPU cannot hold the AO two-electron integrals. The build uses double precision
-throughout, so it is fast only on GPUs with full double-precision throughput, such as the A100,
-H100 and H200. Results agree with a CPU build to within the GMRES tolerance.
+The CPU and GPU share the occupied-orbital SVD, zero-overlap decisions and tensor offsets.
+The GPU constructs the Wick contractions, updates the Fock columns for each root and extends
+the contractions for the density. The calculation uses double precision throughout.
+
+For an in-memory run with one rank per node, four-index Wick tensors stay on the GPU. A CPU
+evaluator can request individual tensors on first use. A disk cache or multiple ranks sharing
+a node require a complete host copy. The cache format is unchanged.
+
+During construction the GPU must hold the AO integrals, transformation buffers and the final
+Wick tensors together. If an allocation fails, the program reports the error and builds the
+intermediates on the CPU. The completed tensors can still be uploaded for evaluation if they
+fit once the temporary buffers have been released. During SNOCI, each rank retains its
+same-parent Hamiltonian integrals across roots and iterations. Candidate rows are shared
+between roots of the current iteration. Allow for these arrays as well as the GMRES vectors
+when choosing a restart length.
