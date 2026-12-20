@@ -221,6 +221,8 @@ impl DeviceContractedKernels {
     /// - `device`: GPU of the one-body operator.
     /// # Returns:
     /// - `Result<DeviceContractedKernels, DriverError>`: The kernels.
+    /// # Errors:
+    /// - A required CUDA module or kernel cannot be loaded.
     pub(crate) fn new<T: NOCIScalar, R: NOCIScalar>(device: &Device) -> Result<Self, DriverError> {
         let module = device.load(KERNELS.select::<T, R>())?;
 
@@ -251,6 +253,8 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
     /// - `point`: Host point, with its one-body operator.
     /// # Returns:
     /// - `Result<DeviceContractionPoint<T>, DriverError>`: The point on the GPU.
+    /// # Errors:
+    /// - Allocation or transfer of the device data fails.
     fn new(
         stream: &Arc<CudaStream>,
         point: &ContractionPoint<T>,
@@ -322,6 +326,8 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
     /// - `c2`: Ket doubles in packed occupied order `[p, a, b]`.
     /// - `c2_prime`: Transformed doubles `(C')_{ij}^{ab}` in the same order.
     /// - `m2`: Occupied contribution to `\bar\sigma_{ij}^{ab}`, absent for overlap products.
+    /// # Returns:
+    /// - `()`: Writes the transformed doubles and requested one-body contribution.
     /// # Errors
     /// - Returns the driver error if workspace allocation or a kernel launch fails.
     fn occupied_doubles_device(
@@ -416,6 +422,8 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
     /// - `flags`: Whether to form `F c`, and whether to apply the doubles.
     /// # Returns:
     /// - `Result<(DeviceStringAmplitudes, DeviceStringAmplitudes), DriverError>`: `F c` and `S c`.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     fn apply(
         spin: &DeviceContractionSpin<T>,
         kernels: &DeviceContractedKernels,
@@ -755,6 +763,8 @@ impl<T: NOCIScalar> DeviceContractionSpin<T> {
     /// - `dims`: Occupied and virtual orbital counts, and the number of target strings.
     /// # Returns:
     /// - `Result<DeviceContractionSpin<T>, DriverError>`: The spin on the GPU.
+    /// # Errors:
+    /// - Allocation or transfer of the device data fails.
     fn new(
         stream: &Arc<CudaStream>,
         points: &[ContractionPoint<T>],
@@ -804,6 +814,8 @@ impl<T: NOCIScalar> DeviceStringAmplitudes<T> {
     ///   are kept.
     /// # Returns:
     /// - `Result<DeviceStringAmplitudes<T>, DriverError>`: The amplitudes.
+    /// # Errors:
+    /// - A zeroed amplitude buffer cannot be allocated.
     fn zeros(
         stream: &Arc<CudaStream>,
         dims: (usize, usize, usize, bool),
@@ -837,6 +849,8 @@ impl<T: NOCIScalar> DeviceStringAmplitudes<T> {
     ///   are kept.
     /// # Returns:
     /// - `Result<DeviceStringAmplitudes<T>, DriverError>`: The amplitudes.
+    /// # Errors:
+    /// - The device cannot gather the requested amplitude plane.
     #[allow(clippy::too_many_arguments)]
     fn gather<R: NOCIScalar>(
         kernels: &DeviceContractedKernels,
@@ -885,6 +899,8 @@ impl DeviceSourceClass {
     /// - `entries`: `(det, batch, string)` of each entry.
     /// # Returns:
     /// - `Result<DeviceSourceClass, DriverError>`: The class on the GPU.
+    /// # Errors:
+    /// - Allocation or transfer of the device data fails.
     fn new(
         stream: &Arc<CudaStream>,
         entries: &[(usize, usize, usize)],
@@ -916,6 +932,8 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
     /// - `dims`: Number of orbitals and the occupied counts of the ket's alpha and beta strings.
     /// # Returns:
     /// - `Result<DeviceContractedPair<T>, DriverError>`: The pair on the GPU.
+    /// # Errors:
+    /// - Allocation or transfer of the device data fails.
     pub(crate) fn new(
         stream: &Arc<CudaStream>,
         pair: &ContractedPair<T>,
@@ -1063,6 +1081,8 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
     /// - `lambda`: Overlap shift `\lambda`.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds the pair's contribution into `y`.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     pub(crate) fn apply_pair<R: NOCIScalar>(
         &self,
         kernels: &DeviceContractedKernels,
@@ -1104,6 +1124,8 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
     /// - `scalars`: Overlap shift `\lambda` and phase `\phi`.
     /// # Returns:
     /// - `Result<(), DriverError>`: Adds the plane's contribution into `y`.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     fn apply_pair_plane<R: NOCIScalar>(
         &self,
         kernels: &DeviceContractedKernels,

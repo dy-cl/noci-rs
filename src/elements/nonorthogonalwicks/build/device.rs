@@ -27,7 +27,7 @@ use super::super::{
         SameSpinOffset,
     },
 };
-use super::{SAME_SPIN_J_BRANCHES, SpinPair};
+use super::{SAMESPINJBRANCHES, SpinPair};
 
 /// CUDA module shared by initial construction and subsequent Fock updates.
 const KERNELS: Fatbins = fatbins!("elements/nonorthogonalwicks/build/device");
@@ -588,14 +588,16 @@ impl<T: NOCIScalar> DeviceWicksBuild<T> {
     /// - `coefficients`: Partial transformations in evaluator order.
     /// # Returns
     /// - `()`: Writes the slot directly, without an extra copy or transpose.
+    /// # Errors:
+    /// - The coefficient matrices do not match the integral transformation.
     fn write4rcij_device(
         eri: &mut DeviceERIs<T>,
         slab: &mut CudaSlice<T::Device>,
         at: usize,
         len: usize,
         coefficients: [&CudaSlice<T::Device>; 4],
-    ) {
-        eri.eri_ao2mo_hermitian_into_device(coefficients, &mut slab.slice_mut(at..at + len));
+    ) -> Result<(), DriverError> {
+        eri.eri_ao2mo_hermitian_into_device(coefficients, &mut slab.slice_mut(at..at + len))
     }
 
     /// Combine the three one-column contributions for pairs with `m_\alpha=m_\beta=0`.
@@ -691,7 +693,7 @@ impl<T: NOCIScalar> DeviceSameSpinBuild<T> {
             f0f: [T::zero(); 2],
             v0,
         };
-        for (slot, &(i, j, k, l)) in SAME_SPIN_J_BRANCHES.iter().enumerate() {
+        for (slot, &(i, j, k, l)) in SAMESPINJBRANCHES.iter().enumerate() {
             if off.j[slot] == usize::MAX {
                 continue;
             }
@@ -700,11 +702,11 @@ impl<T: NOCIScalar> DeviceSameSpinBuild<T> {
             build.eri.eri_ao2mo_hermitian_into_device(
                 [&u[i].cx, &u[j].xc_t, &u[k].cx, &u[l].xc],
                 &mut build.direct,
-            );
+            )?;
             build.eri.eri_ao2mo_hermitian_into_device(
                 [&u[i].cx, &u[k].cx, &u[j].xc_t, &u[l].xc],
                 &mut build.exchange,
-            );
+            )?;
             build.write4ijrc_device(off.j[slot])?;
         }
         Ok(Self {
@@ -752,7 +754,7 @@ impl<T: NOCIScalar> DeviceDiffSpinBuild<'_, T> {
                             at,
                             c.nmo.pow(4),
                             [&ai.cx, &ak.xc_t, &bj.cx, &bl.xc],
-                        );
+                        )?;
                     }
                 }
             }

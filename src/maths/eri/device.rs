@@ -4,6 +4,7 @@
 //! All three operations write into device arrays.
 
 // External crate imports.
+use cudarc::driver::sys::CUresult;
 use cudarc::driver::{CudaSlice, DevicePtrMut, DriverError};
 use ndarray::Array4;
 
@@ -105,18 +106,24 @@ impl<T: NOCIScalar> DeviceERIs<T> {
     /// - `transformed`: Device destination, either scratch or a final slab slice.
     /// # Returns
     /// - `()`: Writes `(pq|rs)` in the same order as `eri_ao2mo_hermitian_into`.
+    /// # Errors:
+    /// - A coefficient matrix or the destination has the wrong dimensions.
     pub(crate) fn eri_ao2mo_hermitian_into_device(
         &mut self,
         coefficients: [&CudaSlice<T::Device>; 4],
         transformed: &mut impl DevicePtrMut<T::Device>,
-    ) {
+    ) -> Result<(), DriverError> {
         let [c_mu_t, c_nu_t, c_lam_t, c_sig_s] = coefficients;
         let nbas = self.nbas;
         let [nmop, nmoq, nmor, nmos] = [self.nmo; 4];
         let nrs = nmor * nmos;
         let nqrs = nmoq * nrs;
-        assert_eq!(transformed.len(), nmop * nqrs);
-        assert!(coefficients.iter().all(|c| c.len() == nbas * self.nmo));
+        if transformed.len() != nmop * nqrs
+            || coefficients.iter().any(|c| c.len() != nbas * self.nmo)
+        {
+            return Err(DriverError(CUresult::CUDA_ERROR_INVALID_VALUE));
+        }
+
         let single = (1, [0, 0, 0]);
         let (zero, one) = (T::zero(), T::one());
         let DeviceERIAO2MOScratch {
@@ -181,6 +188,8 @@ impl<T: NOCIScalar> DeviceERIs<T> {
             single,
             transformed,
         );
+
+        Ok(())
     }
 
     /// Construct the Coulomb contraction on the GPU as one matrix-vector product.

@@ -7,6 +7,7 @@
 //! the geometry's device integrals. Fock rows only upload the current root's Fock matrices.
 
 // External crate imports.
+use cudarc::driver::sys::CUresult;
 use cudarc::driver::{CudaFunction, CudaSlice, DriverError, LaunchConfig, PushKernelArg};
 use ndarray::{Array1, Array2};
 
@@ -31,7 +32,7 @@ const THREADS: u32 = 128;
 const BLOCKS: usize = 4;
 
 /// Target transfer size for a band of the packed candidate matrix.
-const PACKED_FOCK_BAND_BYTES: usize = 16 * 1024 * 1024;
+const PACKEDFOCKBANDBYTES: usize = 16 * 1024 * 1024;
 
 /// The row workspace and coefficients change between contractions. Both determinant
 /// lists are borrowed from the current iteration.
@@ -231,6 +232,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// - `fock`: Current generalised-Fock data, for the Fock rows.
     /// # Returns:
     /// - `Result<DeviceNOCIRows, DriverError>`: The GPU rows.
+    /// # Errors:
+    /// - The device cannot allocate or copy the operator data.
     fn upload(fock: Option<&FockData<'_, T>>) -> Result<Self, DriverError> {
         let device = Device::new()?;
         let fock_mocache = fock
@@ -261,6 +264,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// - `shift`: Overlap shift of the Fock operator.
     /// # Returns:
     /// - `Result<Vec<T>, DriverError>`: Contracted rows in the order of `left`.
+    /// # Errors:
+    /// - A Fock product or a transfer of the resulting rows fails.
     pub(crate) fn contract_noci_rows_fock(
         &self,
         data: &NOCIData<'_, T>,
@@ -336,6 +341,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// - `retain`: Keep the matrix resident for subsequent products if it fits.
     /// # Returns:
     /// - The retained matrix when available, or a driver error if the banded build failed.
+    /// # Errors:
+    /// - The packed length is inconsistent or a device operation fails.
     pub(crate) fn fill_packed_fock(
         &self,
         data: &NOCIData<'_, T>,
@@ -345,7 +352,9 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         retain: bool,
     ) -> Result<Option<CudaSlice<T::Device>>, DriverError> {
         let n = candidates.len();
-        assert_eq!(output.len(), packed_upper_row(n, n));
+        if output.len() != packed_upper_row(n, n) {
+            return Err(DriverError(CUresult::CUDA_ERROR_INVALID_VALUE));
+        }
         if n == 0 {
             return Ok(None);
         }
@@ -368,7 +377,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         let mut rows = DeviceSpinRows::new(&self.device, data, candidates, 0..n, blocks, 2)?;
 
         // Allow at least one full row. Only its written prefix is copied for each band.
-        let capacity = (PACKED_FOCK_BAND_BYTES / size_of::<T::Device>())
+        let capacity = (PACKEDFOCKBANDBYTES / size_of::<T::Device>())
             .max(n)
             .min(output.len());
         // SAFETY: each kernel writes every entry in its band before the copy or any product.
@@ -440,6 +449,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// # Returns:
     /// - `Result<(Vec<T>, Vec<T>), DriverError>`: Contracted Hamiltonian and overlap rows in the
     ///   order of `left`.
+    /// # Errors:
+    /// - The joint product or a transfer of either result fails.
     pub(crate) fn contract_noci_rows_hamiltonian_overlap(
         &self,
         data: &NOCIData<'_, T>,
@@ -505,6 +516,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
     /// # Returns:
     /// - `Result<(Array2<T>, Array2<T>), DriverError>`: Hamiltonian and overlap blocks in the order
     ///   of `left` and `right`.
+    /// # Errors:
+    /// - Construction or transfer of the Hamiltonian or overlap block fails.
     pub(crate) fn build_noci_hs(
         &self,
         data: &NOCIData<'_, T>,
@@ -644,6 +657,8 @@ impl<T: NOCIScalar> DeviceSpinRows<T> {
     /// - `components`: One for overlap, two for overlap and Fock factors.
     /// # Returns:
     /// - `Result<DeviceSpinRows<T>, DriverError>`: The spin strings and factor rows on the GPU.
+    /// # Errors:
+    /// - Allocation or transfer of the device data fails.
     fn new(
         device: &Device,
         data: &NOCIData<'_, T>,

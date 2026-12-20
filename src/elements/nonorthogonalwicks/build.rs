@@ -36,48 +36,12 @@ use crate::maths::{ERIAO2MOScratch, adjoint, eri_ao2mo_hermitian_into, real2_as}
 /// Both corners have `O(1)` intermediates.
 pub(crate) const SINGULARTOL: f64 = 1e-1;
 
-/// Partition the Löwdin-paired occupied orbitals for one near-zero corner. Pairs with
-/// `|\tilde S_k| \le \mathtt{tol}` are zero-overlap pairs. The `j`-th near-zero pair,
-/// `\mathtt{tol} < |\tilde S_k| <` `SINGULARTOL`, enters the fundamental contractions with unit
-/// weight in place of `\tilde S_k^{-1}` when bit `j` of `branch` is set, and is removed
-/// otherwise.
-/// # Arguments:
-/// - `tilde_s`: `Singular values {}^{xw}\tilde S_k of the occupied orbital overlap matrix.`
-/// - `tol`: `Singular values satisfying |\tilde S_k| \le \mathtt{tol} are treated as zero.`
-/// - `branch`: Bit mask selecting the near-zero pairs with unit weight.
-/// # Returns
-/// - `(Vec<usize>, Vec<usize>, Vec<usize>)`: Zero-overlap pairs, removed near-zero pairs and
-///   near-zero pairs with unit weight.
-pub(crate) fn branch_pairs(
-    tilde_s: &Array1<f64>,
-    tol: f64,
-    branch: usize,
-) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    let mut zeros = Vec::new();
-    let mut removed = Vec::new();
-    let mut unit = Vec::new();
-    let mut j = 0;
-    for (k, &sk) in tilde_s.iter().enumerate() {
-        if sk.abs() <= tol {
-            zeros.push(k);
-        } else if sk.abs() < SINGULARTOL {
-            if (branch >> j) & 1 == 1 {
-                unit.push(k);
-            } else {
-                removed.push(k);
-            }
-            j += 1;
-        }
-    }
-    (zeros, removed, unit)
-}
-
 /// Symmetry-unique distributions of zero-overlap orbital pairs over the four contractions
 /// `in the same-spin \mathcal J intermediate. The symmetry`
 /// `{}^{\chi_\eta\chi_z,\chi_\xi\chi_y}\mathcal J_{\eta z,\xi y}^{(m_1,m_2,m_3,m_4)}`
 /// ` = {}^{\chi_\xi\chi_y,\chi_\eta\chi_z}\mathcal J_{\xi y,\eta z}^{(m_3,m_4,m_1,m_2)}`
 /// `reduces the 16 possible combinations with m_i \in \{0,1\} to the ten combinations stored here.`
-pub(crate) const SAME_SPIN_J_BRANCHES: [(usize, usize, usize, usize); 10] = [
+pub(crate) const SAMESPINJBRANCHES: [(usize, usize, usize, usize); 10] = [
     (0, 0, 0, 0),
     (0, 0, 0, 1),
     (0, 0, 1, 0),
@@ -106,6 +70,73 @@ struct SpinPair<'a, T: NOCIScalar> {
     lo: Bits,
     g_c: &'a Array2<T>,
     l_c: &'a Array2<T>,
+}
+
+/// Precomputed same-spin intermediates for a pair of non-orthogonal reference determinants.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(bound = "T: NOCIScalar")]
+pub struct SameSpinBuild<T: NOCIScalar> {
+    /// `Fundamental contraction matrices X^{(m_i)} for m_i = 0 and m_i = 1.`
+    pub x: [Array2<T>; 2],
+    /// `Fundamental contraction matrices Y^{(m_i)} for m_i = 0 and m_i = 1.`
+    pub y: [Array2<T>; 2],
+    /// `Fundamental contraction matrices X^{(m_i)} represented in the external RDM basis.`
+    pub xrdm: [Array2<T>; 2],
+    /// `Fundamental contraction matrices Y^{(m_i)} represented in the external RDM basis.`
+    pub yrdm: [Array2<T>; 2],
+    /// `Scalar Fock one-body intermediates {}^x F_0^{(m_i)}.`
+    pub f0f: [T; 2],
+    /// `Scalar Hamiltonian one-body intermediates {}^x F_0^{(m_i)}.`
+    pub f0h: [T; 2],
+    /// `Hamiltonian one-body intermediates {}^{\chi_r\chi_z}\mathcal F_{rz}^{(m_i,m_j)}.`
+    pub fh: [[Array2<T>; 2]; 2],
+    /// `Fock one-body intermediates {}^{\chi_r\chi_z}\mathcal F_{rz}^{(m_i,m_j)}.`
+    pub ff: [[Array2<T>; 2]; 2],
+    /// `Scalar same-spin two-body intermediates {}^x V_0^{(m_i,m_j)}.`
+    pub v0: [T; 3],
+    /// `Same-spin one-column intermediates {}^{\chi_\eta\chi_z}\mathcal V_{\eta z}^{(m_i,m_j,m_k)}.`
+    pub v: [[[Array2<T>; 2]; 2]; 2],
+    /// Sparse symmetry-reduced same-spin two-column intermediates. Each entry contains the
+    /// `SAMESPINJBRANCHES` slot and corresponding
+    /// `{}^{\chi_\eta\chi_z,\chi_\xi\chi_y}\mathcal J` tensor, with unreachable branches omitted.
+    pub j: Vec<(usize, Array4<T>)>,
+    /// Product of the non-zero singular values forming the magnitude of the reduced overlap.
+    pub tilde_s_prod: f64,
+    /// Phase of the reduced overlap arising from the occupied orbital rotations.
+    pub phase: T,
+    /// Number m of zero-overlap orbital pairs.
+    pub m: usize,
+    /// Number of molecular orbitals in one reference orbital set.
+    pub nmo: usize,
+}
+
+/// `Distribution (m_{\alpha 0},m_{\alpha z},m_{\beta 0},m_{\beta y}) associated with a stored`
+/// `different-spin \mathcal{II} intermediate.`
+type IIMask = (usize, usize, usize, usize);
+
+/// Different-spin `\mathcal{II}` intermediate stored together with its distribution of
+/// zero-overlap orbital pairs.
+type IIABBlock<T> = (IIMask, Array4<T>);
+
+/// Precomputed different-spin two-body intermediates for a pair of non-orthogonal reference determinants.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(bound = "T: NOCIScalar")]
+pub struct DiffSpinBuild<T: NOCIScalar> {
+    /// `Scalar different-spin intermediates {}^x V_{\alpha\beta,0}^{(m_{\alpha 0},m_{\beta 0})}.`
+    pub vab0: [[T; 2]; 2],
+    /// `Alpha-spin column intermediates \mathcal V^\alpha stored as`
+    /// `vab[m_{\alpha 0}][m_{\beta 0}][m_{\alpha z}].`
+    pub vab: [[[Array2<T>; 2]; 2]; 2],
+    /// Scalar different-spin intermediates
+    /// `{}^x V_{\alpha\beta,0}^{(m_{\alpha 0},m_{\beta 0})}`, stored with the beta-spin
+    /// assignment first.
+    pub vba0: [[T; 2]; 2],
+    /// `Beta-spin column intermediates \mathcal V^\beta stored as`
+    /// `vba[m_{\beta 0}][m_{\alpha 0}][m_{\beta y}].`
+    pub vba: [[[Array2<T>; 2]; 2]; 2],
+    /// `Different-spin \mathcal{II} intermediates indexed by`
+    /// `(m_{\alpha 0},m_{\alpha z},m_{\beta 0},m_{\beta y}).`
+    pub iiab: Vec<IIABBlock<T>>,
 }
 
 impl<'a, T: NOCIScalar> SpinPair<'a, T> {
@@ -183,44 +214,6 @@ impl<'a, T: NOCIScalar> SpinPair<'a, T> {
             l_c,
         }
     }
-}
-
-/// Precomputed same-spin intermediates for a pair of non-orthogonal reference determinants.
-#[derive(Clone, Serialize, Deserialize, Debug)]
-#[serde(bound = "T: NOCIScalar")]
-pub struct SameSpinBuild<T: NOCIScalar> {
-    /// `Fundamental contraction matrices X^{(m_i)} for m_i = 0 and m_i = 1.`
-    pub x: [Array2<T>; 2],
-    /// `Fundamental contraction matrices Y^{(m_i)} for m_i = 0 and m_i = 1.`
-    pub y: [Array2<T>; 2],
-    /// `Fundamental contraction matrices X^{(m_i)} represented in the external RDM basis.`
-    pub xrdm: [Array2<T>; 2],
-    /// `Fundamental contraction matrices Y^{(m_i)} represented in the external RDM basis.`
-    pub yrdm: [Array2<T>; 2],
-    /// `Scalar Fock one-body intermediates {}^x F_0^{(m_i)}.`
-    pub f0f: [T; 2],
-    /// `Scalar Hamiltonian one-body intermediates {}^x F_0^{(m_i)}.`
-    pub f0h: [T; 2],
-    /// `Hamiltonian one-body intermediates {}^{\chi_r\chi_z}\mathcal F_{rz}^{(m_i,m_j)}.`
-    pub fh: [[Array2<T>; 2]; 2],
-    /// `Fock one-body intermediates {}^{\chi_r\chi_z}\mathcal F_{rz}^{(m_i,m_j)}.`
-    pub ff: [[Array2<T>; 2]; 2],
-    /// `Scalar same-spin two-body intermediates {}^x V_0^{(m_i,m_j)}.`
-    pub v0: [T; 3],
-    /// `Same-spin one-column intermediates {}^{\chi_\eta\chi_z}\mathcal V_{\eta z}^{(m_i,m_j,m_k)}.`
-    pub v: [[[Array2<T>; 2]; 2]; 2],
-    /// Sparse symmetry-reduced same-spin two-column intermediates. Each entry contains the
-    /// `SAME_SPIN_J_BRANCHES` slot and corresponding
-    /// `{}^{\chi_\eta\chi_z,\chi_\xi\chi_y}\mathcal J` tensor, with unreachable branches omitted.
-    pub j: Vec<(usize, Array4<T>)>,
-    /// Product of the non-zero singular values forming the magnitude of the reduced overlap.
-    pub tilde_s_prod: f64,
-    /// Phase of the reduced overlap arising from the occupied orbital rotations.
-    pub phase: T,
-    /// Number m of zero-overlap orbital pairs.
-    pub m: usize,
-    /// Number of molecular orbitals in one reference orbital set.
-    pub nmo: usize,
 }
 
 impl<T: NOCIScalar> SameSpinBuild<T> {
@@ -413,9 +406,9 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
         // `{}^{\chi_\eta\chi_z,\chi_\xi\chi_y}\mathcal J_{\eta z,\xi y}^{(m_1,m_2,m_3,m_4)}`
         // `[\mathcal C,\mathcal A,\mathcal D,\mathcal B]`. The direct and exchange AO-integral
         // transformations are evaluated separately and then antisymmetrised. Only the ten
-        // symmetry-unique distributions in `SAME_SPIN_J_BRANCHES` are stored, and branches
+        // symmetry-unique distributions in `SAMESPINJBRANCHES` are stored, and branches
         // requiring more than `m` assigned zero-overlap orbital pairs are omitted.
-        let combos: Vec<(usize, (usize, usize, usize, usize))> = SAME_SPIN_J_BRANCHES
+        let combos: Vec<(usize, (usize, usize, usize, usize))> = SAMESPINJBRANCHES
             .iter()
             .copied()
             .enumerate()
@@ -856,34 +849,6 @@ impl<T: NOCIScalar> SameSpinBuild<T> {
     }
 }
 
-/// `Distribution (m_{\alpha 0},m_{\alpha z},m_{\beta 0},m_{\beta y}) associated with a stored`
-/// `different-spin \mathcal{II} intermediate.`
-type IIMask = (usize, usize, usize, usize);
-/// Different-spin `\mathcal{II}` intermediate stored together with its distribution of
-/// zero-overlap orbital pairs.
-type IIABBlock<T> = (IIMask, Array4<T>);
-
-/// Precomputed different-spin two-body intermediates for a pair of non-orthogonal reference determinants.
-#[derive(Clone, Serialize, Deserialize, Debug)]
-#[serde(bound = "T: NOCIScalar")]
-pub struct DiffSpinBuild<T: NOCIScalar> {
-    /// `Scalar different-spin intermediates {}^x V_{\alpha\beta,0}^{(m_{\alpha 0},m_{\beta 0})}.`
-    pub vab0: [[T; 2]; 2],
-    /// `Alpha-spin column intermediates \mathcal V^\alpha stored as`
-    /// `vab[m_{\alpha 0}][m_{\beta 0}][m_{\alpha z}].`
-    pub vab: [[[Array2<T>; 2]; 2]; 2],
-    /// Scalar different-spin intermediates
-    /// `{}^x V_{\alpha\beta,0}^{(m_{\alpha 0},m_{\beta 0})}`, stored with the beta-spin
-    /// assignment first.
-    pub vba0: [[T; 2]; 2],
-    /// `Beta-spin column intermediates \mathcal V^\beta stored as`
-    /// `vba[m_{\beta 0}][m_{\alpha 0}][m_{\beta y}].`
-    pub vba: [[[Array2<T>; 2]; 2]; 2],
-    /// `Different-spin \mathcal{II} intermediates indexed by`
-    /// `(m_{\alpha 0},m_{\alpha z},m_{\beta 0},m_{\beta y}).`
-    pub iiab: Vec<IIABBlock<T>>,
-}
-
 impl<T: NOCIScalar> DiffSpinBuild<T> {
     /// Construct the different-spin two-body intermediates required to evaluate matrix elements
     /// between arbitrary excited determinants.
@@ -1180,6 +1145,42 @@ impl<T: NOCIScalar> DiffSpinBuild<T> {
             xc_full.select(Axis(1), &col_idx),
         )
     }
+}
+
+/// Partition the Löwdin-paired occupied orbitals for one near-zero corner. Pairs with
+/// `|\tilde S_k| \le \mathtt{tol}` are zero-overlap pairs. The `j`-th near-zero pair,
+/// `\mathtt{tol} < |\tilde S_k| <` `SINGULARTOL`, enters the fundamental contractions with unit
+/// weight in place of `\tilde S_k^{-1}` when bit `j` of `branch` is set, and is removed
+/// otherwise.
+/// # Arguments:
+/// - `tilde_s`: `Singular values {}^{xw}\tilde S_k of the occupied orbital overlap matrix.`
+/// - `tol`: `Singular values satisfying |\tilde S_k| \le \mathtt{tol} are treated as zero.`
+/// - `branch`: Bit mask selecting the near-zero pairs with unit weight.
+/// # Returns
+/// - `(Vec<usize>, Vec<usize>, Vec<usize>)`: Zero-overlap pairs, removed near-zero pairs and
+///   near-zero pairs with unit weight.
+pub(crate) fn branch_pairs(
+    tilde_s: &Array1<f64>,
+    tol: f64,
+    branch: usize,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut zeros = Vec::new();
+    let mut removed = Vec::new();
+    let mut unit = Vec::new();
+    let mut j = 0;
+    for (k, &sk) in tilde_s.iter().enumerate() {
+        if sk.abs() <= tol {
+            zeros.push(k);
+        } else if sk.abs() < SINGULARTOL {
+            if (branch >> j) & 1 == 1 {
+                unit.push(k);
+            } else {
+                removed.push(k);
+            }
+            j += 1;
+        }
+    }
+    (zeros, removed, unit)
 }
 
 /// Construct the orbital coefficient matrices associated with contraction-determinant rows and

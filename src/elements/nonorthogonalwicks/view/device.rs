@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 // External crate imports.
+use cudarc::driver::sys::CUresult;
 use cudarc::driver::{
     CudaFunction, CudaSlice, DeviceRepr, DriverError, LaunchConfig, PushKernelArg,
 };
@@ -590,7 +591,10 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
                 }
             }
         }
-        debug_assert_eq!(next, len);
+
+        if next != len {
+            return Err(DriverError(CUresult::CUDA_ERROR_INVALID_VALUE));
+        }
         Ok(Self {
             records: stream.clone_htod(&records)?,
             slab,
