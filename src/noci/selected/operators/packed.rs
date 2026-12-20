@@ -1,9 +1,11 @@
 // noci/selected/operators/packed.rs
 //! Resident upper-triangular candidate Fock products for one MPI rank.
 
+// External crate imports.
 use cudarc::driver::{CudaFunction, CudaSlice, DriverError, LaunchConfig, PushKernelArg};
 use ndarray::Array1;
 
+// Crate-root imports.
 use crate::NOCIScalar;
 use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
 use crate::noci::matrix::packed_upper_row;
@@ -67,6 +69,15 @@ impl<T: NOCIScalar, R: NOCIScalar> DevicePackedFock<T, R> {
     }
 
     /// Upload the rank's rows into a contiguous device array in bounded host batches.
+    /// # Arguments:
+    /// - `device`: GPU holding the rank-local matrix.
+    /// - `packed`: Full upper triangle in candidate order.
+    /// - `n`: Dimension of the matrix.
+    /// - `first`, `stride`: First owned row and distance between owned rows.
+    /// # Returns:
+    /// - `CudaSlice<T::Device>`: The owned upper triangles packed by row.
+    /// # Errors:
+    /// - An allocation, row transfer or stream synchronisation fails.
     fn upload_rows(
         device: &Device,
         packed: &[T],
@@ -105,6 +116,9 @@ impl<T: NOCIScalar, R: NOCIScalar> DevicePackedFock<T, R> {
     }
 
     /// Apply the local packed rows and their conjugate partners to `x`.
+    /// # Arguments:
+    /// - `self`: Packed matrix and reduction buffers.
+    /// - `x`: Replicated candidate amplitudes.
     /// # Returns:
     /// - `Vec<R>`: This rank's partial product in candidate order.
     /// # Errors
@@ -143,14 +157,24 @@ impl<T: NOCIScalar, R: NOCIScalar> DevicePackedFock<T, R> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // External crate imports.
+    use ndarray::Array1;
     use num_complex::Complex64;
+
+    // Parent/sibling imports.
+    use super::{DevicePackedFock, TILE, packed_upper_row};
 
     /// Cross tile boundaries and leave a short final tile. Integer-valued complex entries
     /// make every sum exact, including the conjugate scatter and each MPI rank's share.
+    /// # Arguments:
+    /// - None.
+    /// # Returns:
+    /// - `Ok(())` when both products agree with the host for each distribution of rows.
+    /// # Errors:
+    /// - A device operation fails or a product disagrees with the reference.
     #[test]
     #[ignore = "requires a CUDA device"]
-    fn packed_hermitian_tiles_match_owned_cpu_rows() {
+    fn packed_hermitian_tiles_match_owned_cpu_rows() -> Result<(), Box<dyn std::error::Error>> {
         let n = 2 * TILE + 3;
         let mut matrix = Vec::new();
         for a in 0..n {
@@ -183,12 +207,21 @@ mod tests {
                     }
                 }
             }
-            let mut device = DevicePackedFock::new(&matrix, None, n, first, stride).unwrap();
-            assert_eq!(device.apply(&x).unwrap(), expected);
-            assert_eq!(
-                device.apply(&Array1::zeros(n)).unwrap(),
-                vec![Complex64::default(); n]
-            );
+
+            let mut device = DevicePackedFock::new(&matrix, None, n, first, stride)?;
+            if device.apply(&x)? != expected {
+                return Err(
+                    format!("Incorrect packed product for rows {first}.. by {stride}").into(),
+                );
+            }
+            if device.apply(&Array1::zeros(n))? != vec![Complex64::default(); n] {
+                return Err(format!(
+                    "Nonzero product for zero input on rows {first}.. by {stride}"
+                )
+                .into());
+            }
         }
+
+        Ok(())
     }
 }

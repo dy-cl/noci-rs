@@ -54,26 +54,6 @@ struct OrbitalPairs {
     limit: Option<String>,
 }
 
-impl OrbitalPairs {
-    /// Print the same summary for host and device solves on rank zero.
-    /// # Arguments:
-    /// - `self`: Coverage across all ranks, excluding same-frame products.
-    fn print(&self) {
-        if self.total == 0 {
-            return;
-        }
-        let (fit, total) = (self.fit, self.total);
-        let label = "  Biorthogonalised all orbitals:";
-        if fit == total {
-            println!("{label} true");
-        } else if let Some(reason) = &self.limit {
-            println!("{label} false ({fit}/{total} pairs, {reason})");
-        } else {
-            println!("{label} false ({fit}/{total} pairs, orbital transformation unavailable)");
-        }
-    }
-}
-
 /// Persistent one-body block for one ordered source-target parent pair `QP`.
 enum OneBodyBlock<T: NOCIScalar> {
     /// Same-parent standard Slater-Condon sparse one-body action, for pairs outside the
@@ -120,40 +100,6 @@ struct TransientOneBodyBlock {
     source_parent: usize,
     /// Selected dense contraction order for this parent pair.
     contraction: OneBodyContraction,
-}
-
-impl TransientOneBodyBlock {
-    /// Choose the spin order for a whole frame pair or one uncovered rectangle.
-    /// # Arguments:
-    /// - `spin`: Original and compact spin layouts.
-    /// - `target_parent`: Target layout.
-    /// - `source_parent`: Source layout.
-    /// - `wick`: Canonical original frame pair and bra orientation.
-    /// # Returns:
-    /// - `Self`: Factor row plan for this rectangle.
-    fn new(
-        spin: &SpinFactorisation,
-        target_parent: usize,
-        source_parent: usize,
-        wick: (usize, usize, bool),
-    ) -> Self {
-        let target = &spin.parents[target_parent];
-        let source = &spin.parents[source_parent];
-        let contraction = select_one_body_contraction(
-            target.areps.len(),
-            target.breps.len(),
-            source.areps.len(),
-            source.breps.len(),
-            target.entries.len(),
-            source.entries.len(),
-        );
-        Self {
-            target_parent,
-            source_parent,
-            wick,
-            contraction,
-        }
-    }
 }
 
 /// Actual determinant target in one orthogonal occupation group.
@@ -231,6 +177,62 @@ pub(crate) struct OneBodyFactorisation<T: NOCIScalar> {
     /// The same operator resident on a GPU, when every pair is supported there.
     #[cfg(feature = "gpu")]
     pub(crate) device: Option<DeviceOneBodyFactorisation<T>>,
+}
+
+impl OrbitalPairs {
+    /// Print the same summary for host and device solves on rank zero.
+    /// # Arguments:
+    /// - `self`: Coverage across all ranks, excluding same-frame products.
+    /// # Returns:
+    /// - `()`: Reports the coverage when there are cross-frame pairs.
+    fn print(&self) {
+        if self.total == 0 {
+            return;
+        }
+        let (fit, total) = (self.fit, self.total);
+        let label = "  Biorthogonalised all orbitals:";
+        if fit == total {
+            println!("{label} true");
+        } else if let Some(reason) = &self.limit {
+            println!("{label} false ({fit}/{total} pairs, {reason})");
+        } else {
+            println!("{label} false ({fit}/{total} pairs, orbital transformation unavailable)");
+        }
+    }
+}
+
+impl TransientOneBodyBlock {
+    /// Choose the spin order for a whole frame pair or one uncovered rectangle.
+    /// # Arguments:
+    /// - `spin`: Original and compact spin layouts.
+    /// - `target_parent`: Target layout.
+    /// - `source_parent`: Source layout.
+    /// - `wick`: Canonical original frame pair and bra orientation.
+    /// # Returns:
+    /// - `Self`: Factor row plan for this rectangle.
+    fn new(
+        spin: &SpinFactorisation,
+        target_parent: usize,
+        source_parent: usize,
+        wick: (usize, usize, bool),
+    ) -> Self {
+        let target = &spin.parents[target_parent];
+        let source = &spin.parents[source_parent];
+        let contraction = select_one_body_contraction(
+            target.areps.len(),
+            target.breps.len(),
+            source.areps.len(),
+            source.breps.len(),
+            target.entries.len(),
+            source.entries.len(),
+        );
+        Self {
+            target_parent,
+            source_parent,
+            wick,
+            contraction,
+        }
+    }
 }
 
 impl<T: NOCIScalar> OneBodyFactorisation<T> {
