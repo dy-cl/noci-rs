@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use crate::NOCIScalar;
 
 // Parent/sibling imports.
-use super::build::{DiffSpinBuild, SAME_SPIN_J_BRANCHES, SameSpinBuild};
+use super::build::{DiffSpinBuild, SAMESPINJBRANCHES, SameSpinBuild};
 use super::types::{DiffSpinOffset, PairBranches, PairOffset, PairZeroCounts, SameSpinOffset};
 
 /// Assign offsets into the contiguous tensor slab for every ordered reference pair (x,w).
@@ -180,7 +180,7 @@ fn assign_same_spin(
     // Allocate only those symmetry-unique `\mathcal J` tensors whose four assignments do not
     // already exceed `m`.
     o.j.fill(usize::MAX);
-    for (slot, branch) in SAME_SPIN_J_BRANCHES.iter().copied().enumerate() {
+    for (slot, branch) in SAMESPINJBRANCHES.iter().copied().enumerate() {
         if branch.0 + branch.1 + branch.2 + branch.3 <= m {
             o.j[slot] = *i;
             *i += nn4;

@@ -2,6 +2,12 @@
 //! The retained NOCI determinant space: parent frames, the interned spin strings of every parent
 //! and the spin-string pair behind each `NOCIIndex`.
 
+#[cfg(feature = "gpu")]
+mod device;
+
+#[cfg(feature = "gpu")]
+pub(crate) use device::DeviceNOCISpace;
+
 // Standard library imports.
 use std::sync::Arc;
 

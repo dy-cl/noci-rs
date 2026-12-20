@@ -17,13 +17,13 @@
 //!   [doi:10.1063/1.3193710](https://doi.org/10.1063/1.3193710).
 
 pub(crate) mod excitgen;
+pub(crate) mod restart;
 
 mod alias;
 mod exchange;
 mod fri;
 mod ownership;
 mod report;
-pub(crate) mod restart;
 mod rng;
 mod run;
 mod shift;

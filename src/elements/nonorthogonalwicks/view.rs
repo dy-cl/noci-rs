@@ -10,6 +10,8 @@ pub(crate) use device::{DeviceRdmFundamentals, DeviceWicks};
 // Standard library imports.
 use std::ops::Deref;
 use std::ptr::NonNull;
+#[cfg(feature = "gpu")]
+use std::sync::Arc;
 
 // External crate imports.
 use ndarray::ArrayView2;
@@ -38,6 +40,10 @@ pub struct WicksView<T: NOCIScalar> {
     pub(crate) meta: Vec<PairMeta<T>>,
     /// Location of the near-zero branch combinations of every ordered reference pair.
     pub(crate) branches: Vec<PairBranches>,
+    /// Device storage shared by views, including any two-column tensors that have
+    /// never been requested by a host evaluator.
+    #[cfg(feature = "gpu")]
+    pub(super) device: Option<Arc<DeviceWicks<T>>>,
 }
 
 // The backing allocation is kept alive by `WicksShared`, and this view exposes only immutable slab access.
@@ -117,6 +123,12 @@ impl<T: NOCIScalar> WicksView<T> {
         off: usize,
         n: usize,
     ) -> &[T] {
+        #[cfg(feature = "gpu")]
+        if let Some(device) = &self.device
+            && let Some(block) = device.slice4_device(off, n)
+        {
+            return block;
+        }
         unsafe { std::slice::from_raw_parts(self.slab_ptr().add(off), n * n * n * n) }
     }
 

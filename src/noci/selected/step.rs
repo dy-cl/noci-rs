@@ -14,12 +14,18 @@ use num_complex::Complex64;
 // Crate-root imports.
 use crate::NOCIScalar;
 use crate::determinant::Bits;
+#[cfg(feature = "gpu")]
+use crate::determinant::DeviceNOCISpace;
 use crate::determinant::{NOCIIndex, NOCISpace};
+#[cfg(feature = "gpu")]
+use crate::elements::DeviceOrthogonal;
 use crate::elements::nonorthogonalwicks::WicksShared;
 use crate::elements::{FockData, NOCIData};
 use crate::elements::{
     build_fock_mo_cache, build_noci_spin_square, noci_density, update_wicks_fock,
 };
+#[cfg(feature = "gpu")]
+use crate::gpu::Device;
 use crate::input::{SNOCIPreconditioner, SNOCIStorage, StateType};
 #[cfg(feature = "gpu")]
 use crate::maths::gmres::{ArnoldiRows, DeviceKrylov, KrylovSpace};
@@ -60,6 +66,20 @@ struct SNOCIBlocks<T: NOCIScalar> {
     s_ii: Array2<T>,
     /// Selected-selected spin-squared matrix `\langle i|S^2|j\rangle`.
     ss_ii: Array2<T>,
+}
+
+/// Selected and candidate spaces shared by every root of one iteration. The operator
+/// acts on dense candidate indices, while coupling rows use indices in the full space.
+struct SNOCISpaces<'a, T: NOCIScalar> {
+    space: &'a NOCISpace<T>,
+    selected: &'a [NOCIIndex],
+    candidates: &'a [NOCIIndex],
+    basis: NOCISpace<T>,
+    indices: Vec<NOCIIndex>,
+    #[cfg(feature = "gpu")]
+    device_mocache: Option<&'a DeviceOrthogonal<T>>,
+    #[cfg(feature = "gpu")]
+    device: Option<(DeviceNOCISpace, DeviceNOCISpace)>,
 }
 
 impl<T: NOCIScalar> SNOCIBlocks<T> {
@@ -274,7 +294,7 @@ fn print_snoci_iteration_result<T: NOCIScalar>(
 /// # Arguments:
 /// - `post`: Data shared by post-SCF methods.
 /// - `iteration`: Current spaces, root data, saved solutions and completed PT2 results.
-/// - `candidate_basis`: Candidate subset of the determinant space.
+/// - `spaces`: Candidate subset, its local indices and the shared GPU rows.
 /// - `blocks`: State-independent Hamiltonian and overlap blocks of the selected space.
 /// - `target`: Position in `snoci.roots`, energy and current-space eigenvector.
 /// - `wicks`: Mutable Wick's intermediates, whose Fock intermediates are rebuilt for this state.
@@ -284,7 +304,7 @@ fn print_snoci_iteration_result<T: NOCIScalar>(
 fn solve_pt2_state<T, R, C>(
     post: &PostSCFData<'_, T>,
     iteration: &mut Iteration<'_, T>,
-    candidate_basis: &NOCISpace<T>,
+    spaces: &mut SNOCISpaces<'_, T>,
     blocks: &SNOCIBlocks<T>,
     target: (usize, f64, &Array1<T>),
     mut wicks: Option<&mut WicksShared<T>>,
@@ -296,8 +316,12 @@ fn solve_pt2_state<T, R, C>(
 {
     let input = iteration.input;
     let opts = input.snoci.as_ref().unwrap();
-    let (space, selected_space, candidates) =
-        (iteration.space, iteration.selected, iteration.candidates);
+    let (space, selected_space, candidates, candidate_basis) = (
+        spaces.space,
+        spaces.selected,
+        spaces.candidates,
+        &spaces.basis,
+    );
     let (slot, e_noci, coeffs) = target;
     let root = iteration.roots[slot];
     let it = iteration.history.sizes.len() - 1;
@@ -322,7 +346,7 @@ fn solve_pt2_state<T, R, C>(
         let wview = wicks.as_ref().map(|ws| ws.view());
         let data = NOCIData::new(post.ao, space, input, post.tol, wview);
         #[cfg(feature = "gpu")]
-        let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
+        let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()), None);
 
         noci_density(&data, selected_space, coeffs)
     };
@@ -344,11 +368,22 @@ fn solve_pt2_state<T, R, C>(
     let wview = wicks.as_ref().map(|ws| ws.view());
     let data = NOCIData::new(post.ao, space, input, post.tol, wview).withmocache(post.mocache);
     #[cfg(feature = "gpu")]
-    let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
+    let data = data.withdevice(
+        wicks.as_ref().and_then(|ws| ws.device()),
+        spaces.device_mocache,
+    );
 
     let fock = FockData::new(&fock_mocache, &fa, &fb);
-    let (mut projection, mut v_omega) =
-        build_snoci_couplings(&data, &fock, selected_space, candidates, coeffs, e_noci);
+    let (mut projection, mut v_omega) = build_snoci_couplings(
+        &data,
+        &fock,
+        selected_space,
+        candidates,
+        coeffs,
+        e_noci,
+        #[cfg(feature = "gpu")]
+        spaces.device.as_ref(),
+    );
 
     // Every rank applies the same preconditioner and decides its restarts and
     // convergence itself, so its inputs must agree to the last bit. Threaded sums leave them
@@ -371,17 +406,17 @@ fn solve_pt2_state<T, R, C>(
     let v_omega_krylov = v_omega.mapv(<R as From<T>>::from);
 
     // PT2's numerical plan uses dense candidate-local indices into the candidate subset.
-    let candidate_indices = (0..candidate_basis.len())
-        .map(NOCIIndex)
-        .collect::<Vec<_>>();
     let operator_data =
         NOCIData::new(post.ao, candidate_basis, input, post.tol, wview).withmocache(post.mocache);
     #[cfg(feature = "gpu")]
-    let operator_data = operator_data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
+    let operator_data = operator_data.withdevice(
+        wicks.as_ref().and_then(|ws| ws.device()),
+        spaces.device_mocache,
+    );
     let op = PT2ProjectedOperator {
         data: &operator_data,
         fock: &fock,
-        candidates: &candidate_indices,
+        candidates: &spaces.indices,
         projection: &projection,
     };
 
@@ -394,6 +429,11 @@ fn solve_pt2_state<T, R, C>(
     // parent pair can be served, with or without Wick intermediates.
     let one_body = if matches!(opts.full_m, SNOCIStorage::None) {
         let cache = input.wicks.cachedir.as_deref().unwrap_or(".");
+        #[cfg(feature = "gpu")]
+        let operator_data = NOCIData {
+            device_space: spaces.device.as_ref().map(|(_, candidates)| candidates),
+            ..operator_data
+        };
         OneBodyFactorisation::new(
             &operator_data,
             &fock,
@@ -405,6 +445,12 @@ fn solve_pt2_state<T, R, C>(
     } else {
         None
     };
+
+    // Free the sorted rows before allocating the last root's Krylov basis.
+    #[cfg(feature = "gpu")]
+    if slot + 1 == opts.roots.len() {
+        spaces.device = None;
+    }
 
     let mut m = if matches!(opts.full_m, SNOCIStorage::None) {
         None
@@ -787,12 +833,24 @@ where
                 input.write.read_restart.as_deref().unwrap()
             );
         }
+
+        #[cfg(feature = "gpu")]
+        let device_mocache = wicks.as_ref().and_then(|ws| ws.device()).and_then(|_| {
+            DeviceOrthogonal::build_mo_cache_device(post.mocache)
+                .inspect_err(|e| {
+                    println!("  GPU unavailable for the MO integrals ({e}), using the host.")
+                })
+                .ok()
+        });
         let mut blocks = {
             let wview = wicks.as_ref().map(|ws| ws.view());
             let data =
                 NOCIData::new(post.ao, &space, input, post.tol, wview).withmocache(post.mocache);
             #[cfg(feature = "gpu")]
-            let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
+            let data = data.withdevice(
+                wicks.as_ref().and_then(|ws| ws.device()),
+                device_mocache.as_ref(),
+            );
 
             SNOCIBlocks::new(&data, &selected_space)
         };
@@ -817,10 +875,11 @@ where
             // Solve the current-space GEVP `H c = S c E` for every NOCI state.
             let (evals, evecs) = general_evp(&blocks.h_ii, &blocks.s_ii, true, post.tol);
 
-            // Every requested state must exist after the overlap projection of the GEVP.
-            if let Some(&root) = opts.roots.iter().find(|&&root| root >= evals.len()) {
+            // Check both requested and restored roots after the overlap projection.
+            let mut required = opts.roots.iter().chain(history.roots.iter().flatten());
+            if let Some(&root) = required.find(|&&root| root >= evals.len()) {
                 eprintln!(
-                    "snoci.roots requests NOCI state {} but the current space has only {} states",
+                    "Requested NOCI state {} but the current space has only {} states",
                     root,
                     evals.len()
                 );
@@ -831,10 +890,6 @@ where
             // eigenvector of largest overlap `|c^{\text{prev}\dagger} S c_j|`.
             let restored = history.roots.is_some();
             let mut roots = history.roots.take().unwrap_or_else(|| opts.roots.clone());
-            assert!(
-                roots.iter().all(|&root| root < evals.len()),
-                "Missing SNOCI restart root"
-            );
             let mut similarity = Vec::new();
             if opts.follow {
                 // Identify every determinant by its parent, or the parent's partner, and its
@@ -920,7 +975,32 @@ where
             // PT2's numerical plan uses dense candidate-local indices. This temporary
             // NOCISpace subset shares parent frames with the selection topology and does not
             // depend on the corrected state.
-            let candidate_basis = space.subset(&pool.candidates);
+            #[cfg(feature = "gpu")]
+            let device = device_mocache.as_ref().and_then(|_| {
+                Device::new()
+                    .and_then(|device| {
+                        let selected =
+                            DeviceNOCISpace::new(&device.stream, &space, &selected_space)?;
+                        let candidates =
+                            DeviceNOCISpace::new(&device.stream, &space, &pool.candidates)?;
+                        Ok((selected, candidates))
+                    })
+                    .inspect_err(|e| {
+                        println!("  GPU unavailable for the coupling rows ({e}), using the host.")
+                    })
+                    .ok()
+            });
+            let mut spaces = SNOCISpaces {
+                space: &space,
+                selected: &selected_space,
+                candidates: &pool.candidates,
+                basis: space.subset(&pool.candidates),
+                indices: (0..pool.candidates.len()).map(NOCIIndex).collect(),
+                #[cfg(feature = "gpu")]
+                device_mocache: device_mocache.as_ref(),
+                #[cfg(feature = "gpu")]
+                device,
+            };
 
             // Each listed NOCI state receives its own state-specific NOCI-PT2 correction. Only a few
             // determinants move between iterations, so GMRES starts from the previous iteration's
@@ -944,7 +1024,7 @@ where
                 solve_pt2_state::<T, R, _>(
                     post,
                     &mut iteration,
-                    &candidate_basis,
+                    &mut spaces,
                     &blocks,
                     (slot, evals[root], &state_coeffs),
                     wicks.as_deref_mut(),
@@ -955,8 +1035,9 @@ where
                 }
             }
             let pt2 = iteration.results;
-            let guess = PT2Guess::new(&candidate_basis, &pt2, &roots, followed.clone());
+            let guess = PT2Guess::new(&spaces.basis, &pt2, &roots, followed.clone());
 
+            drop(spaces);
             let remaining = opts.max_dim.saturating_sub(selected_space.len());
 
             // Every rank stops once the selected space is full; rank zero reports the final result.
@@ -1056,7 +1137,10 @@ where
             let data =
                 NOCIData::new(post.ao, &space, input, post.tol, wview).withmocache(post.mocache);
             #[cfg(feature = "gpu")]
-            let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()));
+            let data = data.withdevice(
+                wicks.as_ref().and_then(|ws| ws.device()),
+                device_mocache.as_ref(),
+            );
             blocks.extend(&data, &selected_space, &state.selected);
 
             final_state = Some(state);
