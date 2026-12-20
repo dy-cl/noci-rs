@@ -20,7 +20,7 @@ use ndarray::s;
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::gpu::{Blas, Device, Fatbins, fatbins, threads};
+use crate::gpu::{Blas, Device, DeviceSlab, Fatbins, fatbins, threads};
 use crate::hash::FastMap;
 
 // Parent/sibling imports.
@@ -33,8 +33,6 @@ const KERNELS: Fatbins = fatbins!("noci/factorise/contracted/device");
 const BATCH: usize = 256;
 /// Maximum batch workspace in bytes. A wider single pair is budgeted in full.
 const WORKSPACE: usize = 512 * 1024 * 1024;
-/// Maximum host staging space for one transfer of a large device array.
-pub(in crate::noci::factorise) const STAGING: usize = 8 * 1024 * 1024;
 
 /// One index into a parent-local string layout, matching `device.cu`.
 #[repr(C)]
@@ -107,14 +105,6 @@ pub(in crate::noci::factorise) struct DeviceContractedPairs<T: NOCIScalar> {
     batches: Vec<DeviceContractionBatch>,
     size: ContractionSize,
     capacity: usize,
-}
-
-/// Host staging buffer for a bounded sequence of transfers.
-struct DeviceSlab<'a, S: DeviceRepr> {
-    stream: &'a Arc<CudaStream>,
-    buffer: CudaSlice<S>,
-    next: usize,
-    staging: Vec<S>,
 }
 
 /// Maximum dimensions of a contraction batch. The planner uses the same lengths
@@ -309,57 +299,6 @@ impl ContractionSize {
                 oo: work(ov * rows)?,
             },
         })
-    }
-}
-
-impl<'a, S: DeviceRepr> DeviceSlab<'a, S> {
-    /// Allocate once, staging at most `STAGING` bytes of host storage.
-    fn new(
-        stream: &'a Arc<CudaStream>,
-        n: usize,
-    ) -> Result<Self, DriverError> {
-        // Only offsets filled by push and flushed by finish are read by a kernel.
-        let buffer = unsafe { stream.alloc(n.max(1)) }?;
-        Ok(Self {
-            stream,
-            buffer,
-            next: 0,
-            staging: Vec::with_capacity(n.clamp(1, STAGING / size_of::<S>())),
-        })
-    }
-
-    /// Copy the current contiguous band to its final device offset.
-    fn flush(&mut self) -> Result<(), DriverError> {
-        if !self.staging.is_empty() {
-            let end = self.next + self.staging.len();
-            self.stream
-                .memcpy_htod(&self.staging, &mut self.buffer.slice_mut(self.next..end))?;
-            self.next = end;
-            self.staging.clear();
-        }
-        Ok(())
-    }
-
-    /// Append host records, returning their first index in the device slab.
-    fn push(
-        &mut self,
-        items: impl IntoIterator<Item = S>,
-    ) -> Result<u64, DriverError> {
-        let start = (self.next + self.staging.len()) as u64;
-        for value in items {
-            if self.staging.len() == self.staging.capacity() {
-                self.flush()?;
-            }
-            self.staging.push(value);
-        }
-        Ok(start)
-    }
-
-    /// Complete the last transfer before making the buffer available.
-    fn finish(mut self) -> Result<CudaSlice<S>, DriverError> {
-        self.flush()?;
-        debug_assert_eq!(self.next.max(1), self.buffer.len());
-        Ok(self.buffer)
     }
 }
 

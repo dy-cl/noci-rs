@@ -13,7 +13,6 @@ mod device;
 #[cfg(feature = "gpu")]
 pub(super) use device::{
     ContractionSize, DeviceContractedKernels, DeviceContractedPairs, DeviceContractedScratch,
-    STAGING,
 };
 
 // Standard library imports.

@@ -13,7 +13,8 @@ use num_complex::Complex64;
 // Crate-root imports.
 use crate::NOCIScalar;
 use crate::input::SNOCIOptions;
-use crate::maths::gmres::{ArnoldiCycle, RestartSpace, interval};
+use crate::maths::gmres::{ArnoldiCycle, RestartSpace};
+use crate::mpiutils::interval;
 
 /// A live cycle is read only after its operator, preconditioner and Krylov space exist.
 pub(super) struct Pending {

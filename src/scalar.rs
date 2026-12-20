@@ -103,7 +103,6 @@ pub trait NOCIScalar: StateScalar + From<f64> + Scalar<Real = f64> {
     type Device: DeviceRepr + ValidAsZeroBits + Copy + Default + Unpin + Send + Sync + 'static;
 
     /// Number of real numbers in one scalar, one for `f64` and two for `Complex64`.
-    #[cfg(feature = "gpu")]
     const LANES: usize;
 
     /// The scalar in its GPU layout.
@@ -200,7 +199,6 @@ impl NOCIScalar for f64 {
 
     #[cfg(feature = "gpu")]
     type Device = f64;
-    #[cfg(feature = "gpu")]
     const LANES: usize = 1;
 
     /// A real scalar is laid out as itself on a GPU.
@@ -319,7 +317,6 @@ impl NOCIScalar for Complex64 {
 
     #[cfg(feature = "gpu")]
     type Device = DeviceComplex;
-    #[cfg(feature = "gpu")]
     const LANES: usize = 2;
 
     /// A complex scalar laid out as `cuda::std::complex<double>`.
