@@ -20,11 +20,14 @@ use crate::elements::{FockData, NOCIData};
 use crate::elements::{
     build_fock_mo_cache, build_noci_spin_square, noci_density, update_wicks_fock,
 };
-use crate::input::{SNOCIPreconditioner, SNOCIStorage, StateType};
+use crate::input::{SNOCIOptions, SNOCIPreconditioner, SNOCIStorage, StateType};
+use crate::maths::davidson::general_evp_davidson;
 #[cfg(feature = "gpu")]
-use crate::maths::gmres::{ArnoldiRows, DeviceKrylov, KrylovSpace};
+use crate::maths::gmres::{DeviceKrylov, KrylovSpace};
 use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, deflate, gmres_with_restart};
 use crate::maths::{adjoint, general_evp};
+#[cfg(feature = "gpu")]
+use crate::mpiutils::DistributedRows;
 use crate::mpiutils::{broadcast, broadcast_array1};
 use crate::noci::{OneBodyFactorisation, OneBodyScratch, build_noci_hs};
 use crate::scf::fock;
@@ -46,6 +49,9 @@ use super::{
     build_candidate_m_diag, build_candidate_s_diag, build_preconditioner, build_snoci_couplings,
     fock_variance, projected_fock, projected_overlap, select_candidates,
 };
+
+/// Minimum selected-space dimension for a ground-state Davidson solve.
+const DAVIDSONMIN: usize = 4096;
 
 /// Hamiltonian, overlap and spin-squared blocks between the selected determinants, in
 /// selected-space order.
@@ -118,6 +124,46 @@ impl<T: NOCIScalar> SNOCIBlocks<T> {
 
         self.ss_ii = border(&self.ss_ii, &ss_pi, &ss_pp);
     }
+}
+
+/// Solve `H c = E S c` in the selected space. Following states needs the full spectrum.
+/// # Arguments:
+/// - `blocks`: Variational matrices in selection order.
+/// - `opts`: Requested roots and state-following policy.
+/// - `previous`: Last variational state before promotion.
+/// - `history`: Saved state when resuming an interrupted iteration.
+/// - `tol`: Overlap cutoff.
+/// - `world`: Ranks applying the matrices.
+/// # Returns:
+/// - Eigenvalues and metric-normalised columns covering the requested roots.
+fn snoci_evp<T: NOCIScalar + Into<Complex64>>(
+    blocks: &SNOCIBlocks<T>,
+    opts: &SNOCIOptions,
+    previous: Option<&SNOCIState<T>>,
+    history: &Restart,
+    tol: f64,
+    world: &impl Communicator,
+) -> (Array1<f64>, Array2<T>) {
+    let (h, s) = (&blocks.h_ii, &blocks.s_ii);
+    if h.nrows() >= DAVIDSONMIN && opts.roots == [0] && !opts.follow {
+        // Promotions append rows, so the previous state has zero coefficients
+        // on the new determinants. A checkpoint already spans the current space.
+        let guess = previous
+            .map(|state| {
+                let mut c = Array1::zeros(h.nrows());
+                c.slice_mut(s![..state.coeffs.len()]).assign(&state.coeffs);
+                c
+            })
+            .or_else(|| history.ground_state());
+
+        if let Some(c) = guess
+            && let Some((e, c)) = general_evp_davidson(h, s, c, tol, world)
+        {
+            return (Array1::from_vec(vec![e]), c.insert_axis(Axis(1)));
+        }
+    }
+
+    general_evp(h, s, true, tol)
 }
 
 /// Return the real spin string of a scalar used for printed and stored energies.
@@ -488,7 +534,7 @@ fn solve_pt2_state<T, R, C>(
         let gpu = one_body
             .as_ref()
             .and_then(|one_body| one_body.device.as_ref());
-        let rows = ArnoldiRows::new(world, gpu.is_some(), rhs.len(), R::LANES);
+        let rows = DistributedRows::new(world, gpu.is_some(), rhs.len(), R::LANES);
         gpu.map(|one_body| {
             let space = DeviceKrylov::<R>::new(&one_body.device, rows);
             let projection = DevicePT2Projection::new(&space, &krylov_projection);
@@ -832,13 +878,20 @@ where
         };
 
         for it in start..opts.max_iter {
-            // Solve the current-space GEVP `H c = S c E` for every NOCI state.
-            let (evals, evecs) = general_evp(&blocks.h_ii, &blocks.s_ii, true, post.tol);
+            let (evals, evecs) = snoci_evp(
+                &blocks,
+                opts,
+                final_state.as_ref(),
+                &history,
+                post.tol,
+                world,
+            );
 
-            // Every requested state must exist after the overlap projection of the GEVP.
-            if let Some(&root) = opts.roots.iter().find(|&&root| root >= evals.len()) {
+            // Check both requested and restored roots after the overlap projection.
+            let mut required = opts.roots.iter().chain(history.roots.iter().flatten());
+            if let Some(&root) = required.find(|&&root| root >= evals.len()) {
                 eprintln!(
-                    "snoci.roots requests NOCI state {} but the current space has only {} states",
+                    "Requested NOCI state {} but the current space has only {} states",
                     root,
                     evals.len()
                 );
@@ -849,10 +902,6 @@ where
             // eigenvector of largest overlap `|c^{\text{prev}\dagger} S c_j|`.
             let restored = history.roots.is_some();
             let mut roots = history.roots.take().unwrap_or_else(|| opts.roots.clone());
-            assert!(
-                roots.iter().all(|&root| root < evals.len()),
-                "Missing SNOCI restart root"
-            );
             let mut similarity = Vec::new();
             if opts.follow {
                 // Identify every determinant by its parent, or the parent's partner, and its
@@ -1088,7 +1137,7 @@ where
         }
 
         final_state.unwrap_or_else(|| {
-            let (evals, evecs) = general_evp(&blocks.h_ii, &blocks.s_ii, true, post.tol);
+            let (evals, evecs) = snoci_evp(&blocks, opts, None, &history, post.tol, world);
             let coeffs = evecs.column(opts.roots[0]).to_owned();
             empty_state(evals[opts.roots[0]], coeffs, blocks.h_ii, blocks.s_ii)
         })

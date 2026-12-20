@@ -13,6 +13,11 @@
 //! `Fatbins::select` picks the one of a pairing.
 
 mod blas;
+mod slab;
+
+// Restricted type re-exports.
+pub(crate) use blas::Blas;
+pub(crate) use slab::{DeviceSlab, STAGING};
 
 // Standard library imports.
 use std::sync::{Arc, OnceLock};
@@ -24,13 +29,11 @@ use cudarc::driver::{
     ValidAsZeroBits,
 };
 use cudarc::nvrtc::Ptx;
+use mpi::collective::CommunicatorCollectives;
 use mpi::topology::Communicator;
 
 // Crate-root imports.
 use crate::NOCIScalar;
-
-// Restricted type re-exports.
-pub(crate) use blas::Blas;
 
 /// Threads per block of the kernels launched one thread per work item. A complex scalar's kernels
 /// take many registers, and 128 threads of the most a thread may take, 255, still fit the 64K
@@ -182,6 +185,26 @@ pub(crate) fn threads(items: usize) -> LaunchConfig {
         block_dim: (THREADS, 1, 1),
         shared_mem_bytes: 0,
     }
+}
+
+/// Share free device memory only among ranks using this GPU. Ordinals can be remapped
+/// independently by the scheduler, so compare UUIDs within the shared-memory domain.
+/// # Arguments:
+/// - `node`: Ranks on this node, including those without a CUDA context.
+/// # Returns:
+/// - Free bytes per rank and the multiprocessor count of the selected GPU.
+pub(crate) fn available_memory_device(node: &impl Communicator) -> Option<(u128, usize)> {
+    let info = Device::new().ok().and_then(|device| {
+        let context = device.stream.context();
+        let uuid = context.uuid().ok()?.bytes.map(|b| b as u8);
+        Some((uuid, context.mem_get_info().ok()?.0, device.sms))
+    });
+    let (id, _, _) = info.unwrap_or_default();
+    let mut ids = vec![0u8; id.len() * node.size() as usize];
+    node.all_gather_into(&id[..], &mut ids[..]);
+    let sharers = ids.chunks_exact(id.len()).filter(|&gpu| gpu == id).count();
+    let (_, bytes, sms) = info?;
+    Some(((bytes / sharers) as u128, sms))
 }
 
 /// Copy host scalars to a GPU in its layout.

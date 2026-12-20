@@ -9,14 +9,10 @@
 mod deflate;
 #[cfg(feature = "gpu")]
 mod device;
-#[cfg(feature = "gpu")]
-mod distributed;
 
 // Crate-visible type re-exports.
 #[cfg(feature = "gpu")]
 pub(crate) use device::DeviceKrylov;
-#[cfg(feature = "gpu")]
-pub(crate) use distributed::ArnoldiRows;
 
 // Crate-visible function re-exports.
 pub(crate) use deflate::deflate;
@@ -232,24 +228,23 @@ pub trait KrylovSpace<T: NOCIScalar> {
 /// Host vectors `Array1<T>`, with every reduction summed over fixed chunks in parallel.
 pub struct HostKrylov;
 
-/// Distribute the remainder over the first ranks, one extra row each.
-/// # Arguments:
-/// - `n`: Number of rows.
-/// - `rank`: Zero-based rank.
-/// - `size`: Number of ranks.
-/// # Returns:
-/// - `Range<usize>`: Consecutive rows owned by `rank`.
-pub(crate) fn interval(
-    n: usize,
-    rank: usize,
-    size: usize,
-) -> Range<usize> {
-    let start = rank * (n / size) + rank.min(n % size);
-    start..start + n / size + usize::from(rank < n % size)
-}
-
-/// Access one column of the local Arnoldi basis at a time without replicating the basis.
+/// Projections, rotations and checkpoint access for restarted Krylov bases.
 pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
+    /// Project onto the leading columns, `h = Q^\dagger w`, without changing `w`.
+    /// # Arguments:
+    /// - `self`: Host or device vector space.
+    /// - `q`: Basis of the subspace.
+    /// - `w`: Vector in the same row layout as the basis.
+    /// - `k`: Index of the last column.
+    /// # Returns:
+    /// - `Vec<T>`: The first `k + 1` projection coefficients.
+    fn project(
+        &self,
+        q: &Self::Basis,
+        w: &Self::Vector,
+        k: usize,
+    ) -> Vec<T>;
+
     /// Rotate the basis in place, `Q_{m+1} P_{k+1}`, retaining only its first `k+1` columns.
     fn rotate(
         &self,
@@ -281,6 +276,47 @@ pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
 }
 
 impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
+    /// Form `Q^\dagger w` in a single pass over the vector.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis of the subspace.
+    /// - `w`: Vector to project.
+    /// - `k`: Index of the last column.
+    /// # Returns:
+    /// - The first `k + 1` projection coefficients in column order.
+    fn project(
+        &self,
+        q: &Self::Basis,
+        w: &Self::Vector,
+        k: usize,
+    ) -> Vec<T> {
+        // `h = Q^\dagger w` in one sweep over fixed chunks of `w`, each read once against the
+        // same chunk of every basis vector, `p_{cj} = (\sum_{i \in c} q_{ji} w_i^*)^*`.
+        let parts = w
+            .axis_chunks_iter(Axis(0), CHUNK)
+            .into_par_iter()
+            .enumerate()
+            .map(|(c, wc)| {
+                let start = c * CHUNK;
+                let wc = wc.mapv(|wi| wi.conj());
+                q[..=k]
+                    .iter()
+                    .map(|qj| qj.slice(s![start..start + wc.len()]).dot(&wc).conj())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+
+        // `h_j = \sum_c p_{cj}`, summed in chunk order whatever the thread count.
+        let mut hk = vec![T::from_real(0.0); k + 1];
+        for part in parts {
+            for (hj, pj) in hk.iter_mut().zip(part) {
+                *hj += pj;
+            }
+        }
+
+        hk
+    }
+
     fn rotate(
         &self,
         q: &mut Self::Basis,
@@ -607,29 +643,7 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
         let mut h = vec![T::from_real(0.0); k + 1];
 
         for _ in 0..2 {
-            // `h = Q^\dagger w` in one sweep over fixed chunks of `w`, each read once against the
-            // same chunk of every basis vector, `p_{cj} = (\sum_{i \in c} q_{ji} w_i^*)^*`.
-            let parts = w
-                .axis_chunks_iter(Axis(0), CHUNK)
-                .into_par_iter()
-                .enumerate()
-                .map(|(c, wc)| {
-                    let start = c * CHUNK;
-                    let wc = wc.mapv(|wi| wi.conj());
-                    q[..=k]
-                        .iter()
-                        .map(|qj| qj.slice(s![start..start + wc.len()]).dot(&wc).conj())
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-
-            // `h_j = \sum_c p_{cj}`, summed in chunk order whatever the thread count.
-            let mut hk = vec![T::from_real(0.0); k + 1];
-            for part in parts {
-                for (hj, pj) in hk.iter_mut().zip(part) {
-                    *hj += pj;
-                }
-            }
+            let hk = self.project(q, w, k);
 
             // `w \leftarrow w - Q h` in a second sweep, each chunk of `w` updated in place by the
             // same chunk of every basis vector.
