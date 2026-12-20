@@ -12,6 +12,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 // External crate imports.
+use cudarc::driver::sys::CUresult;
 use cudarc::driver::{
     CudaFunction, CudaSlice, CudaStream, CudaView, DeviceRepr, DriverError, LaunchConfig,
     PushKernelArg,
@@ -111,9 +112,15 @@ pub(in crate::noci::factorise) struct DeviceContractedPairs<T: NOCIScalar> {
 
 /// Host staging buffer for a bounded sequence of transfers.
 struct DeviceSlab<'a, S: DeviceRepr> {
+    /// Stream shared with the consuming kernels.
     stream: &'a Arc<CudaStream>,
+    /// Contiguous device storage, including a sentinel for an empty slab.
     buffer: CudaSlice<S>,
+    /// Expected number of entries, excluding any sentinel.
+    len: usize,
+    /// Number of entries already copied to the device.
     next: usize,
+    /// Host entries awaiting the next transfer.
     staging: Vec<S>,
 }
 
@@ -191,6 +198,8 @@ impl DeviceContractedKernels {
     /// - `device`: This rank's CUDA device.
     /// # Returns:
     /// - Kernels for chemistry scalar `T` and vector scalar `R`.
+    /// # Errors:
+    /// - A required CUDA module or kernel cannot be loaded.
     pub(in crate::noci::factorise) fn new<T: NOCIScalar, R: NOCIScalar>(
         device: &Device
     ) -> Result<Self, DriverError> {
@@ -218,6 +227,8 @@ impl ContractionSize {
     /// # Arguments:
     /// - `o`, `v`: Occupied and virtual counts.
     /// - `slots`: Target or source strings of this spin.
+    /// # Returns:
+    /// - `()`: Updates the maximum workspace dimensions for this batch.
     pub(in crate::noci::factorise) fn include(
         &mut self,
         o: usize,
@@ -265,6 +276,8 @@ impl ContractionSize {
     /// - `batch`: Maximum number of independent targets.
     /// # Returns:
     /// - Reusable scratch in the chemistry scalar.
+    /// # Errors:
+    /// - Workspace for the contraction cannot be allocated.
     fn scratch_device<T: NOCIScalar>(
         &self,
         stream: &Arc<CudaStream>,
@@ -314,24 +327,42 @@ impl ContractionSize {
 
 impl<'a, S: DeviceRepr> DeviceSlab<'a, S> {
     /// Allocate once, staging at most `STAGING` bytes of host storage.
+    /// # Arguments:
+    /// - `stream`: Stream for all transfers into this slab.
+    /// - `n`: Total number of entries.
+    /// # Returns:
+    /// - `Self`: An empty staging buffer and its device allocation.
+    /// # Errors:
+    /// Returns the driver error if the allocation fails.
     fn new(
         stream: &'a Arc<CudaStream>,
         n: usize,
     ) -> Result<Self, DriverError> {
-        // Only offsets filled by push and flushed by finish are read by a kernel.
+        // SAFETY: Only entries copied by `flush` are read. Empty slabs have no readers.
         let buffer = unsafe { stream.alloc(n.max(1)) }?;
         Ok(Self {
             stream,
             buffer,
+            len: n,
             next: 0,
             staging: Vec::with_capacity(n.clamp(1, STAGING / size_of::<S>())),
         })
     }
 
     /// Copy the current contiguous band to its final device offset.
+    /// # Arguments:
+    /// - `self`: Slab holding the pending entries.
+    /// # Returns:
+    /// - `()`: The staging buffer is ready for reuse.
+    /// # Errors:
+    /// Returns a driver error if the band exceeds the allocation or the copy fails.
     fn flush(&mut self) -> Result<(), DriverError> {
         if !self.staging.is_empty() {
             let end = self.next + self.staging.len();
+            if end > self.len {
+                return Err(DriverError(CUresult::CUDA_ERROR_INVALID_VALUE));
+            }
+
             self.stream
                 .memcpy_htod(&self.staging, &mut self.buffer.slice_mut(self.next..end))?;
             self.next = end;
@@ -341,6 +372,13 @@ impl<'a, S: DeviceRepr> DeviceSlab<'a, S> {
     }
 
     /// Append host records, returning their first index in the device slab.
+    /// # Arguments:
+    /// - `self`: Destination slab.
+    /// - `items`: Entries in device order.
+    /// # Returns:
+    /// - `u64`: Offset of the first appended entry.
+    /// # Errors:
+    /// Propagates any error when flushing a full staging buffer.
     fn push(
         &mut self,
         items: impl IntoIterator<Item = S>,
@@ -356,9 +394,17 @@ impl<'a, S: DeviceRepr> DeviceSlab<'a, S> {
     }
 
     /// Complete the last transfer before making the buffer available.
+    /// # Arguments:
+    /// - `self`: Slab containing all entries.
+    /// # Returns:
+    /// - `CudaSlice<S>`: Completed device allocation.
+    /// # Errors:
+    /// Returns a driver error if the last transfer fails or the slab is incomplete.
     fn finish(mut self) -> Result<CudaSlice<S>, DriverError> {
         self.flush()?;
-        debug_assert_eq!(self.next.max(1), self.buffer.len());
+        if self.next != self.len {
+            return Err(DriverError(CUresult::CUDA_ERROR_INVALID_VALUE));
+        }
         Ok(self.buffer)
     }
 }
@@ -424,6 +470,10 @@ impl DeviceContractionLayout {
 
 impl<T: NOCIScalar> ContractionPoint<T> {
     /// Length of `G, \alpha, \beta, Q, \bar f, \bar f_{ov}Q` and two scalars.
+    /// # Arguments:
+    /// - `self`: One orbital interpolation point.
+    /// # Returns:
+    /// - `usize`: Number of device scalars in the packed point.
     fn len_device(&self) -> usize {
         let (o, v) = self.alpha.dim();
         2 * (o + v).pow(2) + o * v + 2
@@ -434,6 +484,8 @@ impl<T: NOCIScalar> ContractionPoint<T> {
     /// - `slab`: Operator storage, shared across all uses of this point.
     /// # Returns:
     /// - The result of staging the point on the GPU.
+    /// # Errors:
+    /// - The device slab cannot accept all entries of this point.
     fn upload_device(
         &self,
         slab: &mut DeviceSlab<T::Device>,
@@ -471,6 +523,8 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
     /// - `groups`: Nonempty lists of pairs sharing their ket.
     /// # Returns:
     /// - All pairs in device storage with bounded host staging.
+    /// # Errors:
+    /// - The source groups are inconsistent or the pair upload fails.
     pub(in crate::noci::factorise) fn new(
         stream: &Arc<CudaStream>,
         spin: &SpinFactorisation,
@@ -538,8 +592,15 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
         let mut batches = Vec::new();
         let mut start = 0;
         for mut source in groups {
-            let id = source[0].source_parent;
-            debug_assert!(source.iter().all(|p| p.source_parent == id));
+            // All targets in a batch use the same source layout.
+            let Some(first) = source.first() else {
+                continue;
+            };
+            let id = first.source_parent;
+            if source.iter().any(|pair| pair.source_parent != id) {
+                return Err(DriverError(CUresult::CUDA_ERROR_INVALID_VALUE));
+            }
+
             let layout = layouts[id];
             source.sort_unstable_by_key(|p| {
                 let [a, b] = layouts[p.target_parent].rows;
@@ -613,6 +674,13 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
     }
 
     /// Allocate scratch for the largest batch in this operator.
+    /// # Arguments:
+    /// - `self`: Pair contractions on this rank.
+    /// - `stream`: Stream that will use the intermediates.
+    /// # Returns:
+    /// - `DeviceContractedScratch<T>`: Workspace shared by successive batches.
+    /// # Errors:
+    /// - Workspace for the contraction cannot be allocated.
     pub(in crate::noci::factorise) fn scratch_device(
         &self,
         stream: &Arc<CudaStream>,
@@ -629,6 +697,8 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
     /// - `block`: One ordinary parent block or all the generator pairs on this rank.
     /// # Returns:
     /// - The result of enqueueing the application on the operator stream.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     pub(in crate::noci::factorise) fn apply_device<R: NOCIScalar>(
         &self,
         kernels: &DeviceContractedKernels,
@@ -709,6 +779,8 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
     /// - `scratch`: Gathered amplitudes and reusable intermediates.
     /// # Returns:
     /// - The result of enqueueing the contributions to `y`.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     fn apply_pair_device<R: NOCIScalar>(
         &self,
         kernels: &DeviceContractedKernels,
@@ -869,6 +941,8 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
     /// - `c2`: Ket doubles in packed occupied order `[p, a, b]`.
     /// - `w`: Spin points, reusable workspace and outputs `(C')_{ij}^{ab}` and
     ///   the occupied contribution to `\bar\sigma_{ij}^{ab}`.
+    /// # Returns:
+    /// - `()`: Writes the transformed doubles and requested one-body contribution.
     /// # Errors
     /// - Returns the driver error if a kernel launch fails.
     fn occupied_doubles_device(
@@ -967,6 +1041,8 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
     /// - `w`: Reusable intermediates at a single interpolation node.
     /// # Returns:
     /// - The result of enqueueing all nodes for this spin.
+    /// # Errors:
+    /// - A device operation fails during the contraction.
     #[allow(clippy::too_many_arguments)]
     fn apply_spin_device(
         &self,
@@ -1165,6 +1241,11 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
 }
 
 /// Use one independent row of the launch grid per ordered pair.
+/// # Arguments:
+/// - `items`: Threads required per pair.
+/// - `count`: Number of ordered pairs in the launch.
+/// # Returns:
+/// - `LaunchConfig`: One grid row per pair.
 fn grid(
     items: usize,
     count: usize,
