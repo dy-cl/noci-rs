@@ -51,6 +51,9 @@ pub struct SNOCIPT2Result {
     pub norm: f64,
     /// Renormalised second-order correction `E^{(2)} / (1 + \langle\Psi^{(1)}|\Psi^{(1)}\rangle)`.
     pub rpt2: f64,
+    /// Lowering of the unshifted Hylleraas functional along the computed response.
+    /// `None` for nonpositive curvature or a nonfinite result.
+    pub delta_hyl: Option<f64>,
     /// Importance scores `|a_i v_i|` for this imaginary shift.
     pub candidate_scores: Vec<f64>,
     /// Right-hand side `b_i = -V_i` of the amplitude equation.
