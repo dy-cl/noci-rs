@@ -35,6 +35,9 @@ use super::{OneBodyBlock, OneBodyContraction, TransientOneBodyBlock};
 /// Allow for allocator overhead, library workspaces and changes in free memory during setup.
 const RESERVEPERCENT: u128 = 10;
 
+/// The device pair record has eleven layout indices, two point offsets and a reference offset.
+const DEVICEPAIRBYTES: u128 = 14 * size_of::<u64>() as u128;
+
 /// Available bytes after accounting for fixed blocks and the linear solver. Use wide
 /// arithmetic because products of string counts can exceed the address space.
 #[derive(Clone, Copy)]
@@ -57,6 +60,31 @@ pub(super) struct PairBudget {
     prefix: Vec<(u128, u128)>,
     /// First limiting rank, or `None` when the full representation fits.
     pub(super) limit: Option<String>,
+}
+
+/// Storage for conventional spin products. Work arrays are reused across blocks.
+#[derive(Default)]
+pub(super) struct FactorMemory {
+    /// Two first contractions and the determinant layouts.
+    pub(super) work: (u128, u128),
+    /// Uncompressed byte count for reporting on ranks that own no Wick rows.
+    pub(super) tables: u128,
+    /// Total bytes when storing the factors, including any upload buffers.
+    stored: (u128, u128),
+}
+
+/// Counts common to the host and device representations of one spin of a generator pair.
+struct SpinStorage {
+    /// Occupied orbitals.
+    o: u128,
+    /// Virtual orbitals.
+    v: u128,
+    /// Packed hole pairs.
+    holes: u128,
+    /// All target strings.
+    strings: u128,
+    /// Target strings with two replacements.
+    doubles: u128,
 }
 
 impl PairBudget {
@@ -85,103 +113,6 @@ impl PairBudget {
         }
         (count, remaining)
     }
-}
-
-/// Storage for conventional spin products. Work arrays are reused across blocks.
-#[derive(Default)]
-pub(super) struct FactorMemory {
-    /// Two first contractions and the determinant layouts.
-    pub(super) work: (u128, u128),
-    /// Uncompressed byte count for reporting on ranks that own no Wick rows.
-    pub(super) tables: u128,
-    /// Total bytes when storing the factors, including any upload buffers.
-    stored: (u128, u128),
-}
-
-/// Counts common to the host and device representations of one spin of a generator pair.
-struct SpinStorage {
-    /// Occupied orbitals.
-    o: u128,
-    /// Virtual orbitals.
-    v: u128,
-    /// Packed hole pairs.
-    holes: u128,
-    /// All target strings.
-    strings: u128,
-    /// Target strings with two replacements.
-    doubles: u128,
-}
-
-/// Read a Linux memory counter in KiB and return bytes.
-/// # Arguments:
-/// - `path`: Process or system memory statistics.
-/// - `key`: Name of the counter including the trailing colon.
-/// # Returns:
-/// - `Option<u128>`: Bytes if the counter is available.
-fn memory_counter(
-    path: &str,
-    key: &str,
-) -> Option<u128> {
-    let stats = read_to_string(path).ok()?;
-    let value = stats.lines().find_map(|s| s.strip_prefix(key))?;
-    Some(value.split_whitespace().next()?.parse::<u128>().ok()? * 1024)
-}
-
-/// Share available RAM among local ranks. Respect finite cgroup v2 limits on the job
-/// and its ancestors, and any limit on the address space of this process.
-/// # Arguments:
-/// - `node`: Ranks in the same shared-memory domain.
-/// # Returns:
-/// - `u128`: Bytes per rank. Without a readable limit retain the previous host policy.
-fn available_memory(node: &impl Communicator) -> u128 {
-    let mut free = memory_counter("/proc/meminfo", "MemAvailable:").unwrap_or(usize::MAX as u128);
-    let root = Path::new("/sys/fs/cgroup");
-    if let Ok(groups) = read_to_string("/proc/self/cgroup")
-        && let Some(group) = groups.lines().find_map(|s| s.strip_prefix("0::/"))
-    {
-        let path = root.join(group);
-        for dir in path.ancestors().take_while(|p| p.starts_with(root)) {
-            let read = |file: &str| {
-                read_to_string(dir.join(file))
-                    .ok()?
-                    .trim()
-                    .parse::<u128>()
-                    .ok()
-            };
-            if let Some(limit) = read("memory.max")
-                && let Some(used) = read("memory.current")
-            {
-                free = free.min(limit.saturating_sub(used));
-            }
-        }
-    }
-    free /= node.size() as u128;
-    if let Ok(limits) = read_to_string("/proc/self/limits")
-        && let Some(line) = limits
-            .lines()
-            .find_map(|s| s.strip_prefix("Max address space"))
-        && let Some(limit) = line
-            .split_whitespace()
-            .next()
-            .and_then(|s| s.parse::<u128>().ok())
-        && let Some(used) = memory_counter("/proc/self/status", "VmSize:")
-    {
-        free = free.min(limit.saturating_sub(used));
-    }
-    free
-}
-
-/// The device pair record has eleven layout indices, two point offsets and a reference offset.
-const DEVICE_PAIR_BYTES: u128 = 14 * size_of::<u64>() as u128;
-
-/// Count the determinant entries, spin slots, single rows and empty-array sentinels.
-/// # Arguments:
-/// - `parent`: Original or local reference sharing its indices across pairs.
-/// # Returns:
-/// - `u128`: Device bytes for the shared contraction layout.
-fn layout_bytes_device(parent: &ParentSpinSpace) -> u128 {
-    let strings = (parent.aslots.len() + parent.bslots.len()) as u128;
-    8 * (3 * parent.entries.len() as u128 + 8 * strings + 3)
 }
 
 impl SpinStorage {
@@ -242,6 +173,10 @@ impl SpinStorage {
 
     /// Count the triples grouped by occupied pair once per target spin, allowing
     /// for growth of the inner vectors.
+    /// # Arguments:
+    /// - `self`: Dimensions of one spin sector.
+    /// # Returns:
+    /// - `u128`: Storage in bytes for the grouped excitation indices.
     fn indices(&self) -> u128 {
         self.holes * size_of::<Vec<(usize, usize, usize)>>() as u128
             + (2 * self.doubles + 3 * self.holes) * size_of::<(usize, usize, usize)>() as u128
@@ -360,7 +295,7 @@ impl OneBodyMemory {
                     *bytes = bytes.saturating_sub(
                         alpha.storage_bytes_device::<T>(1, na as u128)
                             + beta.storage_bytes_device::<T>(1, nb as u128)
-                            + DEVICE_PAIR_BYTES,
+                            + DEVICEPAIRBYTES,
                     );
                     layouts[t] = true;
                     layouts[pair.source_parent] = true;
@@ -423,6 +358,8 @@ impl OneBodyMemory {
     /// - `device`: Additional device bytes.
     /// # Returns:
     /// - `Result<(), String>`: Success or the first limiting memory pool and rank.
+    /// # Errors:
+    /// - At least one rank lacks the required host or device memory.
     fn check(
         &self,
         world: &impl Communicator,
@@ -519,7 +456,7 @@ impl OneBodyMemory {
         let cost = |spins: &[SpinStorage; 2], count: u128, points: [u128; 2]| {
             // Reserve space for the two cache keys, source lists and batch descriptors.
             let mut ram = count * (size_of::<ContractedPair<T>>() as u128 + 512);
-            let mut vram = count * DEVICE_PAIR_BYTES;
+            let mut vram = count * DEVICEPAIRBYTES;
             for (shape, n) in spins.iter().zip(points) {
                 ram += shape.storage_bytes::<T>(count, n);
                 vram += shape.storage_bytes_device::<T>(count, n);
@@ -709,4 +646,73 @@ impl OneBodyMemory {
             (local == mode).then(|| (workers(world.rank() as usize), workers(ranks.len())));
         Some((storage, partition))
     }
+}
+
+/// Read a Linux memory counter in KiB and return bytes.
+/// # Arguments:
+/// - `path`: Process or system memory statistics.
+/// - `key`: Name of the counter including the trailing colon.
+/// # Returns:
+/// - `Option<u128>`: Bytes if the counter is available.
+fn memory_counter(
+    path: &str,
+    key: &str,
+) -> Option<u128> {
+    let stats = read_to_string(path).ok()?;
+    let value = stats.lines().find_map(|s| s.strip_prefix(key))?;
+    Some(value.split_whitespace().next()?.parse::<u128>().ok()? * 1024)
+}
+
+/// Share available RAM among local ranks. Respect finite cgroup v2 limits on the job
+/// and its ancestors, and any limit on the address space of this process.
+/// # Arguments:
+/// - `node`: Ranks in the same shared-memory domain.
+/// # Returns:
+/// - `u128`: Bytes per rank. Without a readable limit retain the previous host policy.
+fn available_memory(node: &impl Communicator) -> u128 {
+    let mut free = memory_counter("/proc/meminfo", "MemAvailable:").unwrap_or(usize::MAX as u128);
+    let root = Path::new("/sys/fs/cgroup");
+    if let Ok(groups) = read_to_string("/proc/self/cgroup")
+        && let Some(group) = groups.lines().find_map(|s| s.strip_prefix("0::/"))
+    {
+        let path = root.join(group);
+        for dir in path.ancestors().take_while(|p| p.starts_with(root)) {
+            let read = |file: &str| {
+                read_to_string(dir.join(file))
+                    .ok()?
+                    .trim()
+                    .parse::<u128>()
+                    .ok()
+            };
+            if let Some(limit) = read("memory.max")
+                && let Some(used) = read("memory.current")
+            {
+                free = free.min(limit.saturating_sub(used));
+            }
+        }
+    }
+    free /= node.size() as u128;
+    if let Ok(limits) = read_to_string("/proc/self/limits")
+        && let Some(line) = limits
+            .lines()
+            .find_map(|s| s.strip_prefix("Max address space"))
+        && let Some(limit) = line
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u128>().ok())
+        && let Some(used) = memory_counter("/proc/self/status", "VmSize:")
+    {
+        free = free.min(limit.saturating_sub(used));
+    }
+    free
+}
+
+/// Count the determinant entries, spin slots, single rows and empty-array sentinels.
+/// # Arguments:
+/// - `parent`: Original or local reference sharing its indices across pairs.
+/// # Returns:
+/// - `u128`: Device bytes for the shared contraction layout.
+fn layout_bytes_device(parent: &ParentSpinSpace) -> u128 {
+    let strings = (parent.aslots.len() + parent.bslots.len()) as u128;
+    8 * (3 * parent.entries.len() as u128 + 8 * strings + 3)
 }

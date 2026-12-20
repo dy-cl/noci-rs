@@ -3,8 +3,12 @@
 // Standard library imports.
 use std::fs::OpenOptions;
 use std::ptr::NonNull;
+#[cfg(feature = "gpu")]
+use std::sync::Arc;
 
 // External crate imports.
+#[cfg(feature = "gpu")]
+use cudarc::driver::CudaSlice;
 use memmap2::{MmapMut, MmapOptions};
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +23,7 @@ use super::view::DeviceWicks;
 use super::view::WicksView;
 
 /// Current Wick disk-cache metadata and slab-layout version.
-pub(crate) const WICKS_DISK_CACHE_VERSION: u32 = 4;
+pub(crate) const WICKSDISKCACHEVERSION: u32 = 4;
 
 /// Backing allocation used by the contiguous slab of precomputed nonorthogonal Wick intermediates.
 #[allow(dead_code)]
@@ -38,10 +42,6 @@ pub struct WicksShared<T: NOCIScalar> {
     backing: WicksBacking<T>,
     /// View over the tensor slab and per-reference-pair metadata.
     view: WicksView<T>,
-    /// Copy of the intermediates on the GPU, made when they are built and kept up to date by each
-    /// `update_wicks_fock`.
-    #[cfg(feature = "gpu")]
-    device: Option<DeviceWicks<T>>,
 }
 
 impl<T: NOCIScalar> WicksShared<T> {
@@ -61,31 +61,59 @@ impl<T: NOCIScalar> WicksShared<T> {
     /// - `Option<&DeviceWicks<T>>`: The device copy.
     #[cfg(feature = "gpu")]
     pub(crate) fn device(&self) -> Option<&DeviceWicks<T>> {
-        self.device.as_ref()
+        self.view.device.as_deref()
     }
 
-    /// Bring the GPU copy in line with the host intermediates: make it after the build and refresh
-    /// its generalised-Fock intermediates after each `update_wicks_fock`. When no GPU can
-    /// take it, the calculation stays on the host.
+    /// Attach a newly built device slab or upload a fully populated host slab.
     /// # Arguments:
     /// - `self`: Wick storage and associated view.
+    /// - `resident`: Two-column tensors built at their final device offsets, if available.
+    /// - `mirrored`: Whether the two-column tensors are also available on the host.
     /// # Returns
-    /// - `()`: Makes or refreshes the device copy.
+    /// - `()`: Attaches the GPU evaluator or restores the complete host representation.
     #[cfg(feature = "gpu")]
-    pub(crate) fn update_device(&mut self) {
-        // Refresh an existing copy, or make the first.
-        let result = match self.device.as_mut() {
-            Some(device) => device.update_wicks_fock(&self.view),
-            None => DeviceWicks::new(&self.view).map(|device| {
-                self.device = Some(device);
-            }),
-        };
-
-        // Any driver error drops the copy so every later step stays on the host.
-        if let Err(e) = result {
-            println!("  GPU unavailable for the Wick intermediates ({e}); using the host.");
-            self.device = None;
+    pub(super) fn attach_device(
+        &mut self,
+        mut resident: Option<CudaSlice<T::Device>>,
+        mirrored: bool,
+    ) {
+        match DeviceWicks::new(&self.view, &mut resident, mirrored) {
+            Ok(device) => self.view.device = Some(Arc::new(device)),
+            Err(e) => {
+                if !mirrored && let Some(slab) = resident {
+                    let nmo = self.view.meta[0].aa.nmo;
+                    let ptr = self.base_mut_ptr();
+                    // SAFETY: the single local rank owns the entire writable allocation.
+                    let host = unsafe { std::slice::from_raw_parts_mut(ptr, self.view.slab_len) };
+                    DeviceWicks::<T>::copy_tensors_device(&slab, &self.view.off, nmo, host);
+                }
+                println!("  GPU unavailable for the Wick intermediates ({e}). Using the host.");
+            }
         }
+    }
+
+    /// Refresh only the Fock-dependent columns. If an old view is still alive it
+    /// must keep its original records, so give the current view a separate copy.
+    /// # Arguments:
+    /// - `self`: Wick storage after the host update.
+    /// # Returns
+    /// - `()`: Updates the device or leaves a complete host fallback.
+    #[cfg(feature = "gpu")]
+    pub(super) fn update_device(&mut self) {
+        if let Some(mut device) = self.view.device.take() {
+            if let Some(unique) = Arc::get_mut(&mut device) {
+                match unique.update_wicks_fock(&self.view, true) {
+                    Ok(()) => self.view.device = Some(device),
+                    Err(e) => {
+                        device.restore_host(self.view.meta[0].aa.nmo, self.columns_mut());
+                        println!("  GPU unavailable for the Wick update ({e}). Using the host.");
+                    }
+                }
+                return;
+            }
+            device.restore_host(self.view.meta[0].aa.nmo, self.columns_mut());
+        }
+        self.attach_device(None, true);
     }
 
     /// Mutably borrow the view metadata without changing the ownership of the backing allocation.
@@ -104,6 +132,20 @@ impl<T: NOCIScalar> WicksShared<T> {
     /// # Returns
     /// - `&mut [T]`: Mutable slice over the full tensor slab.
     pub fn slab_mut(&mut self) -> &mut [T] {
+        #[cfg(feature = "gpu")]
+        if let Some(device) = self.view.device.take() {
+            device.restore_host(self.view.meta[0].aa.nmo, self.columns_mut());
+        }
+        self.columns_mut()
+    }
+
+    /// Borrow the backing slab for writes to host columns only, preserving
+    /// device-resident two-column tensors for the following Fock update.
+    /// # Arguments:
+    /// - `self`: Writable Wick storage.
+    /// # Returns
+    /// - `&mut [T]`: Slab addressed by the existing column offsets.
+    pub(super) fn columns_mut(&mut self) -> &mut [T] {
         let ptr = self.base_mut_ptr();
         let len = self.view.slab_len;
         unsafe { std::slice::from_raw_parts_mut(ptr, len) }
@@ -149,8 +191,6 @@ impl<T: NOCIScalar> WicksShared<T> {
         Self {
             backing: WicksBacking::Shared(rma),
             view,
-            #[cfg(feature = "gpu")]
-            device: None,
         }
     }
 
@@ -167,8 +207,6 @@ impl<T: NOCIScalar> WicksShared<T> {
         Self {
             backing: WicksBacking::MmapCow(mmap),
             view,
-            #[cfg(feature = "gpu")]
-            device: None,
         }
     }
 }
@@ -236,6 +274,8 @@ pub(crate) fn create_wicks_mmap<T: NOCIScalar>(
 
     let meta = vec![PairMeta::<T>::default(); off.len()];
     let view = WicksView {
+        #[cfg(feature = "gpu")]
+        device: None,
         slab: NonNull::new(ptr).unwrap(),
         slab_len,
         nref,
@@ -262,12 +302,12 @@ pub(crate) fn load_wicks_mmap<T: NOCIScalar>(
     meta_path: &std::path::Path,
 ) -> std::io::Result<WicksShared<T>> {
     let disk_meta: WicksDiskMeta<T> = bincode::deserialize(&std::fs::read(meta_path)?).unwrap();
-    if disk_meta.version != WICKS_DISK_CACHE_VERSION {
+    if disk_meta.version != WICKSDISKCACHEVERSION {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
                 "Wick disk-cache version {} is incompatible with expected version {}",
-                disk_meta.version, WICKS_DISK_CACHE_VERSION
+                disk_meta.version, WICKSDISKCACHEVERSION
             ),
         ));
     }
@@ -279,6 +319,8 @@ pub(crate) fn load_wicks_mmap<T: NOCIScalar>(
     let ptr = mmap.as_mut_ptr() as *mut T;
 
     let view = WicksView {
+        #[cfg(feature = "gpu")]
+        device: None,
         slab: NonNull::new(ptr).unwrap(),
         slab_len: disk_meta.slab_len,
         nref: disk_meta.nref,

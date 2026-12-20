@@ -69,11 +69,23 @@ pub(super) struct ParentSpinSpace {
     pub(super) entries_by_b: Vec<Vec<usize>>,
 }
 
+/// Numerical spin-factorised evaluation plan for the retained NOCI space.
+pub(crate) struct SpinFactorisation {
+    /// Largest parent-local alpha factor dimension.
+    pub(super) ma: usize,
+    /// Largest parent-local beta factor dimension.
+    pub(super) mb: usize,
+    /// Parent-local factor evaluation orders and retained entries.
+    pub(super) parents: Vec<ParentSpinSpace>,
+}
+
 impl ParentSpinSpace {
     /// Record a determinant once and index its entry in both spin orders.
     /// # Arguments:
     /// - `self`: String layout of a whole reference or a subset.
     /// - `entry`: Global determinant and the two string indices within this layout.
+    /// # Returns:
+    /// - `()`: Inserts the determinant into both spin indices.
     fn push_entry(
         &mut self,
         entry: FactorEntry,
@@ -123,16 +135,6 @@ impl ParentSpinSpace {
         subset.b_sources = SpinStringSources::new(&subset.breps);
         subset
     }
-}
-
-/// Numerical spin-factorised evaluation plan for the retained NOCI space.
-pub(crate) struct SpinFactorisation {
-    /// Largest parent-local alpha factor dimension.
-    pub(super) ma: usize,
-    /// Largest parent-local beta factor dimension.
-    pub(super) mb: usize,
-    /// Parent-local factor evaluation orders and retained entries.
-    pub(super) parents: Vec<ParentSpinSpace>,
 }
 
 impl SpinFactorisation {

@@ -44,6 +44,20 @@ pub(super) struct GeneratorPairs {
     partition: (usize, usize),
 }
 
+/// Local references for cross-frame blocks that exceed the original contraction rank.
+/// Only the occupations used to describe the replacements change.
+pub(super) struct GeneratorContractions<T: NOCIScalar> {
+    /// Selected occupations in the original orbital frames, without the candidates.
+    pub(super) references: NOCISpace<T>,
+    /// String slots, phases and candidate indices relative to each generator.
+    pub(super) spin: SpinFactorisation,
+    /// Common source order across the rows, restricted to the actual pairs on upload.
+    #[cfg(feature = "gpu")]
+    pub(super) order: Vec<usize>,
+    /// Ordered pairs owned by this rank, grouped by target generator.
+    pub(super) rows: Vec<Vec<ContractedPair<T>>>,
+}
+
 impl GeneratorPairs {
     /// Visit the target groups in frame order.
     /// # Arguments:
@@ -193,20 +207,6 @@ impl GeneratorPairs {
         }
         groups
     }
-}
-
-/// Local references for cross-frame blocks that exceed the original contraction rank.
-/// Only the occupations used to describe the replacements change.
-pub(super) struct GeneratorContractions<T: NOCIScalar> {
-    /// Selected occupations in the original orbital frames, without the candidates.
-    pub(super) references: NOCISpace<T>,
-    /// String slots, phases and candidate indices relative to each generator.
-    pub(super) spin: SpinFactorisation,
-    /// Common source order across the rows, restricted to the actual pairs on upload.
-    #[cfg(feature = "gpu")]
-    pub(super) order: Vec<usize>,
-    /// Ordered pairs owned by this rank, grouped by target generator.
-    pub(super) rows: Vec<Vec<ContractedPair<T>>>,
 }
 
 impl<T: NOCIScalar> GeneratorContractions<T> {
@@ -453,6 +453,8 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
     /// - `x`: Replicated input amplitudes.
     /// - `y`: This rank's contributions to the output.
     /// - `lambda`: Overlap coefficient of `F + \lambda S`.
+    /// # Returns:
+    /// - `()`: Adds this rank’s contributions to `y` in candidate order.
     pub(super) fn apply<R: NOCIScalar + From<T>>(
         &self,
         data: &NOCIData<'_, T>,

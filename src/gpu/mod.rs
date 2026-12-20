@@ -19,6 +19,18 @@ mod slab;
 pub(crate) use blas::Blas;
 pub(crate) use slab::{DeviceSlab, STAGING};
 
+/// The `Fatbins` of the `.cu` file at a path below `src`, given without its extension.
+macro_rules! fatbins {
+    ($path:literal) => {
+        $crate::gpu::Fatbins {
+            dd: include_bytes!(concat!(env!("OUT_DIR"), "/", $path, ".dd.fatbin")),
+            dz: include_bytes!(concat!(env!("OUT_DIR"), "/", $path, ".dz.fatbin")),
+            zz: include_bytes!(concat!(env!("OUT_DIR"), "/", $path, ".zz.fatbin")),
+        }
+    };
+}
+pub(crate) use fatbins;
+
 // Standard library imports.
 use std::sync::{Arc, OnceLock};
 
@@ -142,18 +154,6 @@ impl Device {
         self.context.load_module(Ptx::from_binary(fatbin.to_vec()))
     }
 }
-
-/// The `Fatbins` of the `.cu` file at a path below `src`, given without its extension.
-macro_rules! fatbins {
-    ($path:literal) => {
-        $crate::gpu::Fatbins {
-            dd: include_bytes!(concat!(env!("OUT_DIR"), "/", $path, ".dd.fatbin")),
-            dz: include_bytes!(concat!(env!("OUT_DIR"), "/", $path, ".dz.fatbin")),
-            zz: include_bytes!(concat!(env!("OUT_DIR"), "/", $path, ".zz.fatbin")),
-        }
-    };
-}
-pub(crate) use fatbins;
 
 /// Assign this MPI rank one GPU of its node, the `r mod n_{\text{GPU}}`-th for node-local rank `r`,
 /// so ranks sharing a node spread over its GPUs. A process that finds no GPU keeps the first.

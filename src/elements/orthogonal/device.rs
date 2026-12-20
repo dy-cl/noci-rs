@@ -1,11 +1,7 @@
 // elements/orthogonal/device.rs
-//! `DeviceOrthogonal`, the GPU counterpart of the `MOCache` and `FockMOCache` integrals the
-//! orthogonal Slater-Condon evaluators read: for every parent in an orthonormal frame, its Fock
-//! matrices and, when its Hamiltonian cache is orthonormal too, its one-electron matrices and
-//! antisymmetrised and Coulomb two-electron tensors, copied into one device array. The kernels that
-//! read them are in `eval/device.cuh`. The Fock matrices follow the current generalised Fock, so a
-//! new `DeviceOrthogonal` is built whenever the Fock changes. The integrals keep the chemistry
-//! scalar `T` of the caches.
+//! Separate GPU copies of the Slater-Condon integrals of `MOCache` and `FockMOCache`.
+//! Each uses the same record layout as `eval/device.cuh`. Hamiltonian integrals live for
+//! one geometry and Fock matrices for one root.
 
 // Standard library imports.
 use std::sync::Arc;
@@ -15,10 +11,10 @@ use cudarc::driver::{CudaSlice, CudaStream, DeviceRepr, DriverError};
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::gpu::upload;
+use crate::gpu::{Device, upload};
 
 // Parent/sibling imports.
-use super::super::{FockData, NOCIData};
+use super::super::{FockMOCache, MOCache};
 
 /// Offsets of one parent's integrals in the device slab. Its layout is fixed so the CUDA struct of
 /// the same name in `eval/device.cuh` reads it field by field; every field is eight bytes wide.
@@ -59,61 +55,98 @@ pub(crate) struct DeviceOrthogonal<T: NOCIScalar> {
 unsafe impl DeviceRepr for DeviceOrthogonalParent {}
 
 impl<T: NOCIScalar> DeviceOrthogonal<T> {
-    /// Copy the integrals of every orthonormal parent: its Fock matrices when the generalised Fock
-    /// is given, and its Hamiltonian integrals when the Hamiltonian MO caches are.
+    /// Copy the one- and two-electron integrals of all orthonormal parents once per geometry.
     /// # Arguments:
-    /// - `stream`: Stream of the GPU to copy to.
-    /// - `data`: Shared NOCI data with the Hamiltonian MO caches, if any.
-    /// - `fock`: Current generalised-Fock data with the Fock MO caches, if any.
-    /// # Returns:
-    /// - `Result<DeviceOrthogonal, DriverError>`: The integrals on the GPU.
+    /// - `mocache`: Host Hamiltonian integrals in parent order.
+    /// # Returns
+    /// - `Self`: Slater-Condon Hamiltonian integrals in the same order.
     /// # Errors
-    /// - If a copy to the GPU fails.
-    pub(crate) fn new(
-        stream: &Arc<CudaStream>,
-        data: &NOCIData<'_, T>,
-        fock: Option<&FockData<'_, T>>,
-    ) -> Result<Self, DriverError> {
-        // Host staging of the slab and one record per parent.
-        let mut slab: Vec<T> = Vec::new();
-        let nparent = data.space.parents().len();
-        let mut parents = vec![DeviceOrthogonalParent::default(); nparent];
+    /// - If the device cannot hold the integrals or a transfer fails.
+    pub(crate) fn build_mo_cache_device(mocache: &[MOCache<T>]) -> Result<Self, DriverError> {
+        let device = Device::new()?;
+        let stream = &device.stream;
 
-        // Append one array in logical order and return where it starts.
-        let mut push = |values: &mut dyn Iterator<Item = &T>| {
-            let offset = slab.len() as u64;
-            slab.extend(values);
-
-            offset
+        // Assign offsets before allocating. Only one tile of a four-index tensor is staged
+        // on the host at a time, even when the full cache spans many GiB.
+        let mut len = 0;
+        let mut reserve = |size| {
+            let start = len;
+            len += size;
+            start as u64
         };
-
-        for (p, record) in parents.iter_mut().enumerate() {
-            // Fock matrices `F^\alpha`, `F^\beta` of a parent whose Fock cache is orthonormal.
-            if let Some(cache) = fock.map(|fock| &fock.fock_mocache[p])
-                && cache.orthogonal_slater_condon
-            {
-                record.fock = 1;
-                record.n = cache.fa.nrows() as u64;
-                record.fa = push(&mut cache.fa.iter());
-                record.fb = push(&mut cache.fb.iter());
-            }
-
-            // `h^\alpha`, `h^\beta`, `\langle pq||rs\rangle` and `(pq|rs)` of a parent whose
-            // Hamiltonian cache is orthonormal.
-            if let Some(cache) = data.mocache.map(|mocache| &mocache[p])
-                && cache.orthogonal_slater_condon
-            {
+        let mut parents = vec![DeviceOrthogonalParent::default(); mocache.len()];
+        for (record, cache) in parents.iter_mut().zip(mocache) {
+            if cache.orthogonal_slater_condon {
                 record.hamiltonian = 1;
                 record.n = cache.ha.nrows() as u64;
-                record.ha = push(&mut cache.ha.iter());
-                record.hb = push(&mut cache.hb.iter());
-                record.aa = push(&mut cache.eri_aa_asym.iter());
-                record.bb = push(&mut cache.eri_bb_asym.iter());
-                record.ab = push(&mut cache.eri_ab_coul.iter());
+                record.ha = reserve(cache.ha.len());
+                record.hb = reserve(cache.hb.len());
+                record.aa = reserve(cache.eri_aa_asym.len());
+                record.bb = reserve(cache.eri_bb_asym.len());
+                record.ab = reserve(cache.eri_ab_coul.len());
             }
         }
 
-        // Copy the records and the slab to the GPU.
+        // SAFETY: the contiguous ranges above are all written before the first kernel launch.
+        let mut integrals = unsafe { stream.alloc::<T::Device>(len)? };
+        let tile = (16 * 1024 * 1024 / size_of::<T::Device>()).min(len).max(1);
+        let mut staging = Vec::with_capacity(tile);
+        for (record, cache) in parents.iter().zip(mocache) {
+            if record.hamiltonian == 0 {
+                continue;
+            }
+            for (offset, array) in [
+                (record.ha, cache.ha.view().into_dyn()),
+                (record.hb, cache.hb.view().into_dyn()),
+                (record.aa, cache.eri_aa_asym.view().into_dyn()),
+                (record.bb, cache.eri_bb_asym.view().into_dyn()),
+                (record.ab, cache.eri_ab_coul.view().into_dyn()),
+            ] {
+                let array = array.as_standard_layout();
+                let values = array.as_slice().expect("standard layout");
+                for (i, chunk) in values.chunks(tile).enumerate() {
+                    staging.clear();
+                    staging.extend(chunk.iter().map(|v| v.to_device()));
+                    let start = offset as usize + i * tile;
+                    stream.memcpy_htod(
+                        &staging,
+                        &mut integrals.slice_mut(start..start + chunk.len()),
+                    )?;
+                }
+            }
+        }
+
+        Ok(Self {
+            parents: stream.clone_htod(&parents)?,
+            integrals,
+        })
+    }
+
+    /// Copy `F^\alpha` and `F^\beta` in each orthonormal parent's orbital frame.
+    /// # Arguments:
+    /// - `stream`: Stream of the current operator.
+    /// - `fock`: Host Fock matrices in parent order for this root.
+    /// # Returns
+    /// - `Self`: Only the matrices required by the one-body kernels.
+    /// # Errors
+    /// - If a transfer or allocation fails.
+    pub(crate) fn build_fock_mo_cache_device(
+        stream: &Arc<CudaStream>,
+        fock: &[FockMOCache<T>],
+    ) -> Result<Self, DriverError> {
+        let mut slab = Vec::<T>::new();
+        let mut parents = vec![DeviceOrthogonalParent::default(); fock.len()];
+        for (record, cache) in parents.iter_mut().zip(fock) {
+            if cache.orthogonal_slater_condon {
+                record.fock = 1;
+                record.n = cache.fa.nrows() as u64;
+                record.fa = slab.len() as u64;
+                slab.extend(cache.fa.iter());
+                record.fb = slab.len() as u64;
+                slab.extend(cache.fb.iter());
+            }
+        }
+
         Ok(Self {
             parents: stream.clone_htod(&parents)?,
             integrals: upload(stream, &slab)?,
