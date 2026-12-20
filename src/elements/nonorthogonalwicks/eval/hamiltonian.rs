@@ -599,7 +599,7 @@ unsafe fn xw_hamiltonian_overlap_m0_const<
     let det_a = adjugate_transpose_const::<V, LANES, LA, DA>(&mut cof_a, &d_a);
 
     let mut j_a = zero;
-    let jsl_a = w.aa.j_slice(0);
+    let jsl_a = if LA >= 2 { w.aa.j_slice(0) } else { &[] };
     let n2_a = n_a * n_a;
     let n3_a = n2_a * n_a;
 
@@ -691,7 +691,7 @@ unsafe fn xw_hamiltonian_overlap_m0_const<
     let det_b = adjugate_transpose_const::<V, LANES, LB, DB>(&mut cof_b, &d_b);
 
     let mut j_b = zero;
-    let jsl_b = w.bb.j_slice(0);
+    let jsl_b = if LB >= 2 { w.bb.j_slice(0) } else { &[] };
     let n2_b = n_b * n_b;
     let n3_b = n2_b * n_b;
 
@@ -754,7 +754,11 @@ unsafe fn xw_hamiltonian_overlap_m0_const<
         }
     }
 
-    let iisl = w.ab.iiab_slice(0, 0, 0, 0);
+    let iisl = if LA > 0 && LB > 0 {
+        w.ab.iiab_slice(0, 0, 0, 0)
+    } else {
+        &[]
+    };
     let n = w.ab.n();
     let n2 = n * n;
     let n3 = n2 * n;
