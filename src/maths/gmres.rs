@@ -34,7 +34,7 @@ use rayon::prelude::*;
 use crate::NOCIScalar;
 
 const SMALL: f64 = 1e-14_f64;
-const PRINT_STRIDE: usize = 1usize;
+const PRINTSTRIDE: usize = 1usize;
 /// Vector entries per Rayon task. Fixed, so every reduction sums in the same order whatever the
 /// thread count.
 const CHUNK: usize = 4096;
@@ -228,25 +228,15 @@ pub trait KrylovSpace<T: NOCIScalar> {
 /// Host vectors `Array1<T>`, with every reduction summed over fixed chunks in parallel.
 pub struct HostKrylov;
 
-/// Distribute the remainder over the first ranks, one extra row each.
-/// # Arguments:
-/// - `n`: Number of rows.
-/// - `rank`: Zero-based rank.
-/// - `size`: Number of ranks.
-/// # Returns:
-/// - `Range<usize>`: Consecutive rows owned by `rank`.
-pub(crate) fn interval(
-    n: usize,
-    rank: usize,
-    size: usize,
-) -> Range<usize> {
-    let start = rank * (n / size) + rank.min(n % size);
-    start..start + n / size + usize::from(rank < n % size)
-}
-
 /// Access one column of the local Arnoldi basis at a time without replicating the basis.
 pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
     /// Rotate the basis in place, `Q_{m+1} P_{k+1}`, retaining only its first `k+1` columns.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to rotate.
+    /// - `change`: Columns of `P` in the old basis.
+    /// # Returns:
+    /// - `()`: The new basis replaces the first columns of `q`.
     fn rotate(
         &self,
         q: &mut Self::Basis,
@@ -254,12 +244,24 @@ pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
     );
 
     /// Global rows resident on this rank, or all rows for a replicated basis.
+    /// # Arguments:
+    /// - `self`: Vector space with the current row distribution.
+    /// - `n`: Global length of the vector.
+    /// # Returns:
+    /// - `Range<usize>`: Rows of the local part of a column.
     fn rows(
         &self,
         n: usize,
     ) -> Range<usize>;
 
     /// Read the assigned global rows of column `k` for a restart write.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to read.
+    /// - `k`: Zero-based column index.
+    /// - `rows`: Global rows assigned to this rank.
+    /// # Returns:
+    /// - Coefficients in global row order.
     fn column(
         &self,
         q: &Self::Basis,
@@ -268,64 +270,19 @@ pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
     ) -> Vec<T>;
 
     /// Restore column `k` from all its local entries.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to restore.
+    /// - `k`: Zero-based column index.
+    /// - `entries`: Local coefficients in global row order.
+    /// # Returns:
+    /// - `()`: The basis now contains columns zero through `k`.
     fn restore(
         &self,
         q: &mut Self::Basis,
         k: usize,
         entries: Vec<T>,
     );
-}
-
-impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
-    fn rotate(
-        &self,
-        q: &mut Self::Basis,
-        change: &Array2<T>,
-    ) {
-        // Rotate one strip of candidate rows at a time. The old columns can be overwritten
-        // immediately after their strip has been read.
-        let n = q[0].len();
-        for start in (0..n).step_by(CHUNK) {
-            let end = (start + CHUNK).min(n);
-            let mut strip = Array2::zeros((change.nrows(), end - start));
-            for (mut row, v) in strip.rows_mut().into_iter().zip(q.iter()) {
-                row.assign(&v.slice(s![start..end]));
-            }
-            let rotated = change.t().dot(&strip);
-            for (v, row) in q.iter_mut().zip(rotated.rows()) {
-                v.slice_mut(s![start..end]).assign(&row);
-            }
-        }
-        q.truncate(change.ncols());
-    }
-
-    fn rows(
-        &self,
-        n: usize,
-    ) -> Range<usize> {
-        0..n
-    }
-
-    fn column(
-        &self,
-        q: &Self::Basis,
-        k: usize,
-        rows: Range<usize>,
-    ) -> Vec<T> {
-        q[k].as_slice().unwrap()[rows].to_vec()
-    }
-
-    fn restore(
-        &self,
-        q: &mut Self::Basis,
-        k: usize,
-        entries: Vec<T>,
-    ) {
-        if k == 0 {
-            q.clear();
-        }
-        q.push(Array1::from(entries));
-    }
 }
 
 /// Storage for a single restarted Arnoldi cycle. The preconditioned directions
@@ -347,13 +304,6 @@ pub(crate) struct ArnoldiCycle<T: NOCIScalar, S: KrylovSpace<T>> {
     pub(crate) kfinal: usize,
     /// Whether the last column produced a new direction.
     has_next: bool,
-}
-
-impl<T: NOCIScalar, S: KrylovSpace<T>> ArnoldiCycle<T, S> {
-    /// Number of retained directions, which do not count as new operator applications.
-    pub(crate) fn retained(&self) -> usize {
-        self.leading.nrows().saturating_sub(1)
-    }
 }
 
 /// Points at which a caller can restore a cycle, save its active basis, or save its solution.
@@ -392,6 +342,98 @@ pub enum GMRESPrint {
     /// As `Residual`, with the Hylleraas functional `-\Re(b^\dagger x) - \Re(x^\dagger r)` of the
     /// solution at every restart, where the true residual `r` is at hand.
     Hylleraas,
+}
+
+impl<T: NOCIScalar, S: KrylovSpace<T>> ArnoldiCycle<T, S> {
+    /// Number of retained directions, which do not count as new operator applications.
+    /// # Arguments:
+    /// - `self`: Arnoldi cycle after a restart.
+    /// # Returns:
+    /// - `usize`: Number of retained directions.
+    pub(crate) fn retained(&self) -> usize {
+        self.leading.nrows().saturating_sub(1)
+    }
+}
+
+impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
+    /// Rotate the local basis in place by `Q P` and retain the leading columns.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to rotate.
+    /// - `change`: Columns of `P` in the old basis.
+    /// # Returns:
+    /// - `()`: The new basis replaces the first columns of `q`.
+    fn rotate(
+        &self,
+        q: &mut Self::Basis,
+        change: &Array2<T>,
+    ) {
+        // Rotate one strip of candidate rows at a time. The old columns can be overwritten
+        // immediately after their strip has been read.
+        let n = q[0].len();
+        for start in (0..n).step_by(CHUNK) {
+            let end = (start + CHUNK).min(n);
+            let mut strip = Array2::zeros((change.nrows(), end - start));
+            for (mut row, v) in strip.rows_mut().into_iter().zip(q.iter()) {
+                row.assign(&v.slice(s![start..end]));
+            }
+            let rotated = change.t().dot(&strip);
+            for (v, row) in q.iter_mut().zip(rotated.rows()) {
+                v.slice_mut(s![start..end]).assign(&row);
+            }
+        }
+        q.truncate(change.ncols());
+    }
+
+    /// Identify the global rows of a basis vector resident on this rank.
+    /// # Arguments:
+    /// - `self`: Vector space with the current row distribution.
+    /// - `n`: Global length of the vector.
+    /// # Returns:
+    /// - `Range<usize>`: Rows of the local part of a column.
+    fn rows(
+        &self,
+        n: usize,
+    ) -> Range<usize> {
+        0..n
+    }
+
+    /// Copy the assigned part of column `k` to the host for a restart.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to read.
+    /// - `k`: Zero-based column index.
+    /// - `rows`: Global rows assigned to this rank.
+    /// # Returns:
+    /// - Coefficients in global row order.
+    fn column(
+        &self,
+        q: &Self::Basis,
+        k: usize,
+        rows: Range<usize>,
+    ) -> Vec<T> {
+        q[k].as_slice().unwrap()[rows].to_vec()
+    }
+
+    /// Restore the local part of column `k` from a checkpoint.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to restore.
+    /// - `k`: Zero-based column index.
+    /// - `entries`: Local coefficients in global row order.
+    /// # Returns:
+    /// - `()`: The basis now contains columns zero through `k`.
+    fn restore(
+        &self,
+        q: &mut Self::Basis,
+        k: usize,
+        entries: Vec<T>,
+    ) {
+        if k == 0 {
+            q.clear();
+        }
+        q.push(Array1::from(entries));
+    }
 }
 
 impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
@@ -677,6 +719,22 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
 
         u
     }
+}
+
+/// Distribute the remainder over the first ranks, one extra row each.
+/// # Arguments:
+/// - `n`: Number of rows.
+/// - `rank`: Zero-based rank.
+/// - `size`: Number of ranks.
+/// # Returns:
+/// - `Range<usize>`: Consecutive rows owned by `rank`.
+pub(crate) fn interval(
+    n: usize,
+    rank: usize,
+    size: usize,
+) -> Range<usize> {
+    let start = rank * (n / size) + rank.min(n % size);
+    start..start + n / size + usize::from(rank < n % size)
 }
 
 /// Print the GMRES iteration table header.
@@ -1001,7 +1059,7 @@ where
         let iter = params.total_iter + (k + 1 - retained);
 
         if print != GMRESPrint::Silent
-            && (k == 0 || iter.is_multiple_of(PRINT_STRIDE) || residual_est <= tol)
+            && (k == 0 || iter.is_multiple_of(PRINTSTRIDE) || residual_est <= tol)
         {
             print_gmres_iteration(
                 print,

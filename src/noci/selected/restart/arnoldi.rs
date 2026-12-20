@@ -29,91 +29,6 @@ pub(super) struct Pending {
     pub(super) phase: Complex64,
 }
 
-/// Real and imaginary parts of a scalar.
-fn pair<T: Into<Complex64>>(z: T) -> [f64; 2] {
-    let z = z.into();
-    [z.re, z.im]
-}
-
-/// Store this rank's part of the Arnoldi basis after the most recent Givens rotation.
-/// # Arguments:
-/// - `path`: Unpublished file with the amplitudes at the start of the cycle.
-/// - `opts`: SNOCI options defining the preconditioner.
-/// - `layout`: Global candidate count, rank and number of ranks.
-/// - `space`: Vector storage of the solve.
-/// - `cycle`: Active Krylov basis and least-squares problem.
-/// # Returns:
-/// - `hdf5::Result<()>`: Error of a failed write.
-pub(super) fn write<R, S>(
-    path: &Path,
-    opts: &SNOCIOptions,
-    layout: (usize, usize, usize),
-    space: &S,
-    cycle: &ArnoldiCycle<R, S>,
-) -> hdf5::Result<()>
-where
-    R: NOCIScalar + Into<Complex64>,
-    S: RestartSpace<R>,
-{
-    let (n, rank, ranks) = layout;
-    let k = cycle.kfinal;
-    let file = File::open_rw(path)?;
-    {
-        let group = file
-            .group(&format!("rank_{rank}"))?
-            .create_group("arnoldi")?;
-        if rank == 0 {
-            let h = Array3::from_shape_fn((k + 1, k, 2), |(i, j, l)| pair(cycle.h[[i, j]])[l]);
-            let g = Array2::from_shape_fn((k + 1, 2), |(i, l)| pair(cycle.g[i])[l]);
-            let sn = Array2::from_shape_fn((k, 2), |(i, l)| pair(cycle.sn[i])[l]);
-            group
-                .new_dataset_builder()
-                .with_data(opts.preconditioner.as_str().as_bytes())
-                .create("preconditioner")?;
-            group
-                .new_dataset_builder()
-                .with_data(&h)
-                .create("hessenberg")?;
-            group.new_dataset_builder().with_data(&g).create("rhs")?;
-            group
-                .new_dataset_builder()
-                .with_data(&cycle.cs[..k])
-                .create("cosines")?;
-            group.new_dataset_builder().with_data(&sn).create("sines")?;
-            if cycle.retained() != 0 {
-                let n = cycle.leading.nrows();
-                let leading =
-                    Array3::from_shape_fn((n, n, 2), |(i, j, l)| pair(cycle.leading[[i, j]])[l]);
-                group
-                    .new_dataset_builder()
-                    .with_data(&leading)
-                    .create("leading")?;
-            }
-        }
-
-        let rows = interval(n, rank, ranks);
-        let q = group
-            .new_dataset::<f64>()
-            .shape((k + 1, rows.len(), 2))
-            .create("vectors")?;
-        if !rows.is_empty() {
-            let mut pairs = Array2::zeros((rows.len(), 2));
-            for j in 0..=k {
-                let column = space.column(&cycle.q, j, rows.clone());
-                for (mut row, z) in pairs.rows_mut().into_iter().zip(column) {
-                    [row[0], row[1]] = pair(z);
-                }
-                if !pairs.iter().all(|v| v.is_finite()) {
-                    return Err("Nonfinite Arnoldi column".into());
-                }
-                q.write_slice(&pairs, s![j, .., ..])?;
-            }
-        }
-    }
-    file.flush()?;
-    file.close()
-}
-
 impl Pending {
     /// Check the compatibility and size of the saved subspace before allocating the basis.
     /// # Arguments:
@@ -273,4 +188,93 @@ impl Pending {
         cycle.kfinal = k;
         Ok(())
     }
+}
+
+/// Real and imaginary parts of a scalar.
+/// # Arguments:
+/// - `z`: Scalar to store in the checkpoint.
+/// # Returns:
+/// - `[f64; 2]`: Real part followed by imaginary part.
+fn pair<T: Into<Complex64>>(z: T) -> [f64; 2] {
+    let z = z.into();
+    [z.re, z.im]
+}
+
+/// Store this rank's part of the Arnoldi basis after the most recent Givens rotation.
+/// # Arguments:
+/// - `path`: Unpublished file with the amplitudes at the start of the cycle.
+/// - `opts`: SNOCI options defining the preconditioner.
+/// - `layout`: Global candidate count, rank and number of ranks.
+/// - `space`: Vector storage of the solve.
+/// - `cycle`: Active Krylov basis and least-squares problem.
+/// # Returns:
+/// - `hdf5::Result<()>`: Error of a failed write.
+pub(super) fn write<R, S>(
+    path: &Path,
+    opts: &SNOCIOptions,
+    layout: (usize, usize, usize),
+    space: &S,
+    cycle: &ArnoldiCycle<R, S>,
+) -> hdf5::Result<()>
+where
+    R: NOCIScalar + Into<Complex64>,
+    S: RestartSpace<R>,
+{
+    let (n, rank, ranks) = layout;
+    let k = cycle.kfinal;
+    let file = File::open_rw(path)?;
+    {
+        let group = file
+            .group(&format!("rank_{rank}"))?
+            .create_group("arnoldi")?;
+        if rank == 0 {
+            let h = Array3::from_shape_fn((k + 1, k, 2), |(i, j, l)| pair(cycle.h[[i, j]])[l]);
+            let g = Array2::from_shape_fn((k + 1, 2), |(i, l)| pair(cycle.g[i])[l]);
+            let sn = Array2::from_shape_fn((k, 2), |(i, l)| pair(cycle.sn[i])[l]);
+            group
+                .new_dataset_builder()
+                .with_data(opts.preconditioner.as_str().as_bytes())
+                .create("preconditioner")?;
+            group
+                .new_dataset_builder()
+                .with_data(&h)
+                .create("hessenberg")?;
+            group.new_dataset_builder().with_data(&g).create("rhs")?;
+            group
+                .new_dataset_builder()
+                .with_data(&cycle.cs[..k])
+                .create("cosines")?;
+            group.new_dataset_builder().with_data(&sn).create("sines")?;
+            if cycle.retained() != 0 {
+                let n = cycle.leading.nrows();
+                let leading =
+                    Array3::from_shape_fn((n, n, 2), |(i, j, l)| pair(cycle.leading[[i, j]])[l]);
+                group
+                    .new_dataset_builder()
+                    .with_data(&leading)
+                    .create("leading")?;
+            }
+        }
+
+        let rows = interval(n, rank, ranks);
+        let q = group
+            .new_dataset::<f64>()
+            .shape((k + 1, rows.len(), 2))
+            .create("vectors")?;
+        if !rows.is_empty() {
+            let mut pairs = Array2::zeros((rows.len(), 2));
+            for j in 0..=k {
+                let column = space.column(&cycle.q, j, rows.clone());
+                for (mut row, z) in pairs.rows_mut().into_iter().zip(column) {
+                    [row[0], row[1]] = pair(z);
+                }
+                if !pairs.iter().all(|v| v.is_finite()) {
+                    return Err("Nonfinite Arnoldi column".into());
+                }
+                q.write_slice(&pairs, s![j, .., ..])?;
+            }
+        }
+    }
+    file.flush()?;
+    file.close()
 }
