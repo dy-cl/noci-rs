@@ -79,53 +79,6 @@ pub(super) struct Iteration<'a, T: NOCIScalar> {
     pub(super) stopped: bool,
 }
 
-/// The stochastic propagator owns the shared restart paths in a combined calculation.
-/// # Arguments:
-/// - `input`: User options for the calculation.
-/// # Returns:
-/// - `bool`: Whether this calculation can use a single selected-space restart.
-fn enabled(input: &Input) -> bool {
-    input.qmc.is_none()
-        && input.jmnoccmc.as_ref().is_none_or(|jm| jm.qmc.is_none())
-        && input.mol.r_list.len() <= 1
-}
-
-/// Excitation and root options defining the order of the saved equations.
-/// # Arguments:
-/// - `input`: Current selection options.
-/// # Returns:
-/// - `Vec<u64>`: Number of orders, all-excitations and following flags, orders and requested roots.
-fn options(input: &Input) -> Vec<u64> {
-    let opts = input.snoci.as_ref().unwrap();
-    let mut data = vec![
-        input.excit.orders.len() as u64,
-        input.excit.all as u64,
-        opts.follow as u64,
-    ];
-    data.extend(
-        input
-            .excit
-            .orders
-            .iter()
-            .chain(&opts.roots)
-            .map(|&x| x as u64),
-    );
-    data
-}
-
-/// Read a complex column stored as pairs of real and imaginary parts.
-/// # Arguments:
-/// - `pairs`: Rows of two real numbers.
-/// # Returns:
-/// - `Array1<Complex64>`: Complex vector in the saved order.
-fn unpack(pairs: &Array2<f64>) -> Array1<Complex64> {
-    pairs
-        .rows()
-        .into_iter()
-        .map(|z| Complex64::new(z[0], z[1]))
-        .collect()
-}
-
 impl Restart {
     /// Initial vector for the interrupted ground-state solve.
     /// # Arguments:
@@ -333,13 +286,18 @@ impl<T: NOCIScalar + Into<Complex64>> Iteration<'_, T> {
         {
             saved.phase = phase;
         }
-        assert!(
-            old.iter()
-                .zip(new)
-                .all(|(a, &b)| (phase * a - b.into()).norm() <= 1e-7 * (1.0 + a.norm())),
-            "SNOCI restart NOCI eigenvector mismatch for state {}",
-            self.roots[slot]
-        );
+
+        let compatible = old
+            .iter()
+            .zip(new)
+            .all(|(a, &b)| (phase * a - b.into()).norm() <= 1e-7 * (1.0 + a.norm()));
+        if !compatible {
+            eprintln!(
+                "SNOCI restart NOCI eigenvector mismatch for state {}",
+                self.roots[slot]
+            );
+            world.abort(1);
+        }
 
         Some((solve.x.mapv(|z| R::from_complex(phase * z)), solve.progress))
     }
@@ -420,10 +378,12 @@ impl<T: NOCIScalar + Into<Complex64>> Iteration<'_, T> {
         let converged = residual <= g.res_tol;
         let limit = steps >= g.max_iter && !converged;
         if !self.history.solves.is_empty() {
-            assert!(
-                !limit,
-                "Increase gmres.max_iter to reconverge earlier saved PT2 solutions"
-            );
+            if limit {
+                if rank == 0 {
+                    eprintln!("Increase gmres.max_iter to reconverge earlier saved PT2 solutions");
+                }
+                world.abort(1);
+            }
             return false;
         }
         let stop = stop_requested(rank, nranks, world);
@@ -626,4 +586,51 @@ impl<T: NOCIScalar + Into<Complex64>> Iteration<'_, T> {
         file.flush()?;
         file.close()
     }
+}
+
+/// The stochastic propagator owns the shared restart paths in a combined calculation.
+/// # Arguments:
+/// - `input`: User options for the calculation.
+/// # Returns:
+/// - `bool`: Whether this calculation can use a single selected-space restart.
+fn enabled(input: &Input) -> bool {
+    input.qmc.is_none()
+        && input.jmnoccmc.as_ref().is_none_or(|jm| jm.qmc.is_none())
+        && input.mol.r_list.len() <= 1
+}
+
+/// Excitation and root options defining the order of the saved equations.
+/// # Arguments:
+/// - `input`: Current selection options.
+/// # Returns:
+/// - `Vec<u64>`: Number of orders, all-excitations and following flags, orders and requested roots.
+fn options(input: &Input) -> Vec<u64> {
+    let opts = input.snoci.as_ref().unwrap();
+    let mut data = vec![
+        input.excit.orders.len() as u64,
+        input.excit.all as u64,
+        opts.follow as u64,
+    ];
+    data.extend(
+        input
+            .excit
+            .orders
+            .iter()
+            .chain(&opts.roots)
+            .map(|&x| x as u64),
+    );
+    data
+}
+
+/// Read a complex column stored as pairs of real and imaginary parts.
+/// # Arguments:
+/// - `pairs`: Rows of two real numbers.
+/// # Returns:
+/// - `Array1<Complex64>`: Complex vector in the saved order.
+fn unpack(pairs: &Array2<f64>) -> Array1<Complex64> {
+    pairs
+        .rows()
+        .into_iter()
+        .map(|z| Complex64::new(z[0], z[1]))
+        .collect()
 }

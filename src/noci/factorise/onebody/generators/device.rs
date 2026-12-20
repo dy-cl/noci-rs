@@ -28,7 +28,9 @@ impl<T: NOCIScalar> DeviceGeneratorContractions<T> {
     /// - `stream`: Stream of this rank's GPU.
     /// - `host`: Host contractions in the original candidate order.
     /// # Returns:
-    /// - The device contractions or a driver error.
+    /// - `Self`: Device contractions grouped by source determinant.
+    /// # Errors:
+    /// - Allocation or transfer of the device data fails.
     pub(in crate::noci::factorise::onebody) fn new(
         stream: &Arc<CudaStream>,
         host: &GeneratorContractions<T>,
@@ -51,6 +53,13 @@ impl<T: NOCIScalar> DeviceGeneratorContractions<T> {
     }
 
     /// Allocate one reusable set of intermediates for this rank's pairs.
+    /// # Arguments:
+    /// - `self`: Pair contractions on this rank.
+    /// - `stream`: Stream that will use the intermediates.
+    /// # Returns:
+    /// - `DeviceContractedScratch<T>`: Workspace shared by successive batches.
+    /// # Errors:
+    /// - Workspace for the contraction cannot be allocated.
     pub(in crate::noci::factorise::onebody) fn scratch_device(
         &self,
         stream: &Arc<CudaStream>,
@@ -60,7 +69,7 @@ impl<T: NOCIScalar> DeviceGeneratorContractions<T> {
 
     /// Accumulate `(F + \lambda S)x` as in `GeneratorContractions::apply`.
     /// # Arguments:
-    /// - `self`: Contractions grouped by target generator.
+    /// - `self`: Contractions grouped by source determinant.
     /// - `kernels`: Same-spin kernels and cuBLAS handle.
     /// - `stream`: Common stream preserving the source order within each row.
     /// - `x`: Replicated input amplitudes.
@@ -68,7 +77,9 @@ impl<T: NOCIScalar> DeviceGeneratorContractions<T> {
     /// - `lambda`: Overlap coefficient.
     /// - `scratch`: Workspace shared by all the generator pairs.
     /// # Returns:
-    /// - A driver error if any pair cannot be applied.
+    /// - `()`: Adds contributions to `y` in candidate order.
+    /// # Errors:
+    /// - The device cannot apply one of the ordered pairs.
     pub(in crate::noci::factorise::onebody) fn apply_device<R: NOCIScalar>(
         &self,
         kernels: &DeviceContractedKernels,

@@ -30,7 +30,7 @@ use rayon::prelude::*;
 use crate::NOCIScalar;
 
 const SMALL: f64 = 1e-14_f64;
-const PRINT_STRIDE: usize = 1usize;
+const PRINTSTRIDE: usize = 1usize;
 /// Vector entries per Rayon task. Fixed, so every reduction sums in the same order whatever the
 /// thread count.
 const CHUNK: usize = 4096;
@@ -58,6 +58,10 @@ pub trait KrylovSpace<T: NOCIScalar> {
 
     /// Wait for queued operations at the boundaries of a timed product.
     /// Host operations already complete before returning.
+    /// # Arguments:
+    /// - `self`: Vector space used by the timed operation.
+    /// # Returns:
+    /// - `()`: All preceding operations have completed.
     fn synchronise(&self) {}
 
     /// Zero vector.
@@ -246,6 +250,12 @@ pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
     ) -> Vec<T>;
 
     /// Rotate the basis in place, `Q_{m+1} P_{k+1}`, retaining only its first `k+1` columns.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to rotate.
+    /// - `change`: Columns of `P` in the old basis.
+    /// # Returns:
+    /// - `()`: The new basis replaces the first columns of `q`.
     fn rotate(
         &self,
         q: &mut Self::Basis,
@@ -253,12 +263,24 @@ pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
     );
 
     /// Global rows resident on this rank, or all rows for a replicated basis.
+    /// # Arguments:
+    /// - `self`: Vector space with the current row distribution.
+    /// - `n`: Global length of the vector.
+    /// # Returns:
+    /// - `Range<usize>`: Rows of the local part of a column.
     fn rows(
         &self,
         n: usize,
     ) -> Range<usize>;
 
     /// Read the assigned global rows of column `k` for a restart write.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to read.
+    /// - `k`: Zero-based column index.
+    /// - `rows`: Global rows assigned to this rank.
+    /// # Returns:
+    /// - Coefficients in global row order.
     fn column(
         &self,
         q: &Self::Basis,
@@ -267,12 +289,89 @@ pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
     ) -> Vec<T>;
 
     /// Restore column `k` from all its local entries.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to restore.
+    /// - `k`: Zero-based column index.
+    /// - `entries`: Local coefficients in global row order.
+    /// # Returns:
+    /// - `()`: The basis now contains columns zero through `k`.
     fn restore(
         &self,
         q: &mut Self::Basis,
         k: usize,
         entries: Vec<T>,
     );
+}
+
+/// Storage for a single restarted Arnoldi cycle. The preconditioned directions
+/// `z_j = M^{-1} q_j` are not stored: the preconditioner is linear, so a correction
+/// `\sum_j y_j z_j` is formed as `M^{-1} \sum_j y_j q_j`.
+pub(crate) struct ArnoldiCycle<T: NOCIScalar, S: KrylovSpace<T>> {
+    /// Orthonormal Arnoldi basis `q_j`.
+    pub(crate) q: S::Basis,
+    /// Upper Hessenberg matrix after Givens rotations.
+    pub(crate) h: Array2<T>,
+    /// Rotated residual right-hand side.
+    pub(crate) g: Array1<T>,
+    /// Givens cosines and sines for the columns already reduced.
+    pub(crate) cs: Vec<f64>,
+    pub(crate) sn: Vec<T>,
+    /// Left rotation of the retained block. Empty in an ordinary cycle.
+    pub(crate) leading: Array2<T>,
+    /// Occupied columns including retained directions.
+    pub(crate) kfinal: usize,
+    /// Whether the last column produced a new direction.
+    has_next: bool,
+}
+
+/// Points at which a caller can restore a cycle, save its active basis, or save its solution.
+pub(crate) enum GMRESStage<'a, T: NOCIScalar, S: KrylovSpace<T>> {
+    /// New cycle, before the first matrix-vector product.
+    Start(&'a mut ArnoldiCycle<T, S>),
+    /// An unfinished solve after one more Arnoldi column and its Givens rotation.
+    Step(&'a ArnoldiCycle<T, S>),
+    /// Updated solution with a recomputed true residual and optional retained subspace.
+    Boundary(Option<&'a ArnoldiCycle<T, S>>),
+}
+
+/// Parameters for a single restarted Arnoldi cycle.
+struct ArnoldiParams<'a> {
+    /// Maximum number of columns in this cycle.
+    inner_max: usize,
+    /// Remaining applications, excluding any retained directions.
+    remaining: usize,
+    /// GMRES restart cycle index.
+    restart_id: usize,
+    /// Total number of GMRES iterations before this cycle.
+    total_iter: usize,
+    /// Square-root of the vector length.
+    rms: f64,
+    /// Wall-time for GMRES.
+    gmres_start: &'a Instant,
+}
+
+/// Iteration table printed by `gmres`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GMRESPrint {
+    /// No output.
+    Silent,
+    /// Residual estimates, true residuals and timings.
+    Residual,
+    /// As `Residual`, with the Hylleraas functional `-\Re(b^\dagger x) - \Re(x^\dagger r)` of the
+    /// solution at every restart, where the true residual `r` is at hand.
+    Hylleraas,
+}
+
+impl<T: NOCIScalar, S: KrylovSpace<T>> ArnoldiCycle<T, S> {
+    /// Number of retained directions, which do not count as new operator applications.
+    /// # Arguments:
+    /// - `self`: Arnoldi cycle after a restart.
+    /// # Returns:
+    /// - `usize`: Number of retained directions.
+    pub(crate) fn retained(&self) -> usize {
+        self.leading.nrows().saturating_sub(1)
+    }
 }
 
 impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
@@ -317,6 +416,13 @@ impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
         hk
     }
 
+    /// Rotate the local basis in place by `Q P` and retain the leading columns.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to rotate.
+    /// - `change`: Columns of `P` in the old basis.
+    /// # Returns:
+    /// - `()`: The new basis replaces the first columns of `q`.
     fn rotate(
         &self,
         q: &mut Self::Basis,
@@ -339,6 +445,12 @@ impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
         q.truncate(change.ncols());
     }
 
+    /// Identify the global rows of a basis vector resident on this rank.
+    /// # Arguments:
+    /// - `self`: Vector space with the current row distribution.
+    /// - `n`: Global length of the vector.
+    /// # Returns:
+    /// - `Range<usize>`: Rows of the local part of a column.
     fn rows(
         &self,
         n: usize,
@@ -346,6 +458,14 @@ impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
         0..n
     }
 
+    /// Copy the assigned part of column `k` to the host for a restart.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to read.
+    /// - `k`: Zero-based column index.
+    /// - `rows`: Global rows assigned to this rank.
+    /// # Returns:
+    /// - Coefficients in global row order.
     fn column(
         &self,
         q: &Self::Basis,
@@ -355,6 +475,14 @@ impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
         q[k].as_slice().unwrap()[rows].to_vec()
     }
 
+    /// Restore the local part of column `k` from a checkpoint.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to restore.
+    /// - `k`: Zero-based column index.
+    /// - `entries`: Local coefficients in global row order.
+    /// # Returns:
+    /// - `()`: The basis now contains columns zero through `k`.
     fn restore(
         &self,
         q: &mut Self::Basis,
@@ -366,72 +494,6 @@ impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
         }
         q.push(Array1::from(entries));
     }
-}
-
-/// Storage for a single restarted Arnoldi cycle. The preconditioned directions
-/// `z_j = M^{-1} q_j` are not stored: the preconditioner is linear, so a correction
-/// `\sum_j y_j z_j` is formed as `M^{-1} \sum_j y_j q_j`.
-pub(crate) struct ArnoldiCycle<T: NOCIScalar, S: KrylovSpace<T>> {
-    /// Orthonormal Arnoldi basis `q_j`.
-    pub(crate) q: S::Basis,
-    /// Upper Hessenberg matrix after Givens rotations.
-    pub(crate) h: Array2<T>,
-    /// Rotated residual right-hand side.
-    pub(crate) g: Array1<T>,
-    /// Givens cosines and sines for the columns already reduced.
-    pub(crate) cs: Vec<f64>,
-    pub(crate) sn: Vec<T>,
-    /// Left rotation of the retained block. Empty in an ordinary cycle.
-    pub(crate) leading: Array2<T>,
-    /// Occupied columns including retained directions.
-    pub(crate) kfinal: usize,
-    /// Whether the last column produced a new direction.
-    has_next: bool,
-}
-
-impl<T: NOCIScalar, S: KrylovSpace<T>> ArnoldiCycle<T, S> {
-    /// Number of retained directions, which do not count as new operator applications.
-    pub(crate) fn retained(&self) -> usize {
-        self.leading.nrows().saturating_sub(1)
-    }
-}
-
-/// Points at which a caller can restore a cycle, save its active basis, or save its solution.
-pub(crate) enum GMRESStage<'a, T: NOCIScalar, S: KrylovSpace<T>> {
-    /// New cycle, before the first matrix-vector product.
-    Start(&'a mut ArnoldiCycle<T, S>),
-    /// An unfinished solve after one more Arnoldi column and its Givens rotation.
-    Step(&'a ArnoldiCycle<T, S>),
-    /// Updated solution with a recomputed true residual and optional retained subspace.
-    Boundary(Option<&'a ArnoldiCycle<T, S>>),
-}
-
-/// Parameters for a single restarted Arnoldi cycle.
-struct ArnoldiParams<'a> {
-    /// Maximum number of columns in this cycle.
-    inner_max: usize,
-    /// Remaining applications, excluding any retained directions.
-    remaining: usize,
-    /// GMRES restart cycle index.
-    restart_id: usize,
-    /// Total number of GMRES iterations before this cycle.
-    total_iter: usize,
-    /// Square-root of the vector length.
-    rms: f64,
-    /// Wall-time for GMRES.
-    gmres_start: &'a Instant,
-}
-
-/// Iteration table printed by `gmres`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum GMRESPrint {
-    /// No output.
-    Silent,
-    /// Residual estimates, true residuals and timings.
-    Residual,
-    /// As `Residual`, with the Hylleraas functional `-\Re(b^\dagger x) - \Re(x^\dagger r)` of the
-    /// solution at every restart, where the true residual `r` is at hand.
-    Hylleraas,
 }
 
 impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
@@ -1024,7 +1086,7 @@ where
         let iter = params.total_iter + (k + 1 - retained);
 
         if print != GMRESPrint::Silent
-            && (k == 0 || iter.is_multiple_of(PRINT_STRIDE) || residual_est <= tol)
+            && (k == 0 || iter.is_multiple_of(PRINTSTRIDE) || residual_est <= tol)
         {
             print_gmres_iteration(
                 print,
