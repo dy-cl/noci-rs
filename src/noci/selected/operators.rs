@@ -221,6 +221,14 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
 
 /// Build the packed candidate matrix in RAM or the requested file. On a single rank,
 /// retain the CUDA build allocation for the solver when device memory permits.
+/// # Arguments:
+/// - `op`: Candidates, Fock operator and reference expectation value `E_0`.
+/// - `path`: Backing file for the packed matrix, or `None` to keep it in memory.
+/// - `_single_rank`: Whether one MPI rank owns the entire matrix.
+/// # Returns:
+/// - `CandidateM<T>`: Upper triangle of `M = F - E_0 S` and any resident device copy.
+/// # Panics
+/// - If the packed size overflows or the requested storage cannot be allocated or mapped.
 pub(in crate::noci::selected) fn build_candidate_m<T: NOCIScalar>(
     op: &PT2ProjectedOperator<'_, '_, '_, T>,
     path: Option<&Path>,
@@ -282,7 +290,12 @@ pub(in crate::noci::selected) fn build_candidate_m<T: NOCIScalar>(
     })
 }
 
-/// Fill the complete packed upper triangle of the candidate shifted Fock matrix on the CPU.
+/// Fill the packed upper triangle of `M = F - E_0 S` on the CPU.
+/// # Arguments:
+/// - `op`: Candidate determinants and shifted Fock operator.
+/// - `m`: Storage for `n(n+1)/2` entries in row order.
+/// # Returns:
+/// - `()`: Each worker writes disjoint rows of `m`.
 fn fill_candidate_m<T: NOCIScalar>(
     op: &PT2ProjectedOperator<'_, '_, '_, T>,
     m: &mut [T],

@@ -15,11 +15,11 @@ use crate::scf::{density, fock_lambda, orbital_gradient};
 use super::tangent::{geodesic_step, pack, unpack};
 use super::types::SecantPair;
 
-const SR1_TOL: f64 = 1e-8;
-const DENOM_TOL: f64 = 1e-8;
-const MAX_STEP: f64 = 0.5;
-const LINE_STEPS: usize = 100;
-const LINE_SHRINK: f64 = 0.5;
+const SR1TOL: f64 = 1e-8;
+const DENOMTOL: f64 = 1e-8;
+const MAXSTEP: f64 = 0.5;
+const LINESTEPS: usize = 100;
+const LINESHRINK: f64 = 0.5;
 
 /// Solve the complex-symmetric SR1 quasi-Newton equation in energy-weighted coordinates.
 /// # Arguments:
@@ -42,8 +42,8 @@ pub(crate) fn sr1_step(
     // Convert current gradient into energy-weighted coordinates as
     // \bar g_{ai} = g_{ai} / \sqrt{\Delta{ai}} such that the true Hessian is
     // closer to the identity.
-    let gpa = weight_by_gap(ga, epsa, na, DENOM_TOL, false);
-    let gpb = weight_by_gap(gb, epsb, nb, DENOM_TOL, false);
+    let gpa = weight_by_gap(ga, epsa, na, DENOMTOL, false);
+    let gpb = weight_by_gap(gb, epsb, nb, DENOMTOL, false);
 
     // The SR1 approximation `B_m = I + \sum_j r_j r_j^T / d_j` is kept as its columns `r_j` and
     // denominators `d_j`, never as an `n \times n` matrix. For every pair in turn,
@@ -53,12 +53,12 @@ pub(crate) fn sr1_step(
     let mut ds: Vec<Complex64> = Vec::new();
     for pair in hist {
         // Convert previous step into energy-weighted coordinates as \bar s_{ai} = s_{ai} \sqrt{\Delta_{ai}}.
-        let sa = weight_by_gap(&pair.sa, epsa, na, DENOM_TOL, true);
-        let sb = weight_by_gap(&pair.sb, epsb, nb, DENOM_TOL, true);
+        let sa = weight_by_gap(&pair.sa, epsa, na, DENOMTOL, true);
+        let sb = weight_by_gap(&pair.sb, epsb, nb, DENOMTOL, true);
 
         // Convert previous gradient change into energy-weighted coordinates as \bar y_{ai} = y_{ai} / \sqrt{\Delta_{ai}}.
-        let ya = weight_by_gap(&pair.ya, epsa, na, DENOM_TOL, false);
-        let yb = weight_by_gap(&pair.yb, epsb, nb, DENOM_TOL, false);
+        let ya = weight_by_gap(&pair.ya, epsa, na, DENOMTOL, false);
+        let yb = weight_by_gap(&pair.yb, epsb, nb, DENOMTOL, false);
 
         let s = pack(&sa, &sb);
         let y = pack(&ya, &yb);
@@ -70,7 +70,7 @@ pub(crate) fn sr1_step(
         }
 
         let denom = r.dot(&s);
-        if denom.norm() > SR1_TOL {
+        if denom.norm() > SR1TOL {
             rs.push(r);
             ds.push(denom);
         }
@@ -99,8 +99,8 @@ pub(crate) fn sr1_step(
 
     // Convert the solution back to unweighted occupied-virtual rotation coordinates.
     (
-        weight_by_gap(&pa_bar, epsa, na, DENOM_TOL, false),
-        weight_by_gap(&pb_bar, epsb, nb, DENOM_TOL, false),
+        weight_by_gap(&pa_bar, epsa, na, DENOMTOL, false),
+        weight_by_gap(&pb_bar, epsb, nb, DENOMTOL, false),
     )
 }
 
@@ -131,7 +131,7 @@ pub(crate) fn line_search(
     let mut best = (0.0, ca.clone(), cb.clone(), g0);
 
     // Try a sequence of increasingly smaller step lengths.
-    for _ in 0..LINE_STEPS {
+    for _ in 0..LINESTEPS {
         // Try both directions along the geodesic.
         for sign in [1.0, -1.0] {
             let cat = geodesic_step(ca, pa, na, alpha * sign);
@@ -158,7 +158,7 @@ pub(crate) fn line_search(
                 return (alpha * sign, cat, cbt);
             }
         }
-        alpha *= LINE_SHRINK;
+        alpha *= LINESHRINK;
     }
 
     (best.0, best.1, best.2)
@@ -228,8 +228,8 @@ pub(crate) fn finite_difference_newton_step(
     let precondition = |v: &Array1<Complex64>| {
         let (va, vb) = unpack(v, shapes.0, shapes.1);
         let gap = |x: &Array2<Complex64>, eps: &Array1<Complex64>, nocc: usize| {
-            let x = weight_by_gap(x, eps, nocc, DENOM_TOL, false);
-            weight_by_gap(&x, eps, nocc, DENOM_TOL, false)
+            let x = weight_by_gap(x, eps, nocc, DENOMTOL, false);
+            weight_by_gap(&x, eps, nocc, DENOMTOL, false)
         };
 
         pack(&gap(&va, epsa, na), &gap(&vb, epsb, nb))
@@ -309,8 +309,8 @@ pub(crate) fn limit_step(
     let n = step_norm(pa, pb);
 
     // If the proposed step size found by the SR1 solve is too big scale it down.
-    if n > MAX_STEP {
-        let scale = MAX_STEP / n;
+    if n > MAXSTEP {
+        let scale = MAXSTEP / n;
         pa.mapv_inplace(|z| z * scale);
         pb.mapv_inplace(|z| z * scale);
     }
