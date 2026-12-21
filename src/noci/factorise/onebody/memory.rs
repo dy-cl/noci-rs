@@ -581,15 +581,17 @@ impl OneBodyMemory {
         }
 
         // The two work arrays each hold at most two Krylov matrices. The two
-        // spins reuse a single buffer of packed `[S, F]` rows. Leave half the
+        // spins share one buffer holding both sets of `[S, F]` rows. Leave half the
         // available space for layouts and Wick scratch, then check actual sizes.
-        let bytes = 4 * size_of::<R>() + 2 * size_of::<T>();
+        let bytes = 4 * size_of::<R>() + 4 * size_of::<T>();
         let local = self.device.unwrap_or(self.host) / (2 * bytes as u128);
         let mut limit = 0usize;
         // Size against the largest eligible worker. Ranks with less free space
         // can still contribute their own biorthogonal pairs. Bound doubled
         // dimensions for BLAS and avoid splitting to single entries on exhaustion.
-        let cells = local.clamp(1024 * 1024, (i32::MAX / 2) as u128) as usize;
+        let planes = R::LANES / T::LANES;
+        let bound = i32::MAX as usize / (2 * planes);
+        let cells = local.clamp(1024 * 1024, bound as u128) as usize;
         world.all_reduce_into(&cells, &mut limit, SystemOperation::max());
         group_spin_strings(spin, blocks, limit)
     }
@@ -650,16 +652,22 @@ impl OneBodyMemory {
         let threads = rayon::current_num_threads() as u128;
         let mut branches = 0;
         // Each group reuses the same two buffers for `C`, the two layouts of
-        // `\Theta` and `Y`. Bound the row ownership by a single surviving rank.
+        // `\Theta` and `Y`. Each worker applies both directions of its own pairs.
         for b in blocks {
             let [s1, s2, t1, t2] = b.dimensions(spin).map(|n| n as u128);
             let row = 2 * size_of::<T>() as u128;
             // Multiple Wick branches may need two extra rows per active worker.
-            branches = branches.max(row * (t1.min(threads) * s1).max(t2.min(threads) * s2));
+            branches = branches.max(row * (s1.min(threads) * t1).max(t2.min(threads) * s2));
             tables += row * (t1 * s1 + t2 * s2);
-            factors = factors.max(row * (t1 * s1).max(t2 * s2));
-            buffers[0] = buffers[0].max((s1 * s2).max(2 * t1 * s2));
-            buffers[1] = buffers[1].max((t1 * t2).max(2 * t1 * s2));
+            factors = factors.max(row * (t1 * s1 + t2 * s2));
+            let (c, y) = (s1 * s2, t1 * t2);
+            let middle = 2 * t1 * s2;
+            buffers[0] = buffers[0].max(c.max(middle));
+            buffers[1] = buffers[1].max(y.max(middle));
+            if b.paired {
+                buffers[0] = buffers[0].max(y);
+                buffers[1] = buffers[1].max(c);
+            }
             for id in [b.source_parent, b.target_parent] {
                 if !uploaded[id] {
                     let bytes =
@@ -698,21 +706,40 @@ impl OneBodyMemory {
         }
     }
 
-    /// Distribute the complementary factor rows over ranks with enough remaining
+    /// Distribute the complementary products over ranks with enough remaining
     /// memory. All ranks still contribute their own contracted pairs to the same sum.
     /// # Arguments:
     /// - `self`: Free storage after the selected pairs and compact spin layouts.
     /// - `cost`: Requirements of all uncovered rectangles.
+    /// - `spin`: Original and compact spin strings.
+    /// - `nparent`: Number of original orbital frames.
+    /// - `groups`: Reciprocal products to distribute.
     /// - `requested`: Input storage policy.
     /// - `world`: Ranks sharing the product.
     /// # Returns:
-    /// - Storage and this rank's row partition, or `None` if no rank fits the work arrays.
-    pub(super) fn factor_storage(
+    /// - Storage and this rank's partition, or `None` if no rank fits the work arrays.
+    pub(super) fn factor_storage<T: NOCIScalar, R: NOCIScalar>(
         &self,
         cost: &FactorMemory,
+        spin: &SpinFactorisation,
+        nparent: usize,
+        groups: &[OneBodyLayout],
         requested: SNOCIStorage,
         world: &impl Communicator,
     ) -> Option<(SNOCIStorage, Option<(usize, usize)>)> {
+        // A rank only holds the tables of its own pairs. Try the balanced assignment
+        // first, including the local work arrays and the replicated spin layouts.
+        if world.size() > 1 && !matches!(requested, SNOCIStorage::None) {
+            let partition = (world.rank() as usize, world.size() as usize);
+            let local = OneBodyLayout::local(groups.to_vec(), spin, partition);
+            let share = self.factor_memory::<T, R>(spin, nparent, local.iter(), requested);
+            if unanimous(world, self.fits(share.stored.0, share.stored.1)) {
+                return Some((requested, Some(partition)));
+            }
+        }
+
+        // When only a subset of ranks can participate, check the full set of
+        // products before assigning any of the displaced pairs to those ranks.
         let (h, d) = cost.work;
         let local = if !matches!(requested, SNOCIStorage::None)
             && self.fits(cost.stored.0, cost.stored.1)

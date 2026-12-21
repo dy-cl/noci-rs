@@ -2,10 +2,10 @@
 //! Compact spin rectangles for the two dense products in a one-body contraction.
 
 // Standard library imports.
-use std::ops::Range;
+use std::cmp::Reverse;
 
 // Crate-root imports.
-use crate::mpiutils::interval;
+use crate::hash::FastMap;
 
 // Parent/sibling imports.
 use super::super::{FactorEntry, ParentSpinSpace, SpinFactorisation};
@@ -22,6 +22,8 @@ pub(super) struct OneBodyLayout {
     pub(super) source_parent: usize,
     /// First spin to contract.
     pub(super) contraction: OneBodyContraction,
+    /// Use the same spin factors for the reciprocal product.
+    pub(super) paired: bool,
 }
 
 impl OneBodyLayout {
@@ -54,6 +56,7 @@ impl OneBodyLayout {
             target_parent,
             source_parent,
             contraction,
+            paired: false,
         }
     }
 
@@ -75,19 +78,69 @@ impl OneBodyLayout {
         }
     }
 
-    /// Share the first target spin between ranks that can hold the factor workspace.
+    /// Retain one layout for each pair of reciprocal products.
     /// # Arguments:
-    /// - `self`: Ordered source and target layouts.
-    /// - `spin`: Original and compact spin layouts.
-    /// - `partition`: Worker index and number of workers.
+    /// - `blocks`: All directed products, including any one-sided remainders.
     /// # Returns:
-    /// - `Range<usize>`: Consecutive rows of `\Theta` or columns of `\Xi`.
-    pub(super) fn rows(
-        &self,
+    /// - `Vec<Self>`: Disjoint products, each with its reverse if present.
+    fn pair(blocks: Vec<Self>) -> Vec<Self> {
+        let mut positions = FastMap::default();
+        let mut pairs: Vec<Self> = Vec::new();
+        for block in blocks {
+            let (t, s) = (block.target_parent, block.source_parent);
+            // In a partial covering only one direction may be present. A diagonal
+            // group always contributes once, even when its parent has been split.
+            if let Some(i) = positions.remove(&(s, t)) {
+                pairs[i] = Self {
+                    paired: true,
+                    ..block
+                };
+            } else {
+                if t != s {
+                    positions.insert((t, s), pairs.len());
+                }
+                pairs.push(block);
+            }
+        }
+        pairs
+    }
+
+    /// Distribute complete pairs so that ranks never regenerate each other's factors.
+    /// # Arguments:
+    /// - `groups`: Spin products after grouping reciprocal layouts.
+    /// - `spin`: Compact strings of the original frames.
+    /// - `partition`: This worker's index and the number of eligible workers.
+    /// # Returns:
+    /// - `Vec<Self>`: Only the products assigned to this worker.
+    pub(super) fn local(
+        mut groups: Vec<Self>,
         spin: &SpinFactorisation,
         partition: (usize, usize),
-    ) -> Range<usize> {
-        interval(self.dimensions(spin)[2], partition.0, partition.1)
+    ) -> Vec<Self> {
+        let (worker, workers) = partition;
+        if workers == 1 {
+            return groups;
+        }
+
+        // The number of Wick factors sets both the generation cost and table size.
+        // Place the largest products first and break ties in rank order.
+        let size = |group: &Self| {
+            let [s1, s2, t1, t2] = group.dimensions(spin);
+            s1 * t1 + s2 * t2
+        };
+        groups.sort_by_key(|group| Reverse(size(group)));
+        let mut loads = vec![0u128; workers];
+        groups.retain(|group| {
+            let mut owner = 0;
+            for i in 1..workers {
+                if loads[i] < loads[owner] {
+                    owner = i;
+                }
+            }
+            loads[owner] += size(group) as u128;
+            owner == worker
+        });
+        groups
     }
 }
 
@@ -250,7 +303,7 @@ pub(super) fn group_spin_strings(
             }
         }
         if !split.contains(&true) {
-            return layouts;
+            return OneBodyLayout::pair(layouts);
         }
 
         // Reuse the slot of a compact group, leaving all original layouts intact.
