@@ -200,10 +200,11 @@ __device__ WickScratch factor_row_scratch(
     return w;
 }
 
-/// One string in the host's canonical order. Each orbital pair is (hole, particle).
+/// One string in host packet order. Its original column locates it in the BLAS product.
 struct FactorString {
     unsigned long long offset;
-    unsigned long long rank;
+    unsigned int rank;
+    unsigned int column;
     double phase;
 };
 
@@ -235,7 +236,12 @@ struct FactorLabels {
     }
 };
 
-__device__ void cached_spin_factor(
+/// Evaluate one pair of the host's same-rank packets. Fixed ranks with one `m = 0`
+/// branch can call the specialised Wick evaluator without the dynamic LU workspace.
+/// @tparam RX Bra excitation rank, or -1 for the general evaluator.
+/// @tparam RW Ket excitation rank, or -1 for the general evaluator.
+template <int RX, int RW>
+__device__ __forceinline__ void cached_spin_factor(
     const DeviceWicksPair &pair, const DeviceWicksCombination *combinations, const T *slab,
     const FactorStringView &bra, const FactorStringView &ket, int s, const WickScratch &w,
     T *overlap, T *fock
@@ -243,21 +249,39 @@ __device__ void cached_spin_factor(
     const auto &first = combinations[pair.start].spin[s];
     int nocc = (int)first.nocc;
     int nvirt = (int)first.nmo - nocc;
-    FactorLabels<true> rows{bra.orbitals, ket.orbitals, bra.rank, nocc, nvirt};
-    FactorLabels<false> cols{bra.orbitals, ket.orbitals, bra.rank, nocc, nvirt};
-    int l = bra.rank + ket.rank;
+    int rx = RX >= 0 ? RX : bra.rank;
+    FactorLabels<true> rows{bra.orbitals, ket.orbitals, rx, nocc, nvirt};
+    FactorLabels<false> cols{bra.orbitals, ket.orbitals, rx, nocc, nvirt};
     double phase = bra.phase * ket.phase;
-    if (bra.rank <= MAXEXCIT && ket.rank <= MAXEXCIT) {
-        int fixed_rows[MAXL], fixed_cols[MAXL];
-        for (int i = 0; i < l; ++i) {
-            fixed_rows[i] = rows[i];
-            fixed_cols[i] = cols[i];
+
+    // A high-rank string needs all its labels, even when the combined order fits MAXL.
+    int l = RX >= 0 ? RX + RW : bra.rank + ket.rank;
+    if constexpr (RX < 0) {
+        if (bra.rank > MAXEXCIT || ket.rank > MAXEXCIT) {
+            xw_spin_factor_prepared<false>(pair, combinations, slab, s, l, rows, cols, w, phase,
+                                           overlap, fock);
+            return;
         }
+    }
+
+    // Neighbouring sources of a packet share the hole labels, as in `OneBodyFactor::packed`.
+    constexpr int size = RX >= 0 ? RX + RW : (MAXL > 0 ? MAXL : 1);
+    int fixed_rows[size], fixed_cols[size];
+    #pragma unroll
+    for (int i = 0; i < l; ++i) {
+        fixed_rows[i] = rows[i];
+        fixed_cols[i] = cols[i];
+    }
+
+    // For one `m = 0` branch, restore the excitation phases after the same
+    // fixed-order contraction. Other branches retain the full distribution sum.
+    if constexpr (RX >= 0) {
+        xw_onebody_m0_const<RX + RW>(first, slab, fixed_rows, fixed_cols, overlap, fock);
+        *overlap = phase * (*overlap);
+        *fock = phase * (*fock);
+    } else {
         xw_spin_factor_prepared<true>(pair, combinations, slab, s, l, fixed_rows, fixed_cols, w,
                                       phase, overlap, fock);
-    } else {
-        xw_spin_factor_prepared<false>(pair, combinations, slab, s, l, rows, cols, w, phase,
-                                       overlap, fock);
     }
 }
 
@@ -268,6 +292,8 @@ __device__ void cached_spin_factor(
 /// intermediates are oriented by the ordered reference pair `(x, w)`, whose bra is the target when
 /// `target_left` holds and the source otherwise; real factors are the same either way round.
 /// Threads take table entries in a fixed stride of the grid, each with its own scratch slice.
+/// @tparam RX Bra excitation rank, or -1 for the general evaluator.
+/// @tparam RW Ket excitation rank, or -1 for the general evaluator.
 ///
 /// @param pairs Location of each ordered reference pair's combinations.
 /// @param combinations Wick intermediates of every combination.
@@ -277,14 +303,16 @@ __device__ void cached_spin_factor(
 /// @param s `0` for alpha, `1` for beta.
 /// @param targets Target spin strings.
 /// @param target_orbitals Cached orbital labels of the target strings.
-/// @param ntarget Number of target spin strings.
+/// @param ntarget Number of target spin strings in this rank group.
 /// @param sources Source spin strings.
 /// @param source_orbitals Cached orbital labels of the source strings.
-/// @param nsource Number of source spin strings.
+/// @param nsource Number of source spin strings in this rank group.
+/// @param stride Number of source spin strings across all groups.
 /// @param scratch Wick scratch of every thread of the grid.
 /// @param lmax Largest contraction order of the table.
 /// @param factors Overlap and generalised-Fock rows of the factor table.
-extern "C" __global__ void build_spin_one_body_factor_rows(
+template <int RX, int RW>
+__device__ __forceinline__ void build_spin_one_body_factors_device(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
     const T *slab,
@@ -297,6 +325,7 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     const FactorString *sources,
     const uchar2 *source_orbitals,
     unsigned long long nsource,
+    unsigned long long stride,
     T *scratch,
     unsigned long long lmax,
     T *factors
@@ -304,7 +333,10 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
 
-    WickScratch w = factor_row_scratch(scratch, thread, nthread, (int)lmax, s);
+    WickScratch w{};
+    if constexpr (RX < 0) {
+        w = factor_row_scratch(scratch, thread, nthread, (int)lmax, s);
+    }
 
     // Grid-stride loop over table entries `k = t \cdot nsource + s`.
     for (unsigned long long k = thread; k < ntarget * nsource; k += nthread) {
@@ -316,16 +348,36 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
         // `S_{ts}` and `F_{ts}` with the bra of the ordered reference pair first.
         const auto &bra = target_left ? target : source;
         const auto &ket = target_left ? source : target;
-        T *overlap = factors + 2 * (k - column) + column;
-        cached_spin_factor(pairs[pair], combinations, slab, bra, ket, s, w, overlap, overlap + nsource);
+        T overlap, fock;
+        cached_spin_factor<RX, RW>(pairs[pair], combinations, slab, bra, ket, s, w, &overlap, &fock);
 
         // Restore the target bra before applying the shift, as on the host.
-        if (!target_left) {
-            overlap[0] = conjugate(overlap[0]);
-            overlap[nsource] = conjugate(overlap[nsource]);
-        }
+        Index index = 2 * stride * targets[row].column + sources[column].column;
+        factors[index] = target_left ? overlap : conjugate(overlap);
+        factors[index + stride] = target_left ? fock : conjugate(fock);
     }
 }
+
+// Give each fixed pair a C entry point so the driver can launch one rank group
+// without reserving registers for the other orders or the general evaluator.
+#define FACTORROWS(NAME, RX, RW)                                                                  \
+    extern "C" __global__ void NAME(                                                              \
+        const DeviceWicksPair *pairs, const DeviceWicksCombination *combinations, const T *slab,  \
+        Index pair, int target_left, int s, const FactorString *targets,                          \
+        const uchar2 *target_orbitals, Index ntarget, const FactorString *sources,                \
+        const uchar2 *source_orbitals, Index nsource, Index stride, T *scratch, Index lmax,       \
+        T *factors                                                                                \
+    ) {                                                                                           \
+        build_spin_one_body_factors_device<RX, RW>(                                               \
+            pairs, combinations, slab, pair, target_left, s, targets, target_orbitals, ntarget,   \
+            sources, source_orbitals, nsource, stride, scratch, lmax, factors);                   \
+    }
+
+FACTORROWS(build_spin_one_body_factor_rows, -1, -1)
+#define SPINRANKS(RX, RW) FACTORROWS(build_spin_one_body_factor_rows_##RX##_##RW, RX, RW)
+#include "spin_ranks.cuh"
+#undef SPINRANKS
+#undef FACTORROWS
 
 /// @brief Diagonals `F_{II}` and `S_{II}` of every determinant, the counterpart of
 /// `OneBodyFactorisation::diagonals`. Each diagonal pair takes the engine

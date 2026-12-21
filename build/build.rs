@@ -536,6 +536,14 @@ fn compile_gpu_kernels() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
     let nvcc = env::var("NVCC").unwrap_or_else(|_| "nvcc".to_string());
 
+    // Export the same nonzero rank pairs as the host's packed Wick evaluators.
+    let mut ranks = String::new();
+    for (rx, rw) in pair_ranks(maxexcit) {
+        writeln!(ranks, "SPINRANKS({rx}, {rw})").unwrap();
+    }
+    fs::write(out.join("spin_ranks.cuh"), ranks)
+        .unwrap_or_else(|e| panic!("failed to write generated spin_ranks.cuh: {e}"));
+
     // Native code for each compute capability `CUDA_ARCHS` lists, `86 90` by default, and PTX of
     // the newest for any newer GPU. An empty list leaves only compute 8.6 PTX, which the driver
     // compiles on the first run, for machines without the memory to compile natively.
@@ -598,6 +606,8 @@ fn compile_gpu_kernels() {
             // `nvcc --fatbin` with the targets, build-time constants and scalar defines.
             let status = Command::new(&nvcc)
                 .args(["--fatbin", "-O3", "-std=c++17", "-lineinfo", "-Isrc"])
+                .arg("-I")
+                .arg(&out)
                 .args(gencode.iter().flat_map(|code| ["-gencode", code.as_str()]))
                 .arg(format!("-DMAXEXCIT={maxexcit}"))
                 .arg(format!("-DWORDS={words}"))

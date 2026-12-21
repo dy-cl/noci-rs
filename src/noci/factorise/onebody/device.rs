@@ -13,6 +13,7 @@
 
 // Standard library imports.
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 // External crate imports.
@@ -22,8 +23,9 @@ use cudarc::driver::{
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::determinant::{DeviceNOCISpace, NOCIIndex, SpinStringData};
-use crate::elements::nonorthogonalwicks::DeviceWicks;
+use crate::config::MAXEXCIT;
+use crate::determinant::{DeviceNOCISpace, NOCIIndex};
+use crate::elements::nonorthogonalwicks::{DeviceWicks, SpinStringSources};
 use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
 use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
 
@@ -82,12 +84,13 @@ struct DeviceFactorisedOneBodyBlock<T: NOCIScalar> {
     factors: DeviceOneBodyFactors<T>,
 }
 
-/// Canonical spin string for a transient Wick row, matching `FactorString` in device.cu.
+/// Spin string in host packet order, matching `FactorString` in device.cu.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct FactorString {
     offset: u64,
-    rank: u64,
+    rank: u32,
+    column: u32,
     phase: f64,
 }
 
@@ -99,6 +102,8 @@ struct DeviceFactorStrings {
     states: CudaSlice<FactorString>,
     /// Ascending (hole, particle) labels of every string, starting at its offset.
     orbitals: CudaSlice<[u8; 2]>,
+    /// Contiguous rank groups. Higher ranks share the general evaluator.
+    groups: Vec<(usize, Range<usize>)>,
     /// Maximum excitation rank, used to size the generic Wick workspace.
     max_rank: usize,
 }
@@ -107,6 +112,8 @@ struct DeviceFactorStrings {
 struct DeviceTransientSpin {
     targets: Arc<DeviceFactorStrings>,
     sources: Arc<DeviceFactorStrings>,
+    /// A single branch with `m = 0` admits fixed-rank packets.
+    m0: bool,
     scratch_order: u64,
 }
 
@@ -184,8 +191,8 @@ struct DeviceOneBodyKernels {
     unpack: CudaFunction,
     /// Kernel `apply_one_body_orthogonal`.
     orthogonal: CudaFunction,
-    /// Kernel `build_spin_one_body_factor_rows`.
-    factors: CudaFunction,
+    /// Rank-pair kernels with the general evaluator in slot zero.
+    factors: Vec<CudaFunction>,
     /// Kernel `diagonals`.
     diagonals: CudaFunction,
     /// Kernels of the contraction form with their cuBLAS handle.
@@ -223,29 +230,32 @@ impl DeviceFactorStrings {
     /// Upload the host's excitation cache, expanding higher ranks once from their complete masks.
     /// # Arguments:
     /// - `device`: GPU receiving the string data.
-    /// - `reps`: Spin strings in the parent layout.
+    /// - `sources`: Spin strings ordered by excitation rank, holes and particles.
     /// # Returns:
     /// - `Self`: Device descriptors and contiguous orbital labels.
     /// # Errors:
     /// - Allocation or transfer of the device data fails.
     fn new(
         device: &Device,
-        reps: &[SpinStringData],
+        sources: &SpinStringSources,
     ) -> Result<Self, DriverError> {
-        let mut states = Vec::with_capacity(reps.len());
-        let labels = reps
-            .iter()
-            .map(|rep| usize::from(rep.cache.rank))
+        let mut states = Vec::with_capacity(sources.len());
+        let labels = sources
+            .ordered()
+            .map(|(rep, _)| usize::from(rep.cache.rank))
             .sum::<usize>();
         let mut orbitals = Vec::with_capacity(labels.max(1));
         let mut max_rank = 0;
-        for rep in reps {
+
+        for (rep, column) in sources.ordered() {
             let cache = &rep.cache;
             let rank = usize::from(cache.rank);
             max_rank = max_rank.max(rank);
             states.push(FactorString {
                 offset: orbitals.len() as u64,
-                rank: rank as u64,
+                rank: rank as u32,
+                // The BLAS layout bounds both spin dimensions by i32::MAX.
+                column: column as u32,
                 phase: rep.phase,
             });
             if rank <= cache.holes.len() {
@@ -260,6 +270,17 @@ impl DeviceFactorStrings {
                 );
             }
         }
+
+        // A launch covers all common-hole packets of one excitation rank.
+        let mut groups = Vec::new();
+        let rank = |state: &FactorString| (state.rank as usize).min(MAXEXCIT + 1);
+        let mut start = 0;
+        for group in states.chunk_by(|a, b| rank(a) == rank(b)) {
+            let end = start + group.len();
+            groups.push((rank(&group[0]), start..end));
+            start = end;
+        }
+
         // Keep a valid base pointer even when all strings are unexcited.
         if orbitals.is_empty() {
             orbitals.push([0, 0]);
@@ -267,6 +288,7 @@ impl DeviceFactorStrings {
         Ok(Self {
             states: device.stream.clone_htod(&states)?,
             orbitals: device.stream.clone_htod(&orbitals)?,
+            groups,
             max_rank,
         })
     }
@@ -378,8 +400,12 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                     return Ok(Arc::clone(cached));
                 }
                 let p = &one_body.spin.parents[parent];
-                let reps = if spin == 0 { &p.areps } else { &p.breps };
-                let cached = DeviceFactorStrings::new(&device, reps)?;
+                let sources = if spin == 0 {
+                    &p.a_sources
+                } else {
+                    &p.b_sources
+                };
+                let cached = DeviceFactorStrings::new(&device, sources)?;
                 Ok(Arc::clone(slot.insert(Arc::new(cached))))
             };
 
@@ -403,25 +429,33 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                             upload(stream, second)?,
                         ])
                     } else {
+                        let (lp, gp, target_left) = host.wick;
+                        let pair = data.wicks.map(|w| w.pair(lp, gp));
                         let mut spin_block = |spin| -> Result<_, DriverError> {
                             let targets = spin_strings(host.target_parent, spin)?;
                             let sources = spin_strings(host.source_parent, spin)?;
-                            let scratch_order = if targets.max_rank.max(sources.max_rank)
-                                > crate::config::MAXEXCIT
-                            {
+                            let highest = targets.max_rank.max(sources.max_rank);
+                            let scratch_order = if highest > MAXEXCIT {
                                 targets.max_rank + sources.max_rank
                             } else {
                                 0
                             };
                             lmax = lmax.max(scratch_order);
+
+                            // A zero-overlap or near-zero branch needs the full Wick sum.
+                            let m0 = pair.is_some_and(|p| {
+                                let w = if spin == 0 { p.aa } else { p.bb };
+                                w.nbranches() == 1 && w.m == 0
+                            });
+
                             Ok(DeviceTransientSpin {
                                 targets,
                                 sources,
+                                m0,
                                 scratch_order: scratch_order as u64,
                             })
                         };
                         let spins = [spin_block(layout.first)?, spin_block(1 - layout.first)?];
-                        let (lp, gp, target_left) = host.wick;
                         DeviceOneBodyFactors::Transient(DeviceTransientOneBodyBlock {
                             pair: (lp * one_body.nparent + gp) as u64,
                             target_left,
@@ -529,12 +563,24 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
 
         // Load the fatbin compiled for this `(T, R)` pairing.
         let module = self.device.load(KERNELS.select::<T, R>())?;
+
+        // Slot (0, 0) uses the general kernel, as do ranks beyond MAXEXCIT.
+        let mut factors = vec![module.load_function("build_spin_one_body_factor_rows")?];
+        for rx in 0..=MAXEXCIT {
+            for rw in 0..=MAXEXCIT {
+                if rx + rw > 0 {
+                    let name = format!("build_spin_one_body_factor_rows_{rx}_{rw}");
+                    factors.push(module.load_function(&name)?);
+                }
+            }
+        }
+
         let kernels = DeviceOneBodyKernels {
             pack: module.load_function("pack_coefficients_device")?,
             transform: module.load_function("transform_intermediate_device")?,
             unpack: module.load_function("unpack_coefficients_device")?,
             orthogonal: module.load_function("apply_one_body_orthogonal")?,
-            factors: module.load_function("build_spin_one_body_factor_rows")?,
+            factors,
             diagonals: module.load_function("diagonals")?,
             contracted: DeviceContractedKernels::new::<T, R>(&self.device)?,
         };
@@ -915,26 +961,44 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             };
             let len = 2 * targets.states.len() * sources.states.len();
             let mut table = rows.factors.slice_mut(offset..offset + len);
-            unsafe {
-                self.device
-                    .stream
-                    .launch_builder(&kernels.factors)
-                    .arg(&wicks.pairs)
-                    .arg(&wicks.combinations)
-                    .arg(&wicks.slab)
-                    .arg(&block.pair)
-                    .arg(&i32::from(left))
-                    .arg(&spin)
-                    .arg(&targets.states)
-                    .arg(&targets.orbitals)
-                    .arg(&(targets.states.len() as u64))
-                    .arg(&sources.states)
-                    .arg(&sources.orbitals)
-                    .arg(&(sources.states.len() as u64))
-                    .arg(&mut rows.wick)
-                    .arg(&part.scratch_order)
-                    .arg(&mut table)
-                    .launch(config)?;
+
+            // Select one kernel per rank pair, as in `xw_spin_factor_row`. The
+            // spin strings in each slice retain their original BLAS columns.
+            for (rt, t) in &targets.groups {
+                for (rs, u) in &sources.groups {
+                    let (rx, rw) = if left { (*rt, *rs) } else { (*rs, *rt) };
+                    let index = if part.m0 && rx <= MAXEXCIT && rw <= MAXEXCIT {
+                        rx * (MAXEXCIT + 1) + rw
+                    } else {
+                        0
+                    };
+
+                    let nt = t.len() as u64;
+                    let ns = u.len() as u64;
+                    let stride = sources.states.len() as u64;
+                    unsafe {
+                        self.device
+                            .stream
+                            .launch_builder(&kernels.factors[index])
+                            .arg(&wicks.pairs)
+                            .arg(&wicks.combinations)
+                            .arg(&wicks.slab)
+                            .arg(&block.pair)
+                            .arg(&i32::from(left))
+                            .arg(&spin)
+                            .arg(&targets.states.slice(t.clone()))
+                            .arg(&targets.orbitals)
+                            .arg(&nt)
+                            .arg(&sources.states.slice(u.clone()))
+                            .arg(&sources.orbitals)
+                            .arg(&ns)
+                            .arg(&stride)
+                            .arg(&mut rows.wick)
+                            .arg(&part.scratch_order)
+                            .arg(&mut table)
+                            .launch(config)?;
+                    }
+                }
             }
             offset += len;
         }
@@ -1030,7 +1094,7 @@ pub(super) fn transient_bytes_device<'a, T: NOCIScalar>(
             let (nt, rt) = strings(block.target_parent);
             let (ns, rs) = strings(block.source_parent);
             pair += 2 * ns as u128 * nt as u128;
-            if rt.max(rs) > crate::config::MAXEXCIT {
+            if rt.max(rs) > MAXEXCIT {
                 lmax = lmax.max(rt + rs);
             }
         }
