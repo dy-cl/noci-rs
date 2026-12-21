@@ -4,15 +4,15 @@
 //! operations use the `_device` suffix. `DeviceGeneratorContractions` applies the
 //! selected-generator rows with the same `DeviceContractedPair` as original references.
 //! The factorisation uploads the stored spin factors, excitation descriptors,
-//! contraction points and determinant indices once. On each application, transient
-//! pairs generate one packed spin table at a time from the device Wick intermediates.
+//! contraction points and determinant indices once. On each application, transient pairs
+//! generate both spin tables once from the device Wick intermediates and reuse them
+//! for the two directions of the product.
 //! `apply_one_body_device` takes and returns vectors resident on the same GPU. The operator keeps
 //! the chemistry scalar `T` of the host factorisation and acts on vectors of any Krylov scalar `R`
 //! the host pairs with it, with the kernels of each pairing loaded the first time it is applied.
 
 // Standard library imports.
 use std::marker::PhantomData;
-use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 // External crate imports.
@@ -58,8 +58,8 @@ struct DeviceOneBodyLayout {
     dimensions: [usize; 4],
     /// First spin, zero for `\alpha` or one for `\beta`.
     first: usize,
-    /// First-spin target rows owned by this rank.
-    rows: Range<usize>,
+    /// Whether this block also supplies the reverse product.
+    paired: bool,
     /// Source positions for packing `C^P`.
     sources: DeviceFactorEntries,
     /// Target positions for gathering `Y^Q`.
@@ -76,7 +76,7 @@ enum DeviceOneBodyFactors<T: NOCIScalar> {
 
 /// Grouped cross-frame product with stored or regenerated spin factors.
 struct DeviceFactorisedOneBodyBlock<T: NOCIScalar> {
-    /// Ordered group pair and its row partition.
+    /// Group pair and its contraction order.
     layout: DeviceOneBodyLayout,
     /// Packed factors or their Wick descriptors.
     factors: DeviceOneBodyFactors<T>,
@@ -164,13 +164,13 @@ pub(crate) struct DeviceOneBodyScratch<T: NOCIScalar, R: NOCIScalar> {
     coefficients: CudaSlice<T::Device>,
     /// First product, then the dense result on the target group.
     product: CudaSlice<T::Device>,
-    /// One packed factor table, reused between the two products.
+    /// Both packed spin tables, reused for the two directions of one group pair.
     transient: Option<DeviceTransientRows<T>>,
     /// The number of rows per string depends on the Krylov scalar.
     scalar: PhantomData<R>,
 }
 
-/// Workspace for generating either spin table from the Wick intermediates.
+/// Workspace for generating both spin tables from the Wick intermediates.
 struct DeviceTransientRows<T: NOCIScalar> {
     factors: CudaSlice<T::Device>,
     /// Wick scratch of every thread of the factor-row grid.
@@ -209,7 +209,7 @@ pub(crate) struct DeviceOneBodyFactorisation<T: NOCIScalar> {
     contracted: Option<DeviceContractedPairs<T>>,
     /// Largest coefficient and product buffers in units of the Krylov scalar.
     nscratch: [usize; 2],
-    /// Elements in the largest transient packed spin table.
+    /// Total elements in the largest pair of transient spin tables.
     nfactors: usize,
     /// Largest contraction order of any transient pair.
     lmax: usize,
@@ -278,7 +278,6 @@ impl DeviceOneBodyLayout {
     /// - `device`: GPU applying the factorisation.
     /// - `layout`: Host group dimensions and spin order.
     /// - `spin`: Host spin strings in the original frames or compact groups.
-    /// - `rows`: First-spin target rows assigned to this rank.
     /// - `entries`: Previously uploaded determinant lists.
     /// # Returns:
     /// - `Self`: Dimensions and entries used by both matrix products.
@@ -288,7 +287,6 @@ impl DeviceOneBodyLayout {
         device: &Device,
         layout: &OneBodyLayout,
         spin: &SpinFactorisation,
-        rows: Range<usize>,
         entries: &mut [Option<DeviceFactorEntries>],
     ) -> Result<Self, DriverError> {
         let mut upload_entries = |id: usize| -> Result<_, DriverError> {
@@ -311,7 +309,7 @@ impl DeviceOneBodyLayout {
         Ok(Self {
             dimensions: layout.dimensions(spin),
             first: usize::from(matches!(layout.contraction, OneBodyContraction::BFirst)),
-            rows,
+            paired: layout.paired,
             sources: upload_entries(layout.source_parent)?,
             targets: upload_entries(layout.target_parent)?,
         })
@@ -366,7 +364,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         // Index arrays are uploaded as `u64`.
         let index = |values: Vec<usize>| values.into_iter().map(|v| v as u64).collect::<Vec<u64>>();
 
-        // Each rank needs only its first-spin target rows but all second-spin factors.
+        // The host has assigned each complete group pair to one rank.
         let mut blocks = Vec::with_capacity(one_body.blocks.len());
         let mut entries = vec![None; one_body.spin.nparents()];
         let (nscratch, nfactors) = one_body.scratch_lengths();
@@ -390,31 +388,18 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             match block {
                 OneBodyBlock::Factorised(block) => {
                     let host = &block.layout;
-                    let rows = host.rows(&one_body.spin, one_body.factor_partition);
-                    if rows.is_empty()
-                        || one_body.spin.parents[host.source_parent].entries.is_empty()
-                    {
-                        continue;
-                    }
-                    let layout = DeviceOneBodyLayout::new(
-                        &device,
-                        host,
-                        &one_body.spin,
-                        rows,
-                        &mut entries,
-                    )?;
+                    let layout =
+                        DeviceOneBodyLayout::new(&device, host, &one_body.spin, &mut entries)?;
                     let factors = if let Some(stored) = &block.factors {
-                        let s1 = layout.dimensions[0];
-                        // Consecutive overlap and Fock rows of the two spin tables.
+                        // The host stores the first spin as `PQ` and the second as `QP`.
                         let (alpha, beta) = stored.factors();
                         let (first, second) = if layout.first == 0 {
                             (alpha, beta)
                         } else {
                             (beta, alpha)
                         };
-                        let owned = 2 * s1 * layout.rows.start..2 * s1 * layout.rows.end;
                         DeviceOneBodyFactors::Stored([
-                            upload(stream, &first[owned])?,
+                            upload(stream, first)?,
                             upload(stream, second)?,
                         ])
                     } else {
@@ -599,15 +584,15 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     }
 
     /// Apply `y = (F + \lambda S) x` on the GPU, the counterpart of
-    /// `OneBodyFactorisation::apply_one_body`. Rows and contracted pairs are shared among workers
-    /// as on the host.
+    /// `OneBodyFactorisation::apply_one_body`. Workers share the same-parent Slater–Condon
+    /// rows and own whole group pairs as on the host.
     /// # Arguments:
     /// - `self`: Device operator.
     /// - `wicks`: Wick intermediates on the GPU, needed by transient pairs.
     /// - `x`: Source determinant vector on the GPU.
     /// - `lambda`: Overlap shift `\lambda`.
     /// - `scratch`: Work buffers.
-    /// - `partition`: Worker index and worker count for target rows.
+    /// - `partition`: Worker index and worker count for the fixed blocks.
     /// # Returns:
     /// - `Result<CudaSlice<R::Device>, DriverError>`: The partial or complete product `y` on the
     ///   GPU.
@@ -624,7 +609,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         let kernels = self.kernels::<R>()?;
         let stream = &self.device.stream;
 
-        // The product `y = (F + \lambda S) x`, accumulated pair by pair over this worker's rows.
+        // The product `y = (F + \lambda S) x`, accumulated over this worker's contributions.
         let mut y = stream.alloc_zeros(self.n)?;
         let (worker, nworker) = partition;
 
@@ -783,109 +768,123 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         scratch: &mut DeviceOneBodyScratch<T, R>,
     ) -> Result<(), DriverError> {
         let layout = &block.layout;
-        let [s1, s2, _, t2] = layout.dimensions;
-        let t1 = layout.rows.len();
+        let [s1, s2, t1, t2] = layout.dimensions;
         let parts = R::LANES / T::LANES;
         let stream = &self.device.stream;
         let (x, y) = vectors;
         let (c, product) = (&mut scratch.coefficients, &mut scratch.product);
 
-        // Scatter `C_{s_1 s_2}` into the zeroed rectangle, including both parts
-        // of a complex vector when the chemistry is real.
-        stream.memset_zeros(&mut c.slice_mut(..parts * s1 * s2))?;
-        unsafe {
-            stream
-                .launch_builder(&kernels.pack)
-                .arg(layout.sources.as_ref())
-                .arg(&(layout.sources.len() as u64))
-                .arg(&(layout.first as u64))
-                .arg(&(s1 as u64))
-                .arg(x)
-                .arg(&mut *c)
-                .launch(threads(layout.sources.len()))?;
-        }
+        // Store one table per spin. The reverse product reuses them in the opposite order.
+        // The shared stream completes both directions before overwriting the transient rows.
+        let (a, b) = match &block.factors {
+            DeviceOneBodyFactors::Stored([a, b]) => (a.as_view(), b.as_view()),
+            DeviceOneBodyFactors::Transient(transient) => {
+                let rows = scratch
+                    .transient
+                    .as_mut()
+                    .expect("transient factor scratch");
+                self.build_spin_one_body_factors_device(
+                    kernels,
+                    layout,
+                    transient,
+                    wicks.expect("Wick intermediates"),
+                    rows,
+                )?;
+                rows.factors.split_at(2 * s1 * t1)
+            }
+        };
 
-        // First form `(\Theta,\Theta^F)`. After transposition and application
-        // of the shift, contract `(\Theta^F + \lambda\Theta, \Theta)` with `(S_2,F_2)`.
-        let shapes = [(parts * s2, 2 * t1, s1), (parts * t1, t2, 2 * s2)];
-        for (stage, (m, n, k)) in shapes.into_iter().enumerate() {
-            let factors = match &block.factors {
-                DeviceOneBodyFactors::Stored(tables) => &tables[stage],
-                DeviceOneBodyFactors::Transient(transient) => {
-                    let rows = scratch
-                        .transient
-                        .as_mut()
-                        .expect("transient factor scratch");
-                    self.build_spin_one_body_factors_device(
-                        kernels,
-                        layout,
-                        transient,
-                        wicks.expect("Wick intermediates"),
-                        stage,
-                        rows,
-                    )?;
-                    &rows.factors
-                }
-            };
-            // cuBLAS uses the ordinary transpose of the already oriented factors.
+        // Exchanging `P` and `Q` exchanges the first and second spins too, preserving
+        // the size `t_1 s_2` of the intermediate. The shift is unchanged.
+        let (p, q) = (&layout.sources, &layout.targets);
+        let directions = [
+            (p, q, layout.first, [s1, s2, t1, t2], &a, &b),
+            (q, p, 1 - layout.first, [t2, t1, s2, s1], &b, &a),
+        ];
+        let count = 1 + usize::from(layout.paired);
+        for (source, target, first, [s1, s2, t1, t2], left, right) in
+            directions.into_iter().take(count)
+        {
+            // Pack `C^P` with the first spin contiguous in each chemistry plane.
+            stream.memset_zeros(&mut c.slice_mut(..parts * s1 * s2))?;
+            unsafe {
+                stream
+                    .launch_builder(&kernels.pack)
+                    .arg(source.as_ref())
+                    .arg(&(source.len() as u64))
+                    .arg(&(first as u64))
+                    .arg(&(s1 as u64))
+                    .arg(x)
+                    .arg(&mut *c)
+                    .launch(threads(source.len()))?;
+            }
+
+            // `A^{PQ} = (A^{QP})^\dagger`. The packing and transpose kernels
+            // conjugate complex chemistry on either side of this first product.
             kernels.contracted.blas.gemm(
-                (false, true),
-                (m, n, k),
-                (k, k, n),
-                (&*c, factors),
+                (false, false),
+                (parts * s2, 2 * t1, s1),
+                (s1, 2 * t1, 2 * t1),
+                (&*c, left),
                 (T::from_real(1.), T::from_real(0.)),
                 (1, [0; 3]),
                 product,
             );
 
-            if stage == 0 {
-                // The input coefficients have been consumed, so the transposed
-                // intermediate can occupy the same allocation.
-                let tiles = t1.div_ceil(TILE) * s2.div_ceil(TILE);
-                let config = LaunchConfig {
-                    grid_dim: (tiles as u32, 1, 1),
-                    block_dim: (TILE as u32, 8, 1),
-                    shared_mem_bytes: 0,
-                };
-                unsafe {
-                    stream
-                        .launch_builder(&kernels.transform)
-                        .arg(&*product)
-                        .arg(&(t1 as u64))
-                        .arg(&(s2 as u64))
-                        .arg(&lambda.to_device())
-                        .arg(&mut *c)
-                        .launch(config)?;
-                }
+            // Transpose `(\Theta,\Theta^F)` to `(\Theta^F + \lambda\Theta,\Theta)`
+            // in the allocation previously occupied by the source coefficients.
+            let tiles = t1.div_ceil(TILE) * s2.div_ceil(TILE);
+            let config = LaunchConfig {
+                grid_dim: (tiles as u32, 1, 1),
+                block_dim: (TILE as u32, 8, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                stream
+                    .launch_builder(&kernels.transform)
+                    .arg(&*product)
+                    .arg(&(t1 as u64))
+                    .arg(&(s2 as u64))
+                    .arg(&lambda.to_device())
+                    .arg(&mut *c)
+                    .launch(config)?;
             }
-        }
 
-        // Gather only actual target determinants on this worker's first-spin rows.
-        unsafe {
-            stream
-                .launch_builder(&kernels.unpack)
-                .arg(layout.targets.as_ref())
-                .arg(&(layout.targets.len() as u64))
-                .arg(&(layout.first as u64))
-                .arg(&(layout.rows.start as u64))
-                .arg(&(t1 as u64))
-                .arg(&(t2 as u64))
-                .arg(&*product)
-                .arg(y)
-                .launch(threads(layout.targets.len()))?;
+            // `Y^Q = (\Theta^F + \lambda\Theta) (B^{QP})^T + \Theta (F^{\beta,QP})^T`.
+            kernels.contracted.blas.gemm(
+                (false, true),
+                (parts * t1, t2, 2 * s2),
+                (2 * s2, 2 * s2, t2),
+                (&*c, right),
+                (T::from_real(1.), T::from_real(0.)),
+                (1, [0; 3]),
+                product,
+            );
+
+            // Gather only actual target determinants.
+            unsafe {
+                stream
+                    .launch_builder(&kernels.unpack)
+                    .arg(target.as_ref())
+                    .arg(&(target.len() as u64))
+                    .arg(&(first as u64))
+                    .arg(&(t2 as u64))
+                    .arg(&*product)
+                    .arg(&mut *y)
+                    .launch(threads(target.len()))?;
+            }
         }
         Ok(())
     }
 
-    /// Form packed `[S,F]` rows for the current spin directly from the Wick intermediates.
+    /// Form both packed `[S,F]` tables directly from the Wick intermediates.
     /// # Arguments:
     /// - `self`: Device operator.
     /// - `kernels`: Kernels for this scalar pairing.
-    /// - `layout`: Spin order and target row ownership.
+    /// - `layout`: First spin and the dimensions of the group pair.
     /// - `block`: Wick pair and excitation descriptors.
     /// - `wicks`: Shared Wick intermediates for all pairs.
-    /// - `stage`: Zero for the first multiplication and one for the second.
-    /// - `rows`: Factor table and Wick scratch reused between the two stages.
+    /// - `rows`: Both spin tables and shared Wick scratch.
     /// # Returns:
     /// - `()`: Writes the packed factors in the order consumed by cuBLAS.
     /// # Errors:
@@ -896,45 +895,48 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         layout: &DeviceOneBodyLayout,
         block: &DeviceTransientOneBodyBlock,
         wicks: &DeviceWicks<T>,
-        stage: usize,
         rows: &mut DeviceTransientRows<T>,
     ) -> Result<(), DriverError> {
-        let part = &block.spins[stage];
-        let (targets, sources) = (&part.targets, &part.sources);
-        let spin = (layout.first ^ stage) as i32;
-        let owned = if stage == 0 {
-            layout.rows.clone()
-        } else {
-            0..targets.states.len()
-        };
         let config = LaunchConfig {
             grid_dim: (self.grid, 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
 
-        // The shared stream orders the first product before reuse of its factor table.
-        unsafe {
-            self.device
-                .stream
-                .launch_builder(&kernels.factors)
-                .arg(&wicks.pairs)
-                .arg(&wicks.combinations)
-                .arg(&wicks.slab)
-                .arg(&block.pair)
-                .arg(&i32::from(block.target_left))
-                .arg(&spin)
-                .arg(&targets.states)
-                .arg(&targets.orbitals)
-                .arg(&(owned.start as u64))
-                .arg(&(owned.len() as u64))
-                .arg(&sources.states)
-                .arg(&sources.orbitals)
-                .arg(&(sources.states.len() as u64))
-                .arg(&mut rows.wick)
-                .arg(&part.scratch_order)
-                .arg(&mut rows.factors)
-                .launch(config)?;
+        // Reverse the first spin to store the rows `[S^{PQ},F^{PQ}]`. The second
+        // spin stays in `QP` order, so the reverse product only exchanges the tables.
+        let mut offset = 0;
+        for (stage, part) in block.spins.iter().enumerate() {
+            let spin = (layout.first ^ stage) as i32;
+            let (targets, sources, left) = if stage == 0 {
+                (&part.sources, &part.targets, !block.target_left)
+            } else {
+                (&part.targets, &part.sources, block.target_left)
+            };
+            let len = 2 * targets.states.len() * sources.states.len();
+            let mut table = rows.factors.slice_mut(offset..offset + len);
+            unsafe {
+                self.device
+                    .stream
+                    .launch_builder(&kernels.factors)
+                    .arg(&wicks.pairs)
+                    .arg(&wicks.combinations)
+                    .arg(&wicks.slab)
+                    .arg(&block.pair)
+                    .arg(&i32::from(left))
+                    .arg(&spin)
+                    .arg(&targets.states)
+                    .arg(&targets.orbitals)
+                    .arg(&(targets.states.len() as u64))
+                    .arg(&sources.states)
+                    .arg(&sources.orbitals)
+                    .arg(&(sources.states.len() as u64))
+                    .arg(&mut rows.wick)
+                    .arg(&part.scratch_order)
+                    .arg(&mut table)
+                    .launch(config)?;
+            }
+            offset += len;
         }
         Ok(())
     }
@@ -990,7 +992,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
 }
 
 /// Count the extra device allocations when regenerating Wick rows. Descriptors
-/// are shared by all uses of a layout and both spins reuse the same workspace.
+/// are shared by all uses of a layout and both spins reuse the same Wick scratch.
 /// # Arguments:
 /// - `spin`: Original and restricted string layouts.
 /// - `blocks`: Products that require Wick rows.
@@ -1005,6 +1007,7 @@ pub(super) fn transient_bytes_device<'a, T: NOCIScalar>(
     let mut ranks = vec![[None; 2]; spin.nparents()];
     let (mut descriptors, mut staging, mut factors, mut lmax) = (0u128, 0u128, 0u128, 0usize);
     for block in blocks {
+        let mut pair = 0;
         for slot in 0..2 {
             let mut strings = |parent: usize| {
                 let p = &spin.parents[parent];
@@ -1026,11 +1029,12 @@ pub(super) fn transient_bytes_device<'a, T: NOCIScalar>(
             };
             let (nt, rt) = strings(block.target_parent);
             let (ns, rs) = strings(block.source_parent);
-            factors = factors.max(2 * ns as u128 * nt as u128);
+            pair += 2 * ns as u128 * nt as u128;
             if rt.max(rs) > crate::config::MAXEXCIT {
                 lmax = lmax.max(rt + rs);
             }
         }
+        factors = factors.max(pair);
     }
     if factors == 0 {
         return (0, 0);

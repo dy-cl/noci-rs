@@ -394,18 +394,21 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
             }
             let mut fallback = if fit == total {
                 Vec::new()
-            } else if data.input.wicks.enabled && data.wicks.is_some() {
+            } else if unanimous(world, data.input.wicks.enabled && data.wicks.is_some()) {
                 plan.complement(original, &rows, world)
             } else {
                 return None;
             };
 
             // Group only the uncovered rectangles. The memory check and final
-            // operator must use the same spin order, padding and row batches.
+            // operator must use the same spin order, padding and group pairs.
             fallback.extend(blocks.iter().filter(|b| !replace(b)).copied());
             let groups = remaining.group_factors::<T, R>(original, &fallback, world);
             let cost = remaining.factor_memory::<T, R>(original, nframe, groups.iter(), requested);
-            if remaining.factor_storage(&cost, requested, world).is_some() {
+            if remaining
+                .factor_storage::<T, R>(&cost, original, nframe, &groups, requested, world)
+                .is_some()
+            {
                 orbitals.fit += fit;
                 *memory = remaining;
                 let generators = (local != 0).then_some(Self {

@@ -46,8 +46,8 @@ snoci = {
 | `roots` | list of integers | `{0}` | NOCI states to correct, counted from the lowest at `0`. Each listed state receives its own state-specific NOCI-PT2 correction, with its own generalised Fock operator, projector and GMRES solve; the Wick intermediates, candidate pool, candidate overlaps and $H_{ai}$ are shared. The **first** drives selection and convergence. Results print as `State(NOCI-PT2: n i: ε)` together with each state's $\langle S^2\rangle$. With `follow`, the list chooses the states at the first geometry only. |
 | `follow` | boolean | `true` | Follow the corrected states through a scan and through the SNOCI iterations: each later solve corrects the NOCI states with the largest overlaps $\lvert c_\text{prev}^\dagger S c\rvert$ with those corrected before, so the same states are corrected when their energy order changes. Each followed state prints its NOCI state and overlap. `false` corrects the listed roots by energy order everywhere. |
 | `preconditioner` | string | `"woodbury"` | GMRES right preconditioner. Choose `"none"` to skip the diagonals, `"diag"` for the projected diagonal, `"woodbury"` for the diagonal and rank-two projection correction, or [`"fock-scaled"`](../methods/selected.md#fock-scaled-woodbury-preconditioning) to scale the Woodbury diagonal by the Fock variance. The last choice requires orthonormal orbitals within each parent frame. |
-| `full_m` | string | `"none"` | Store the full candidate–candidate operator ${}^{xJ,wI}M^{(k)}$: `"none"`, `"ram"` or `"disk"`. With `"none"`, products are formed on demand, in contraction form or from the factorised tables; without Wick intermediates this requires every pair of different references to be in contraction form. |
-| `factor_tables` | string | `"ram"` | Storage of the spin-factorised one-body tables used when `full_m = "none"`: `"none"`, `"ram"` or `"disk"`. Contracted blocks need no factor tables. For singles and doubles, SNOCI can also [group candidates by selected determinant](../methods/selected.md#selected-determinants-as-local-references) across orbital frames. SNOCI checks available memory before storing generator pairs or factor tables. |
+| `full_m` | string | `"none"` | Store the full candidate–candidate operator ${}^{xJ,wI}M^{(k)}$: `"none"`, `"ram"` or `"disk"`. With `"none"`, apply the operator on demand using biorthogonal contractions or grouped spin products. If these cannot cover every pair, evaluate the matrix elements directly. |
+| `factor_tables` | string | `"ram"` | Storage of the spin-factorised one-body tables used when `full_m = "none"`: `"none"`, `"ram"` or `"disk"`. Contracted blocks need no factor tables. Each [pair of groups](../methods/selected.md#grouped-spin-products) shares its spin factors in both directions. With `"none"` the work buffer holds only the current pair. |
 | `gmres.max_iter` | integer | `100` | Maximum cumulative GMRES iterations per solve, including restored iterations. |
 | `gmres.restart` | integer | `200` | Total Krylov dimension. [GMRES-DR](../methods/selected.md#deflated-restarting) retains up to one quarter of these directions, capped at 24, after an unconverged full cycle. |
 | `gmres.res_tol` | number | `1e-8` | GMRES residual RMS tolerance. |
@@ -59,20 +59,19 @@ for that GMRES step. On multiple GPUs this includes gathering the basis vector.
 Disk files for `full_m` and `factor_tables` are written to [`wicks.cachedir`](wicks.md). SNOCI
 runs with real and holomorphic references; holomorphic references always use complex arithmetic.
 
-With `full_m = "none"`, CPU and GPU solves check memory for each ordered pair of
-selected determinants. Pairs that fit use biorthogonal contractions. The remaining
-pairs use spin-factorised products in the original orbital frames. If the requested
-factor tables do not fit, SNOCI regenerates the rows from the Wick intermediates.
-Even `"none"` needs space for the GMRES basis and operator work arrays. If no
-rank can hold the spin intermediates, SNOCI uses direct matrix elements and
-reports zero biorthogonal pairs.
+With `full_m = "none"`, CPU and GPU solves retain biorthogonal contractions for
+eligible singles and doubles blocks. Higher excitations use grouped products
+in the original frames when Wick intermediates and workspace are available.
+If the requested tables do not fit, SNOCI can regenerate the factors for each
+pair during the product. Even `"none"` needs space for the GMRES basis and
+operator work arrays. [Selected determinants as local references](../methods/selected.md#selected-determinants-as-local-references)
+provide an alternative when grouped products cannot be used.
 
 For a solve with multiple orbital frames, `Biorthogonalised all orbitals` is `true`
 when every required pair uses biorthogonal occupied and virtual orbitals. A `false`
 entry reports the number actually biorthogonalised, the total and the reason.
-For example, `false (54/70 pairs, insufficient host memory on rank 1)` means that
-54 ordered pairs use biorthogonal contractions and the other 16 use the original
-spin factorisation.
+For example, `false (0/6 pairs, grouped spin products)` means that all six
+ordered products between three distinct frames use grouped spin factors.
 
 ## Saving a solve
 

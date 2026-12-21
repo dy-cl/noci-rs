@@ -2,7 +2,7 @@
 //! Backing storage for persistent factorised NOCI operator tables.
 
 // Standard library imports.
-use std::fs::{OpenOptions, remove_file};
+use std::fs::{OpenOptions, create_dir_all, remove_file};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
@@ -34,12 +34,19 @@ impl OneBodyStoragePlan {
     /// - `storage`: Requested factor-table storage backend.
     /// # Returns
     /// - `OneBodyStoragePlan`: Storage allocator with the requested backend.
+    /// # Panics
+    /// - If the requested disk cache directory cannot be created.
     pub(super) fn new(
         cache: &Path,
         rank: i32,
         iteration: usize,
         storage: SNOCIStorage,
     ) -> Self {
+        // Wick intermediates can stay in RAM even when spin factors go to disk.
+        if matches!(storage, SNOCIStorage::Disk) {
+            create_dir_all(cache).expect("failed to create the one-body factor directory");
+        }
+
         Self {
             cache: cache.to_path_buf(),
             rank,
@@ -48,10 +55,11 @@ impl OneBodyStoragePlan {
         }
     }
 
-    /// Allocate `S^{alpha}`, `F^{alpha}`, `S^{beta}` and `F^{beta}` storage for one block.
+    /// Allocate `S^\alpha`, `F^\alpha`, `S^\beta` and `F^\beta` storage for one block.
     /// The requested SNOCI storage backend determines whether the raw factor tables live in RAM
     /// or in a writable file-backed map.
     /// # Arguments:
+    /// - `self`: Storage backend and file location for this iteration.
     /// - `target_parent`: Target parent `Q`.
     /// - `source_parent`: Source parent `P`.
     /// - `na`: Number of alpha factor entries.
@@ -173,7 +181,7 @@ pub(super) enum OneBodyFactorStorage<T: NOCIScalar> {
 }
 
 impl<T: NOCIScalar> OneBodyFactorStorage<T> {
-    /// Borrow both spin tables with `S` and `F` adjacent in each target row.
+    /// Borrow both spin tables with `S` and `F` adjacent in each row.
     /// # Arguments:
     /// - `self`: Packed factors in memory or on disk.
     /// # Returns
