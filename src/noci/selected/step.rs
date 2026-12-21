@@ -32,9 +32,7 @@ use crate::maths::davidson::general_evp_davidson;
 use crate::maths::gmres::{DeviceKrylov, KrylovSpace};
 use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, deflate, gmres_with_restart};
 use crate::maths::{adjoint, general_evp};
-#[cfg(feature = "gpu")]
-use crate::mpiutils::DistributedRows;
-use crate::mpiutils::{broadcast, broadcast_array1};
+use crate::mpiutils::{DistributedRows, broadcast, broadcast_array1};
 use crate::noci::{OneBodyFactorisation, OneBodyScratch, build_noci_hs};
 use crate::scf::fock;
 use crate::time_call;
@@ -79,7 +77,9 @@ struct SNOCIBlocks<T: NOCIScalar> {
 struct SNOCISpaces<'a, T: NOCIScalar> {
     space: &'a NOCISpace<T>,
     selected: &'a [NOCIIndex],
+    /// Candidate bras contracted here against every selected ket.
     candidates: &'a [NOCIIndex],
+    rows: Option<DistributedRows>,
     basis: NOCISpace<T>,
     indices: Vec<NOCIIndex>,
     #[cfg(feature = "gpu")]
@@ -398,9 +398,16 @@ fn solve_pt2_state<T, R, C>(
 
         noci_density(&data, selected_space, coeffs)
     };
-    let (fa, fb) = time_call!(crate::timers::selected::add_build_generalised_fock, {
+    let mut focks = time_call!(crate::timers::selected::add_build_generalised_fock, {
         fock(&post.ao.h, &post.ao.eri_coul, &da, &db)
     });
+
+    // Threaded density reductions can differ in the last bit. All candidate rows
+    // must use the same generalised Fock operator before they are gathered.
+    if spaces.rows.is_some() {
+        broadcast(world, &mut focks);
+    }
+    let (fa, fb) = focks;
 
     // Transform Focks into MO basis for each reference.
     let fock_mocache = build_fock_mo_cache(&fa, &fb, &post.space.parents, &post.ao.s, post.tol);
@@ -426,26 +433,26 @@ fn solve_pt2_state<T, R, C>(
         &data,
         &fock,
         selected_space,
-        candidates,
+        (candidates, spaces.rows.as_ref()),
         coeffs,
         e_noci,
         #[cfg(feature = "gpu")]
         spaces.device.as_ref(),
     );
 
-    // Every rank applies the same preconditioner and decides its restarts and
-    // convergence itself, so its inputs must agree to the last bit. Threaded sums leave them
-    // differing between ranks, and a rank stopping an iteration early would pair its reductions
-    // with another rank's different products, so every rank takes rank 0's inputs.
+    // The selected-selected contraction remains replicated. If the candidate rows
+    // could not be split, use rank zero's vectors too so GMRES stops on all ranks together.
     broadcast(world, &mut projection.e0);
-    for vector in [
-        &mut projection.s_a0,
-        &mut projection.s_0a,
-        &mut projection.f_a0,
-        &mut projection.f_0a,
-        &mut v_omega,
-    ] {
-        broadcast_array1(world, vector);
+    if spaces.rows.is_none() && world.size() > 1 {
+        for vector in [
+            &mut projection.s_a0,
+            &mut projection.s_0a,
+            &mut projection.f_a0,
+            &mut projection.f_0a,
+            &mut v_omega,
+        ] {
+            broadcast_array1(world, vector);
+        }
     }
 
     // `M^Omega(epsilon) a(epsilon) = -V^Omega` is solved in scalar `R`.
@@ -949,7 +956,7 @@ where
         };
 
         for it in start..opts.max_iter {
-            let (evals, evecs) = snoci_evp(
+            let (mut evals, mut evecs) = snoci_evp(
                 &blocks,
                 opts,
                 final_state.as_ref(),
@@ -969,12 +976,15 @@ where
                 std::process::exit(1);
             }
 
+            // Use the same candidate partition for every root, on the host or the GPU.
+            let rows = DistributedRows::new(world, true, pool.candidates.len(), T::LANES);
+
             // Correct the listed roots, or give each state corrected before the remaining
             // eigenvector of largest overlap `|c^{\text{prev}\dagger} S c_j|`.
             let restored = history.roots.is_some();
             let mut roots = history.roots.take().unwrap_or_else(|| opts.roots.clone());
             let mut similarity = Vec::new();
-            if opts.follow {
+            let keys = if opts.follow {
                 // Identify every determinant by its parent, or the parent's partner, and its
                 // replacements, so the overlap does not depend on the order of the NOCI basis.
                 let keys: HashMap<(String, [Bits; 4]), usize> = selected_space
@@ -1019,6 +1029,24 @@ where
                     }
                 }
 
+                Some(keys)
+            } else {
+                None
+            };
+
+            // Separate eigensolves may choose different phases. Each rank needs
+            // the same eigenpair to contract its rows of (H - E S) c and F c.
+            if rows.is_some() {
+                broadcast(world, &mut roots);
+                for &root in &roots {
+                    let mut state = (evals[root], evecs.column(root).to_owned());
+                    broadcast(world, &mut state);
+                    evals[root] = state.0;
+                    evecs.column_mut(root).assign(&state.1);
+                }
+            }
+
+            if let Some(keys) = keys {
                 followed = FollowedStates {
                     keys,
                     coeffs: roots
@@ -1058,14 +1086,21 @@ where
             // PT2's numerical plan uses dense candidate-local indices. This temporary
             // NOCISpace subset shares parent frames with the selection topology and does not
             // depend on the corrected state.
+            let local = rows
+                .as_ref()
+                .map_or(0..pool.candidates.len(), |r| r.local.clone());
             #[cfg(feature = "gpu")]
             let device = device_mocache.as_ref().and_then(|_| {
                 Device::new()
                     .and_then(|device| {
                         let selected =
                             DeviceNOCISpace::new(&device.stream, &space, &selected_space)?;
-                        let candidates =
-                            DeviceNOCISpace::new(&device.stream, &space, &pool.candidates)?;
+                        let candidates = DeviceNOCISpace::with_rows(
+                            &device.stream,
+                            &space,
+                            &pool.candidates,
+                            local.clone(),
+                        )?;
                         Ok((selected, candidates))
                     })
                     .inspect_err(|e| {
@@ -1076,7 +1111,8 @@ where
             let mut spaces = SNOCISpaces {
                 space: &space,
                 selected: &selected_space,
-                candidates: &pool.candidates,
+                candidates: &pool.candidates[local],
+                rows,
                 basis: space.subset(&pool.candidates),
                 indices: (0..pool.candidates.len()).map(NOCIIndex).collect(),
                 #[cfg(feature = "gpu")]
