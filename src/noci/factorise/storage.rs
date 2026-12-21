@@ -69,10 +69,8 @@ impl OneBodyStoragePlan {
     ) -> OneBodyFactorStorage<T> {
         match self.storage {
             SNOCIStorage::RAM => OneBodyFactorStorage::Ram(OneBodyRamFactors {
-                sa: vec![T::from_real(0.0); na],
-                fa: vec![T::from_real(0.0); na],
-                sb: vec![T::from_real(0.0); nb],
-                fb: vec![T::from_real(0.0); nb],
+                alpha: vec![T::from_real(0.0); 2 * na],
+                beta: vec![T::from_real(0.0); 2 * nb],
             }),
             SNOCIStorage::Disk => {
                 let path = self.cache.join(format!(
@@ -175,99 +173,46 @@ pub(super) enum OneBodyFactorStorage<T: NOCIScalar> {
 }
 
 impl<T: NOCIScalar> OneBodyFactorStorage<T> {
-    /// Borrow `S^{alpha,QP}`, `F^{alpha,QP}`, `S^{beta,QP}` and `F^{beta,QP}` as row-major slices.
+    /// Borrow both spin tables with `S` and `F` adjacent in each target row.
     /// # Arguments:
-    /// - `self`: Raw factor storage.
+    /// - `self`: Packed factors in memory or on disk.
     /// # Returns
-    /// - `(&[T], &[T], &[T], &[T])`: Row-major raw factor tables.
-    pub(super) fn factors(&self) -> (&[T], &[T], &[T], &[T]) {
+    /// - `(&[T], &[T])`: Alpha and beta factors, respectively.
+    pub(super) fn factors(&self) -> (&[T], &[T]) {
         match self {
-            Self::Ram(storage) => (
-                storage.sa.as_slice(),
-                storage.fa.as_slice(),
-                storage.sb.as_slice(),
-                storage.fb.as_slice(),
-            ),
+            Self::Ram(storage) => (&storage.alpha, &storage.beta),
             Self::Disk(storage) => {
-                let len = 2usize
-                    .checked_mul(
-                        storage
-                            .na
-                            .checked_add(storage.nb)
-                            .expect("one-body factor length overflow"),
-                    )
-                    .expect("one-body factor length overflow");
+                // SAFETY: the map contains exactly this many aligned entries of T,
+                // initialised by the two spin builds before the first product.
                 let full = unsafe {
-                    // The map was allocated to `len * size_of::<T>()`, and every returned slice is
-                    // bounded by the stored alpha/beta factor lengths.
-                    std::slice::from_raw_parts(storage.map.as_ptr() as *const T, len)
+                    std::slice::from_raw_parts(
+                        storage.map.as_ptr().cast::<T>(),
+                        2 * (storage.na + storage.nb),
+                    )
                 };
-                let (sa, rest) = full.split_at(storage.na);
-                let (fa, rest) = rest.split_at(storage.na);
-                let (sb, fb) = rest.split_at(storage.nb);
-                (sa, fa, sb, fb)
+                full.split_at(2 * storage.na)
             }
         }
     }
 
-    /// Mutably borrow `S^{alpha,QP}` and `F^{alpha,QP}` as disjoint row-major slices.
+    /// Borrow the disjoint alpha and beta factors for the row builds.
     /// # Arguments:
-    /// - `self`: Raw factor storage.
+    /// - `self`: Packed factors in memory or on disk.
     /// # Returns
-    /// - `(&mut [T], &mut [T])`: Row-major alpha overlap and Fock factor entries.
-    pub(super) fn alpha_mut(&mut self) -> (&mut [T], &mut [T]) {
+    /// - `(&mut [T], &mut [T])`: Storage for the two sets of `[S, F]` rows.
+    pub(super) fn factors_mut(&mut self) -> (&mut [T], &mut [T]) {
         match self {
-            Self::Ram(storage) => (storage.sa.as_mut_slice(), storage.fa.as_mut_slice()),
+            Self::Ram(storage) => (&mut storage.alpha, &mut storage.beta),
             Self::Disk(storage) => {
-                let len = 2usize
-                    .checked_mul(
-                        storage
-                            .na
-                            .checked_add(storage.nb)
-                            .expect("one-body factor length overflow"),
-                    )
-                    .expect("one-body factor length overflow");
+                // SAFETY: creation checks the byte length of this zero-filled map.
+                // The exclusive borrow covers both disjoint sets of rows.
                 let full = unsafe {
-                    // The map was allocated to `len * size_of::<T>()`, and this mutable borrow is
-                    // unique through `&mut self`.
-                    std::slice::from_raw_parts_mut(storage.map.as_mut_ptr() as *mut T, len)
-                };
-                let (sa, rest) = full.split_at_mut(storage.na);
-                let (fa, _) = rest.split_at_mut(storage.na);
-                (sa, fa)
-            }
-        }
-    }
-
-    /// Mutably borrow `S^{beta,QP}` and `F^{beta,QP}` as disjoint row-major slices.
-    /// # Arguments:
-    /// - `self`: Raw factor storage.
-    /// # Returns
-    /// - `(&mut [T], &mut [T])`: Row-major beta overlap and Fock factor entries.
-    pub(super) fn beta_mut(&mut self) -> (&mut [T], &mut [T]) {
-        match self {
-            Self::Ram(storage) => (storage.sb.as_mut_slice(), storage.fb.as_mut_slice()),
-            Self::Disk(storage) => {
-                let len = 2usize
-                    .checked_mul(
-                        storage
-                            .na
-                            .checked_add(storage.nb)
-                            .expect("one-body factor length overflow"),
+                    std::slice::from_raw_parts_mut(
+                        storage.map.as_mut_ptr().cast::<T>(),
+                        2 * (storage.na + storage.nb),
                     )
-                    .expect("one-body factor length overflow");
-                let full = unsafe {
-                    // The map was allocated to `len * size_of::<T>()`, and this mutable borrow is
-                    // unique through `&mut self`.
-                    std::slice::from_raw_parts_mut(storage.map.as_mut_ptr() as *mut T, len)
                 };
-                let start = 2usize
-                    .checked_mul(storage.na)
-                    .expect("one-body factor offset overflow");
-                let (_, beta) = full.split_at_mut(start);
-                let (sb, rest) = beta.split_at_mut(storage.nb);
-                let (fb, _) = rest.split_at_mut(storage.nb);
-                (sb, fb)
+                full.split_at_mut(2 * storage.na)
             }
         }
     }
@@ -543,14 +488,10 @@ impl OverlapFactorStorage {
 
 /// Anonymous RAM storage for the four raw one-body factor tables.
 pub(super) struct OneBodyRamFactors<T: NOCIScalar> {
-    /// Row-major `S^{alpha,QP}` entries.
-    sa: Vec<T>,
-    /// Row-major `F^{alpha,QP}` entries.
-    fa: Vec<T>,
-    /// Row-major `S^{beta,QP}` entries.
-    sb: Vec<T>,
-    /// Row-major `F^{beta,QP}` entries.
-    fb: Vec<T>,
+    /// Packed `[S^\alpha, F^\alpha]` rows.
+    alpha: Vec<T>,
+    /// Packed `[S^\beta, F^\beta]` rows.
+    beta: Vec<T>,
 }
 
 /// Anonymous RAM storage for overlap factor tables and optional proposal CDFs.

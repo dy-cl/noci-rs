@@ -12,7 +12,6 @@ use ndarray::Axis;
 use rayon::prelude::*;
 
 // Crate-root imports.
-use crate::NOCIScalar;
 use crate::determinant::{Bits, SpinStringData};
 use crate::elements::NOCIData;
 use crate::elements::nonorthogonalwicks::{SINGULARTOL, SameSpinBuild};
@@ -23,17 +22,22 @@ use crate::input::SNOCIStorage;
 #[cfg(feature = "gpu")]
 use crate::mpiutils::DistributedRows;
 use crate::mpiutils::unanimous;
+use crate::{ExcitationSpinCache, NOCIScalar};
 
 // Parent/sibling imports.
 #[cfg(feature = "gpu")]
 use super::super::contracted::ContractionSize;
 use super::super::contracted::{ContractedPair, ContractionPoint, EPSNODES};
 use super::super::{FactorEntry, ParentSpinSpace, SpinFactorisation, StringSlot};
+use super::OneBodyBlock;
 use super::generators::GeneratorPairs;
-use super::{OneBodyBlock, OneBodyContraction, TransientOneBodyBlock};
+use super::groups::{OneBodyLayout, group_spin_strings};
 
 /// Allow for allocator overhead, library workspaces and changes in free memory during setup.
 const RESERVEPERCENT: u128 = 10;
+
+/// Replicated vectors for projection, preconditioning, GMRES temporaries and the solution.
+const WORKVECTORS: u128 = 24;
 
 /// The device pair record has eleven layout indices, two point offsets and a reference offset.
 const DEVICEPAIRBYTES: u128 = 14 * size_of::<u64>() as u128;
@@ -62,10 +66,10 @@ pub(super) struct PairBudget {
     pub(super) limit: Option<String>,
 }
 
-/// Storage for conventional spin products. Work arrays are reused across blocks.
+/// Storage for grouped spin products. Work arrays are reused across blocks.
 #[derive(Default)]
 pub(super) struct FactorMemory {
-    /// Two first contractions and the determinant layouts.
+    /// Transient factors, both product buffers and the determinant layouts.
     pub(super) work: (u128, u128),
     /// Uncompressed byte count for reporting on ranks that own no Wick rows.
     pub(super) tables: u128,
@@ -254,9 +258,7 @@ impl OneBodyMemory {
         let n = data.space.len();
         let gmres = &data.input.snoci.as_ref().unwrap().gmres;
         let column = size_of::<R>() as u128 * (gmres.restart as u128 + 1);
-        // Budget 24 replicated vectors for the projections, preconditioner, GMRES
-        // temporaries and solution, in addition to the Arnoldi columns.
-        let work = 24 * size_of::<R>() as u128 * n as u128;
+        let work = WORKVECTORS * size_of::<R>() as u128 * n as u128;
         let usable = |bytes: u128| bytes * (100 - RESERVEPERCENT) / 100;
         let mut host = usable(free).saturating_sub(work);
         #[cfg(feature = "gpu")]
@@ -333,6 +335,30 @@ impl OneBodyMemory {
             #[cfg(feature = "gpu")]
             sms: sms.unwrap_or_default(),
         }
+    }
+
+    /// Recheck RAM after a failed device upload. The host needs the full Krylov
+    /// basis and this rank's dense products in addition to the resident operator.
+    /// # Arguments:
+    /// - `data`: Candidate basis and GMRES parameters.
+    /// - `lengths`: Sizes of the two Krylov buffers and the transient spin table.
+    /// - `world`: Ranks falling back to host contractions together.
+    /// # Returns
+    /// - `bool`: Whether every rank can run the grouped product on the host.
+    #[cfg(feature = "gpu")]
+    pub(super) fn host_fits<T: NOCIScalar, R: NOCIScalar>(
+        data: &NOCIData<'_, T>,
+        lengths: ([usize; 2], usize),
+        world: &impl Communicator,
+    ) -> bool {
+        let node = world.split_shared(world.rank());
+        let free = available_memory(&node) * (100 - RESERVEPERCENT) / 100;
+        let restart = data.input.snoci.as_ref().unwrap().gmres.restart as u128;
+        let vectors = (WORKVECTORS + restart + 1) * data.space.len() as u128;
+        let ([c, y], factors) = lengths;
+        let bytes = (vectors + c as u128 + y as u128) * size_of::<R>() as u128
+            + factors as u128 * size_of::<T>() as u128;
+        unanimous(world, bytes <= free)
     }
 
     /// Check both copies. CUDA ranks always keep the host representation as well.
@@ -536,7 +562,39 @@ impl OneBodyMemory {
         }
     }
 
-    /// Check the first contraction buffers and then the optional persistent factor tables.
+    /// Split the remaining ordered products before allocating their factors.
+    /// # Arguments:
+    /// - `self`: Free memory after the local biorthogonal products.
+    /// - `spin`: Original and compact determinant layouts.
+    /// - `blocks`: Uncovered directed products.
+    /// - `world`: All ranks participating in the solve.
+    /// # Returns
+    /// - `Vec<OneBodyLayout>`: Identical grouped products on all ranks.
+    pub(super) fn group_factors<T: NOCIScalar, R: NOCIScalar>(
+        &self,
+        spin: &mut SpinFactorisation,
+        blocks: &[OneBodyLayout],
+        world: &impl Communicator,
+    ) -> Vec<OneBodyLayout> {
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+
+        // The two work arrays each hold at most two Krylov matrices. The two
+        // spins reuse a single buffer of packed `[S, F]` rows. Leave half the
+        // available space for layouts and Wick scratch, then check actual sizes.
+        let bytes = 4 * size_of::<R>() + 2 * size_of::<T>();
+        let local = self.device.unwrap_or(self.host) / (2 * bytes as u128);
+        let mut limit = 0usize;
+        // Size against the largest eligible worker. Ranks with less free space
+        // can still contribute their own biorthogonal pairs. Bound doubled
+        // dimensions for BLAS and avoid splitting to single entries on exhaustion.
+        let cells = local.clamp(1024 * 1024, (i32::MAX / 2) as u128) as usize;
+        world.all_reduce_into(&cells, &mut limit, SystemOperation::max());
+        group_spin_strings(spin, blocks, limit)
+    }
+
+    /// Check the two product buffers and the optional persistent factor tables.
     /// A disk-backed table still has a complete copy on the GPU.
     /// # Arguments:
     /// - `self`: Bytes remaining after the generator products.
@@ -550,58 +608,93 @@ impl OneBodyMemory {
         &self,
         spin: &SpinFactorisation,
         nparent: usize,
-        blocks: impl Iterator<Item = &'a TransientOneBodyBlock> + Clone,
+        blocks: impl Iterator<Item = &'a OneBodyLayout> + Clone,
         requested: SNOCIStorage,
     ) -> FactorMemory {
         let mut tables = 0;
-        let mut scratch = 0;
+        let mut factors = 0;
+        let mut buffers = [0; 2];
         let mut indices = 0;
         let mut staging = 0;
+        let mut uploaded = vec![false; spin.nparents()];
         #[cfg(feature = "gpu")]
         let transient = if self.device.is_some() {
             super::device::transient_bytes_device::<T>(spin, blocks.clone(), self.sms)
         } else {
-            0
+            (0, 0)
         };
         #[cfg(not(feature = "gpu"))]
-        let transient = 0;
-        // Compact determinant entries and the two lists indexing them by spin,
-        // including the packed Wick sources and the vector headers for each string.
+        let transient = (0, 0);
+
+        // Compact layouts own their determinant lists, both string indices and
+        // a second copy of the strings in the Wick evaluator's packed order.
         let mut layouts = 0;
         for p in &spin.parents[nparent..] {
-            let strings = (p.areps.len() + p.breps.len()) as u128;
-            layouts +=
-                64 * p.entries.len() as u128 + (size_of::<SpinStringData>() as u128 + 96) * strings;
-        }
-        for b in blocks {
-            let (ta, tb) = spin.parent_component_counts(b.target_parent);
-            let (sa, sb) = spin.parent_component_counts(b.source_parent);
-            let alpha = ta as u128 * sa as u128 * size_of::<T>() as u128;
-            let beta = tb as u128 * sb as u128 * size_of::<T>() as u128;
-            tables += 2 * (alpha + beta);
-            staging = staging.max(alpha.max(beta));
-            let (first, second) = match b.contraction {
-                OneBodyContraction::AFirst => (ta, sb),
-                OneBodyContraction::BFirst => (tb, sa),
-            };
-            scratch = scratch.max(2 * first as u128 * second as u128 * size_of::<R>() as u128);
-            let targets = spin.parents[b.target_parent].entries.len() as u128;
-            let sources = spin.parents[b.source_parent].entries.len() as u128;
-            indices += 8 * (2 * sources + 3 * targets + second as u128 + 1);
+            layouts += (size_of::<ParentSpinSpace>()
+                + p.entries.capacity() * size_of::<FactorEntry>()
+                + (p.areps.capacity() + p.breps.capacity()) * size_of::<SpinStringData>())
+                as u128;
+
+            for entries in [&p.entries_by_a, &p.entries_by_b] {
+                let columns = entries.iter().map(Vec::capacity).sum::<usize>();
+                // Packed states, excitation caches, column indices and group boundaries.
+                let packed = size_of::<SpinStringData>()
+                    + size_of::<ExcitationSpinCache>()
+                    + 3 * size_of::<usize>();
+                layouts += (entries.capacity() * size_of::<Vec<usize>>()
+                    + columns * size_of::<usize>()
+                    + entries.len() * packed) as u128;
+            }
         }
 
-        let host = layouts + if self.device.is_some() { 0 } else { scratch };
-        let device = scratch + indices;
+        let threads = rayon::current_num_threads() as u128;
+        let mut branches = 0;
+        // Each group reuses the same two buffers for `C`, the two layouts of
+        // `\Theta` and `Y`. Bound the row ownership by a single surviving rank.
+        for b in blocks {
+            let [s1, s2, t1, t2] = b.dimensions(spin).map(|n| n as u128);
+            let row = 2 * size_of::<T>() as u128;
+            // Multiple Wick branches may need two extra rows per active worker.
+            branches = branches.max(row * (t1.min(threads) * s1).max(t2.min(threads) * s2));
+            tables += row * (t1 * s1 + t2 * s2);
+            factors = factors.max(row * (t1 * s1).max(t2 * s2));
+            buffers[0] = buffers[0].max((s1 * s2).max(2 * t1 * s2));
+            buffers[1] = buffers[1].max((t1 * t2).max(2 * t1 * s2));
+            for id in [b.source_parent, b.target_parent] {
+                if !uploaded[id] {
+                    let bytes =
+                        3 * size_of::<u64>() as u128 * spin.parents[id].entries.len() as u128;
+                    indices += bytes;
+                    staging = staging.max(bytes);
+                    uploaded[id] = true;
+                }
+            }
+        }
+
+        let scratch = (buffers[0] + buffers[1]) * size_of::<R>() as u128;
         let stored = if matches!(requested, SNOCIStorage::RAM) {
             tables
         } else {
             0
         };
-        let upload = if self.device.is_some() { staging } else { 0 };
-        FactorMemory {
-            tables,
-            work: (host, device + transient),
-            stored: (host + stored + upload, device + tables),
+        if self.device.is_some() {
+            FactorMemory {
+                tables,
+                work: (
+                    layouts + staging.max(transient.0),
+                    scratch + indices + transient.1,
+                ),
+                stored: (
+                    layouts + stored + staging.max(factors).max(branches),
+                    scratch + indices + tables,
+                ),
+            }
+        } else {
+            FactorMemory {
+                tables,
+                work: (layouts + scratch + factors + branches, 0),
+                stored: (layouts + scratch.max(branches) + stored, 0),
+            }
         }
     }
 

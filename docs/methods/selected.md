@@ -225,14 +225,42 @@ local references, each ordered pair of local references counts once. Same-frame
 products are excluded. The numerator counts the pairs actually biorthogonalised
 across all ranks.
 
-The remaining spin products are distributed among ranks with room for their work
-arrays. If necessary, SNOCI releases pairs from the end of the local lists to make
-room. Ranks able to store the requested tables share the work. Otherwise, Wick rows
-are regenerated in batches. If even the original first contraction buffers exceed
-the budget, the operator falls back to direct matrix elements. The printed
-`factor_tables` estimate covers the raw tables for the uncovered products, even
-when rows are regenerated. These choices preserve the candidate space, selection
-rule and GMRES parameters.
+### Grouped spin products
+
+For the remaining pairs, group determinants by how often each of their two spin
+strings occurs. If $d_\alpha$ and $d_\beta$ are these counts, two cuts on
+$1/d_\alpha - 1/d_\beta$ separate the determinants with a frequently reused
+$\alpha$ or $\beta$ string from the central group. The planner compares several
+cuts with keeping the group intact. It estimates the work from the dimensions
+of the padded products in both spin orders. Each determinant belongs to exactly
+one group within its source or target list.
+
+For example, let $C$ contain the source amplitudes of one group, with zeros for
+absent combinations of spin strings. Write $A$ and $B$ for the $\alpha$ and
+$\beta$ overlaps. Contracting $\alpha$ first gives
+
+$$
+\Theta = A C, \qquad \Theta^F = F^\alpha C, \qquad
+Y = (\Theta^F + \lambda \Theta) B^T + \Theta (F^\beta)^T.
+$$
+
+The first matrix product stacks the rows of $A$ and $F^\alpha$. The second
+contracts the two shifted and unshifted intermediates together with $B$ and
+$F^\beta$. The factors already have the target as bra, so the transposes are
+ordinary transposes even for complex orbitals. The calculation reads out only
+the original target determinants. Contracting $\beta$ first exchanges the spin
+labels. Both CPU and GPU use the same groups, spin order and assignment of first-spin
+target rows to MPI ranks.
+
+Large groups are split further to bound the work arrays. Ranks with room for
+the requested tables share the products. Otherwise each rank taking part
+regenerates one spin table at a time in a shared buffer. If necessary, SNOCI
+releases biorthogonal pairs from the end of the local lists to make room.
+If the grouped products still exceed the budget, the operator falls back to
+direct matrix elements. The printed `factor_tables` estimate covers the raw
+tables for the uncovered groups, including any repeated strings, even when
+the tables are regenerated. These choices preserve the candidate space,
+selection rule and GMRES parameters.
 
 ### Deflated restarting
 
