@@ -34,7 +34,7 @@ use crate::elements::nonorthogonalwicks::WickScratchSpin;
 use crate::elements::{
     DetPair, Fock, FockData, HamiltonianOverlap, NOCIData, Overlap, PairOperator,
 };
-use crate::mpiutils::all_reduce_array1;
+use crate::mpiutils::{DistributedRows, all_reduce_array1};
 #[cfg(feature = "gpu")]
 use crate::noci::DeviceNOCIRows;
 use crate::noci::contract_noci_rows;
@@ -117,7 +117,7 @@ impl<T: NOCIScalar> CandidateM<T> {
 /// - `data`: Shared NOCI matrix-element data over the selected and candidate determinants.
 /// - `fock`: Fock-specific matrix-element data.
 /// - `selected_space`: Current selected nonorthogonal determinant space.
-/// - `candidates`: Candidate determinant space.
+/// - `candidates`: Local candidate bras and their MPI row distribution, if shared.
 /// - `coeffs`: Current-space NOCI eigenvector.
 /// - `e_noci`: Current selected-space NOCI energy.
 /// - `spaces`: Sorted selected and candidate subsets reused on the GPU across roots.
@@ -128,12 +128,13 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
     data: &NOCIData<'_, T>,
     fock: &FockData<'_, T>,
     selected_space: &[NOCIIndex],
-    candidates: &[NOCIIndex],
+    candidates: (&[NOCIIndex], Option<&DistributedRows>),
     coeffs: &Array1<T>,
     e_noci: f64,
     #[cfg(feature = "gpu")] spaces: Option<&(DeviceNOCISpace, DeviceNOCISpace)>,
 ) -> (PT2Projection<T>, Array1<T>) {
     time_call!(crate::timers::selected::add_build_snoci_couplings, {
+        let (candidates, distribution) = candidates;
         let op = Fock { fock, shift: 0.0 };
         // Contract the same selected and candidate rows in vector order on either backend.
         let host = || {
@@ -201,8 +202,19 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
             .zip(&f_i0)
             .fold(T::from_real(0.0), |acc, (&c, &f)| acc + c.conj() * f);
         let e0 = e0.into().re;
-        let f_a0 = Array1::from(f_a0);
-        let (v_a, s_a0) = (Array1::from(v_a), Array1::from(s_a0));
+
+        // Each rank finishes whole rows. Gather in candidate order before forming
+        // the projected coupling and the two conjugate vectors on every rank.
+        let gather = |values: Vec<T>| {
+            let local = Array1::from_vec(values);
+            match distribution {
+                Some(rows) => rows.gather_array1(&local),
+                None => local,
+            }
+        };
+        let f_a0 = gather(f_a0);
+        let v_a = gather(v_a);
+        let s_a0 = gather(s_a0);
 
         // `V^\Omega_a = V_a - E_{\text{NOCI}} S_{a0}`, and the projection with
         // `S_{0a} = S_{a0}^*` and `F_{0a} = F_{a0}^*`.

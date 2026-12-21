@@ -275,7 +275,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         shift: f64,
     ) -> Result<Vec<T>, DriverError> {
         let (indices, right) = right;
-        if left.order.is_empty() {
+        if left.local.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -291,7 +291,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
             batch.config.grid_dim.0 as usize,
             2,
         )?;
-        let mut y = stream.alloc_zeros::<T::Device>(left.order.len())?;
+        let mut y = stream.alloc_zeros::<T::Device>(left.local.len())?;
 
         let wicks = data
             .device
@@ -327,7 +327,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         unsafe { launch.launch(batch.config) }?;
 
         // Return the rows to the caller's order.
-        Ok(batch.left.unsort(download(stream, &y)?))
+        Ok(left.unsort(download(stream, &y)?, left.local.start))
     }
 
     /// Fill the row-major packed upper triangle of `F - shift S` in candidate order.
@@ -458,7 +458,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         right: &DeviceNOCISpace,
         c: &Array1<T>,
     ) -> Result<(Vec<T>, Vec<T>), DriverError> {
-        if left.order.is_empty() {
+        if left.local.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
 
@@ -466,8 +466,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
 
         // The sorted determinants and coefficients, and both rows.
         let mut batch = DeviceRowBatch::new(&self.device, left, right, Some(c))?;
-        let mut v = stream.alloc_zeros::<T::Device>(left.order.len())?;
-        let mut s = stream.alloc_zeros::<T::Device>(left.order.len())?;
+        let mut v = stream.alloc_zeros::<T::Device>(left.local.len())?;
+        let mut s = stream.alloc_zeros::<T::Device>(left.local.len())?;
 
         let wicks = data
             .device
@@ -499,8 +499,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
 
         // Return both rows to the caller's order.
         Ok((
-            batch.left.unsort(download(stream, &v)?),
-            batch.left.unsort(download(stream, &s)?),
+            left.unsort(download(stream, &v)?, left.local.start),
+            left.unsort(download(stream, &s)?, left.local.start),
         ))
     }
 
@@ -627,7 +627,7 @@ impl<'a, T: NOCIScalar> DeviceRowBatch<'a, T> {
 
         // `11 L^2 + 2 L` entries for every thread of the grid, as `wick_scratch` in
         // `elements/nonorthogonalwicks/eval/device.cuh` lays them out.
-        let config = row_config(device, left.order.len());
+        let config = row_config(device, left.local.len());
         let size = row_scratch_len(lmax, config.grid_dim.0 as usize);
 
         Ok(Self {
@@ -638,7 +638,7 @@ impl<'a, T: NOCIScalar> DeviceRowBatch<'a, T> {
                 .transpose()?,
             scratch: stream.alloc_zeros(size)?,
             lmax: lmax as u64,
-            nleft: left.order.len() as u64,
+            nleft: left.local.len() as u64,
             nright: right.order.len() as u64,
             config,
         })
