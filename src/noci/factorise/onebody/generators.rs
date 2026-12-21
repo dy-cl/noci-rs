@@ -28,7 +28,7 @@ use crate::mpiutils::unanimous;
 use super::super::contracted::{CONTRACTRANK, ContractedPair, ContractionCache, contractible};
 use super::super::{SpinFactorisation, ordered_parent_pair};
 use super::memory::OneBodyMemory;
-use super::{OneBodyBlock, OrbitalPairs, TransientOneBodyBlock};
+use super::{OneBodyLayout, OrbitalPairs};
 
 /// Candidate ranges and the order shared by memory accounting, setup and MPI.
 pub(super) struct GeneratorPairs {
@@ -138,7 +138,7 @@ impl GeneratorPairs {
         original: &mut SpinFactorisation,
         rows: &[Vec<ContractedPair<T>>],
         world: &impl Communicator,
-    ) -> Vec<TransientOneBodyBlock> {
+    ) -> Vec<OneBodyLayout> {
         let mut fallback = Vec::new();
         let mut layouts = BTreeMap::new();
         let mut positions = vec![(0, 0); self.ranges.len()];
@@ -154,7 +154,7 @@ impl GeneratorPairs {
                 for (ss, ts) in Self::uncovered(rows, targets, source, &positions, world) {
                     let target = self.layout(original, &mut layouts, q, ts);
                     let source = self.layout(original, &mut layouts, p, ss);
-                    fallback.push(TransientOneBodyBlock::new(original, target, source, wick));
+                    fallback.push(OneBodyLayout::new(original, target, source, wick));
                 }
             }
         }
@@ -261,16 +261,17 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
     /// - `memory`: Remaining host and device memory for the one-body operator.
     /// - `orbitals`: Global count of cross-frame orbital pairs for the solve.
     /// # Returns:
-    /// - The local contraction plan, or `None` when no ordered pair can use it.
+    /// - Local biorthogonal pairs (if any) and the common remaining groups, or
+    ///   `None` when no rank can use the biorthogonal representation.
     pub(super) fn new<R: NOCIScalar>(
         data: &NOCIData<'_, T>,
         fock: &FockData<'_, T>,
-        original: (&mut SpinFactorisation, &mut Vec<OneBodyBlock<T>>),
+        original: (&mut SpinFactorisation, &[OneBodyLayout]),
         selected: (&NOCISpace<T>, &[NOCIIndex]),
         world: &impl Communicator,
         memory: &mut OneBodyMemory,
         orbitals: &mut OrbitalPairs,
-    ) -> Option<Self> {
+    ) -> Option<(Option<Self>, Vec<OneBodyLayout>)> {
         // Original SD blocks and same-frame Slater–Condon products have their own plans.
         let (original, blocks) = original;
         let nframe = original.nparents();
@@ -377,8 +378,7 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
             .collect::<Vec<_>>();
         drop(cache);
         let requested = data.input.snoci.as_ref().unwrap().factor_tables;
-        let replace =
-            |b: &TransientOneBodyBlock| plan.pairs[b.target_parent].contains(&b.source_parent);
+        let replace = |b: &OneBodyLayout| plan.pairs[b.target_parent].contains(&b.source_parent);
 
         // First try all affordable pairs. If the remaining Wick product has no worker,
         // release pairs from the end of the same rows to make room for its buffers.
@@ -392,7 +392,7 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
             if local == 0 {
                 remaining = *memory;
             }
-            let fallback = if fit == total {
+            let mut fallback = if fit == total {
                 Vec::new()
             } else if data.input.wicks.enabled && data.wicks.is_some() {
                 plan.complement(original, &rows, world)
@@ -400,28 +400,22 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
                 return None;
             };
 
-            let fixed = blocks.iter().filter_map(|block| match block {
-                OneBodyBlock::Transient(b) if !replace(b) => Some(b),
-                _ => None,
-            });
-            let cost = remaining.factor_memory::<T, R>(
-                original,
-                nframe,
-                fixed.chain(&fallback),
-                requested,
-            );
+            // Group only the uncovered rectangles. The memory check and final
+            // operator must use the same spin order, padding and row batches.
+            fallback.extend(blocks.iter().filter(|b| !replace(b)).copied());
+            let groups = remaining.group_factors::<T, R>(original, &fallback, world);
+            let cost = remaining.factor_memory::<T, R>(original, nframe, groups.iter(), requested);
             if remaining.factor_storage(&cost, requested, world).is_some() {
-                blocks.retain(|block| !matches!(block, OneBodyBlock::Transient(b) if replace(b)));
-                blocks.extend(fallback.into_iter().map(OneBodyBlock::Transient));
                 orbitals.fit += fit;
                 *memory = remaining;
-                return (local != 0).then_some(Self {
+                let generators = (local != 0).then_some(Self {
                     references,
                     #[cfg(feature = "gpu")]
                     order: plan.frames.into_iter().flatten().collect(),
                     spin,
                     rows,
                 });
+                return Some((generators, groups));
             }
 
             original.parents.truncate(nframe);
