@@ -216,6 +216,16 @@ impl SpinStringSources {
         }
     }
 
+    /// Visit the host packets in evaluation order with their original BLAS columns.
+    /// # Arguments:
+    /// - `self`: Sources grouped by excitation rank and common holes.
+    /// # Returns
+    /// - An iterator over each spin string and its column before sorting.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn ordered(&self) -> impl Iterator<Item = (&SpinStringData, usize)> {
+        self.states.iter().zip(self.columns.iter().copied())
+    }
+
     /// Return the number of source spin determinants.
     /// # Arguments:
     /// - `self`: Sources in evaluation order.

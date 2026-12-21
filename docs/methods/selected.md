@@ -276,6 +276,18 @@ estimate counts the raw tables across workers, including any repeated strings
 across groups. It is distinct from the peak temporary storage. These choices
 preserve the candidate space, selection rule and GMRES parameters.
 
+To generate a spin table, the CPU sorts source strings by excitation rank, holes
+and particles. The GPU uses the same ordering on both sides of the table. This
+places strings with common holes next to each other. The CPU evaluates a packet
+of sources for one target using SIMD. The GPU assigns one thread to each pair of
+strings and writes the factors to their original row and column in the BLAS layout.
+
+For a single Wick branch with no zero-overlap orbital pairs, the GPU selects
+a kernel by the bra and ket excitation ranks $(R_x,R_w)$. The fixed kernels
+cover the same nonzero rank pairs as the CPU. The general GPU kernel handles
+higher ranks, the unexcited pair and sums over zero-overlap assignments or
+near-zero branches.
+
 ### Deflated restarting
 
 NOCI-PT2 uses GMRES-DR {cite}`morgan2002` when a full cycle of $m$ steps has not converged.

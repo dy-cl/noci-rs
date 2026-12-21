@@ -121,6 +121,11 @@ variants with `CUDA_CACHE_MAXSIZE=4294967296`. The complex kernels need more tha
 even this way; a smaller `MAXEXCIT`, such as `MAXEXCIT=2`, shrinks them at some cost in speed.
 :::
 
+For production SNOCI calculations that regenerate spin factors, keep full
+compiler optimisation for `src/noci/factorise/onebody/device.cu`. Applying
+`--Ofast-compile=mid` to this file can substantially slow down each GMRES
+application. The default build uses full optimisation.
+
 The CPU and GPU share the occupied-orbital SVD, zero-overlap decisions and tensor offsets.
 The GPU constructs the Wick contractions, updates the Fock columns for each root and extends
 the contractions for the density. The calculation uses double precision throughout.
