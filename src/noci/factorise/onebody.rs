@@ -91,15 +91,18 @@ struct OrthogonalOccupationGroup {
     targets: Vec<OrthogonalTarget>,
 }
 
-/// Parent-local occupation lookup with the identical-occupation and single-excitation couplings of
-/// every target, tabulated once for same-parent orthogonal one-body application.
-struct OrthogonalOneBodyBlock<T: NOCIScalar> {
-    /// Parent `P`.
-    parent: usize,
+/// All source occupations needed while constructing one rank's target rows.
+struct OrthogonalOccupations {
     /// Numerical group keyed by canonical alpha/beta spin-string IDs.
     opos: FastMap<(NOCISpinStringIndex, NOCISpinStringIndex), usize>,
     /// Determinants grouped by the same canonical spin-string pair.
     groups: Vec<OrthogonalOccupationGroup>,
+}
+
+/// Compressed same-parent couplings for the target rows owned by this rank.
+struct OrthogonalOneBodyBlock<T: NOCIScalar> {
+    /// Parent `P`.
+    parent: usize,
     /// Offset of each parent entry's couplings in `singles`, followed by their total count.
     starts: Vec<usize>,
     /// Single-excitation Fock couplings `(s, F_{ts})` of every target `t`, in parent-entry order.
@@ -235,6 +238,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                         target_parent,
                         data.space,
                         &fock.fock_mocache[target_parent],
+                        (rank as usize, world.size() as usize),
                     )));
                 } else if !spin.parents[target_parent].entries.is_empty()
                     && !spin.parents[source_parent].entries.is_empty()
@@ -1141,14 +1145,13 @@ fn build_one_body_factor_tables<T: NOCIScalar>(
     factors
 }
 
-/// Build same-parent orthogonal one-body action data for parent `P`: the occupation lookup and
-/// every target's identical-occupation and single-excitation couplings, which stay fixed while the
-/// operator is applied.
+/// Tabulate the same-parent Slater-Condon couplings for this rank's target rows.
 /// # Arguments:
 /// - `spin`: Shared determinant-space factorisation.
 /// - `parent_id`: Parent `P`.
 /// - `space`: Candidate determinant space used for occupations and indices.
 /// - `cache`: MO-basis Fock cache for the parent.
+/// - `partition`: MPI rank and number of ranks sharing the target rows.
 /// # Returns
 /// - `OrthogonalOneBodyBlock<T>`: Orthogonal same-parent block.
 fn build_orthogonal_one_body_block<T: NOCIScalar>(
@@ -1156,8 +1159,10 @@ fn build_orthogonal_one_body_block<T: NOCIScalar>(
     parent_id: usize,
     space: &NOCISpace<T>,
     cache: &FockMOCache<T>,
+    partition: (usize, usize),
 ) -> OrthogonalOneBodyBlock<T> {
-    // Group retained determinants by their exact parent-local alpha/beta spin-string pair.
+    // A local target can couple to sources on any rank. Keep the full occupation
+    // lookup until both sets of rows have been built.
     let parent = &spin.parents[parent_id];
     let mut opos = FastMap::default();
     let mut groups = Vec::new();
@@ -1176,11 +1181,12 @@ fn build_orthogonal_one_body_block<T: NOCIScalar>(
             .push(OrthogonalTarget { det: entry.det });
     }
 
-    // Store a direct occupation-pair lookup for same-parent Slater-Condon application.
+    // Both backends assign targets by their `\alpha` string. Empty rows preserve
+    // the original target numbering on every rank.
+    let occupations = OrthogonalOccupations { opos, groups };
+    let (worker, nworker) = partition;
     let mut block = OrthogonalOneBodyBlock {
         parent: parent_id,
-        opos,
-        groups,
         starts: Vec::new(),
         singles: Vec::new(),
         same_starts: Vec::new(),
@@ -1193,9 +1199,13 @@ fn build_orthogonal_one_body_block<T: NOCIScalar>(
         .entries
         .par_iter()
         .map(|entry| {
+            if entry.a % nworker != worker {
+                return Vec::new();
+            }
+
             let target = NOCIIndex(entry.det);
             let state = space.spin_string_pair(target);
-            let group = &block.groups[block.opos[&(state.aid, state.bid)]];
+            let group = &occupations.groups[occupations.opos[&(state.aid, state.bid)]];
 
             group
                 .targets
@@ -1223,13 +1233,21 @@ fn build_orthogonal_one_body_block<T: NOCIScalar>(
         .entries
         .par_iter()
         .map(|entry| {
+            if entry.a % nworker != worker {
+                return Vec::new();
+            }
+
             let mut row = Vec::new();
-            orthogonal_singles(&block, NOCIIndex(entry.det), space, cache, true, &mut row);
-            orthogonal_singles(&block, NOCIIndex(entry.det), space, cache, false, &mut row);
+            let target = NOCIIndex(entry.det);
+            orthogonal_singles(&occupations, target, space, cache, true, &mut row);
+            orthogonal_singles(&occupations, target, space, cache, false, &mut row);
 
             row
         })
         .collect();
+
+    // Release the source lookup before allocating the contiguous rows.
+    drop(occupations);
 
     // Row `k` occupies `singles[starts[k]..starts[k + 1]]`.
     block.starts = std::iter::once(0)
@@ -1238,7 +1256,9 @@ fn build_orthogonal_one_body_block<T: NOCIScalar>(
             Some(*end)
         }))
         .collect();
-    block.singles = rows.into_iter().flatten().collect();
+    let count = block.starts[parent.entries.len()];
+    block.singles.reserve_exact(count);
+    block.singles.extend(rows.into_iter().flatten());
 
     block
 }
@@ -1256,7 +1276,7 @@ fn build_orthogonal_one_body_block<T: NOCIScalar>(
 /// # Returns
 /// - `()`: Appends the couplings of row `t` to `out`.
 fn orthogonal_singles<T: NOCIScalar>(
-    orthogonal: &OrthogonalOneBodyBlock<T>,
+    orthogonal: &OrthogonalOccupations,
     target: NOCIIndex,
     space: &NOCISpace<T>,
     cache: &FockMOCache<T>,

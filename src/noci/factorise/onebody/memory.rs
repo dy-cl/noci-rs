@@ -269,7 +269,7 @@ impl OneBodyMemory {
         let mut device =
             device.map(|bytes| usable(bytes).saturating_sub(work + column * rows as u128));
         if let Some(bytes) = device.as_mut() {
-            // Compressed same-frame rows are replicated. Upload one block at a time.
+            // The host already holds this rank's compressed rows.
             let mut staging = 0;
             let mut layouts = vec![false; spin.nparents()];
             #[cfg(feature = "gpu")]
@@ -277,13 +277,14 @@ impl OneBodyMemory {
             for block in blocks {
                 if let OneBodyBlock::Orthogonal(b) = block {
                     let scalar = size_of::<T>() as u128;
-                    let indices =
-                        b.starts.len() + b.same_starts.len() + 2 * b.starts.len().saturating_sub(1);
-                    let rows = (8 + scalar) * b.singles.len() as u128
-                        + (8 + 2 * scalar) * b.same.len() as u128
+                    // Offsets cover every target. Each empty device field has one sentinel.
+                    let targets = spin.parents[b.parent].entries.len().max(1);
+                    let indices = b.starts.len() + b.same_starts.len() + 2 * targets;
+                    let rows = (8 + scalar) * b.singles.len().max(1) as u128
+                        + (8 + 2 * scalar) * b.same.len().max(1) as u128
                         + 8 * indices as u128;
                     *bytes = bytes.saturating_sub(rows);
-                    staging = staging.max(2 * rows);
+                    staging = staging.max(rows);
                 } else if let OneBodyBlock::Contracted(pair) = block {
                     // Original SD pairs also need device transformations, but their
                     // host matrices already contributed to the RAM reading.
@@ -318,6 +319,8 @@ impl OneBodyMemory {
             }
             #[cfg(feature = "gpu")]
             {
+                // Each same-frame field finishes uploading before the next slab is allocated.
+                staging = staging.min(STAGING as u128);
                 let (_, work) = size.capacity::<T>(1);
                 *bytes = bytes.saturating_sub(work);
                 if work != 0 {
