@@ -185,10 +185,15 @@ recovers the value at $\epsilon=0$.
 
 An excitation of a selected determinant can exceed doubles relative to its original
 reference. Blocks whose two sides remain within singles and doubles of their
-original references retain the biorthogonal contractions above. Same-frame
-Slater–Condon products also keep their existing treatment. For the other blocks
-SNOCI first tries the [grouped spin products](#grouped-spin-products) in the original
-orbital frames. This lets many selected determinants share one pair of spin factors.
+original references retain the biorthogonal contractions above. For same-frame
+Slater–Condon products, each MPI rank builds and stores only the target rows
+assigned to it by the $\alpha$ spin string. Each row can still couple to any
+source in that frame. The CPU and GPU use the same assignment. GPU uploads
+use a bounded host buffer for one field at a time.
+
+For the other blocks, SNOCI first tries the [grouped spin products](#grouped-spin-products)
+in the original orbital frames. This lets many selected determinants share one pair
+of spin factors.
 
 If the requested tables exceed the memory budget, the planner first tries
 regenerating them one group pair at a time. It limits the size of each dense

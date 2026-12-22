@@ -27,7 +27,7 @@ use crate::config::MAXEXCIT;
 use crate::determinant::{DeviceNOCISpace, NOCIIndex};
 use crate::elements::nonorthogonalwicks::{DeviceWicks, SpinStringSources};
 use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
-use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
+use crate::gpu::{Device, DeviceSlab, Fatbins, download, fatbins, threads, upload};
 
 // Parent/sibling imports.
 use super::super::contracted::{
@@ -35,7 +35,8 @@ use super::super::contracted::{
 };
 use super::generators::DeviceGeneratorContractions;
 use super::{
-    OneBodyBlock, OneBodyContraction, OneBodyFactorisation, OneBodyLayout, SpinFactorisation,
+    OneBodyBlock, OneBodyContraction, OneBodyFactorisation, OneBodyLayout, OrthogonalOneBodyBlock,
+    SpinFactorisation,
 };
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
@@ -383,9 +384,6 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         let stream = &device.stream;
         let n = data.space.len();
 
-        // Index arrays are uploaded as `u64`.
-        let index = |values: Vec<usize>| values.into_iter().map(|v| v as u64).collect::<Vec<u64>>();
-
         // The host has assigned each complete group pair to one rank.
         let mut blocks = Vec::with_capacity(one_body.blocks.len());
         let mut entries = vec![None; one_body.spin.nparents()];
@@ -467,42 +465,9 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                     )));
                 }
                 OneBodyBlock::Orthogonal(block) => {
-                    let parent = &one_body.spin.parents[block.parent];
-
-                    // The host's compressed rows of single couplings `F_{ts}` and of
-                    // identical-occupation terms `F_{ts}` and `S_{ts}`, split by field.
-                    let single_offsets = block.starts.clone();
-                    let (single_source, single_f): (Vec<usize>, Vec<T>) =
-                        block.singles.iter().copied().unzip();
-                    let same_offsets = block.same_starts.clone();
-                    let mut same_source = Vec::with_capacity(block.same.len());
-                    let mut same_f = Vec::with_capacity(block.same.len());
-                    let mut same_s = Vec::with_capacity(block.same.len());
-                    for &(source, f, s) in &block.same {
-                        same_source.push(source);
-                        same_f.push(f);
-                        same_s.push(s);
-                    }
-
-                    // Target positions and the alpha strings that assign rows to workers.
-                    let targets = parent.entries.iter().map(|e| e.det).collect::<Vec<_>>();
-                    let alphas = parent.entries.iter().map(|e| e.a).collect::<Vec<_>>();
-
-                    // Upload the compressed rows.
-                    blocks.push(DeviceOneBodyBlock::Orthogonal(Box::new(
-                        DeviceOrthogonalOneBodyBlock {
-                            single_offsets: stream.clone_htod(&index(single_offsets))?,
-                            single_source: stream.clone_htod(&index(single_source))?,
-                            single_f: upload(stream, &single_f)?,
-                            same_offsets: stream.clone_htod(&index(same_offsets))?,
-                            same_source: stream.clone_htod(&index(same_source))?,
-                            same_f: upload(stream, &same_f)?,
-                            same_s: upload(stream, &same_s)?,
-                            ntarget: targets.len() as u64,
-                            targets: stream.clone_htod(&index(targets))?,
-                            alphas: stream.clone_htod(&index(alphas))?,
-                        },
-                    )));
+                    let rows =
+                        build_orthogonal_one_body_block_device(&device, &one_body.spin, block)?;
+                    blocks.push(DeviceOneBodyBlock::Orthogonal(Box::new(rows)));
                 }
                 OneBodyBlock::Contracted(block) => {
                     let owner = block.target_parent * one_body.nparent + block.source_parent;
@@ -1053,6 +1018,57 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
 
         Ok(())
     }
+}
+
+/// Upload the same-parent couplings built by `build_orthogonal_one_body_block`.
+/// # Arguments:
+/// - `device`: GPU assigned to this rank.
+/// - `spin`: Parent entries in the same order as the compressed rows.
+/// - `block`: This rank's identical-occupation and single-excitation couplings.
+/// # Returns
+/// - `DeviceOrthogonalOneBodyBlock<T>`: Compressed rows in device memory.
+/// # Errors
+/// - Propagates allocation and transfer failures.
+fn build_orthogonal_one_body_block_device<T: NOCIScalar>(
+    device: &Device,
+    spin: &SpinFactorisation,
+    block: &OrthogonalOneBodyBlock<T>,
+) -> Result<DeviceOrthogonalOneBodyBlock<T>, DriverError> {
+    // Split the host tuples into fields lazily so only one slab is live at a time.
+    let targets = &spin.parents[block.parent].entries;
+    let singles = &block.singles;
+    let same = &block.same;
+    let offsets = |rows: &[usize]| upload_field_device(device, rows.iter().map(|&i| i as u64));
+
+    Ok(DeviceOrthogonalOneBodyBlock {
+        single_offsets: offsets(&block.starts)?,
+        single_source: upload_field_device(device, singles.iter().map(|&(i, _)| i as u64))?,
+        single_f: upload_field_device(device, singles.iter().map(|&(_, f)| f.to_device()))?,
+        same_offsets: offsets(&block.same_starts)?,
+        same_source: upload_field_device(device, same.iter().map(|&(i, _, _)| i as u64))?,
+        same_f: upload_field_device(device, same.iter().map(|&(_, f, _)| f.to_device()))?,
+        same_s: upload_field_device(device, same.iter().map(|&(_, _, s)| s.to_device()))?,
+        targets: upload_field_device(device, targets.iter().map(|e| e.det as u64))?,
+        alphas: upload_field_device(device, targets.iter().map(|e| e.a as u64))?,
+        ntarget: targets.len() as u64,
+    })
+}
+
+/// Upload one field of the compressed Slater-Condon rows in bounded transfers.
+/// # Arguments:
+/// - `device`: GPU applying this rank's rows.
+/// - `values`: Field entries in the order used by the kernel.
+/// # Returns
+/// - `CudaSlice<S>`: The field, with a sentinel for an empty array.
+/// # Errors
+/// - Propagates allocation and transfer failures.
+fn upload_field_device<S: DeviceRepr>(
+    device: &Device,
+    values: impl ExactSizeIterator<Item = S>,
+) -> Result<CudaSlice<S>, DriverError> {
+    let mut slab = DeviceSlab::new(&device.stream, values.len())?;
+    slab.push(values)?;
+    slab.finish()
 }
 
 /// Count the extra device allocations when regenerating Wick rows. Descriptors
