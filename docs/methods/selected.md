@@ -383,6 +383,12 @@ The iteration stops when $|E_\text{PT2}^{(k)}|$ falls below `tol`, when no candi
 $\sigma$, or after `max_iter` iterations or once the space reaches `max_dim` determinants. A
 calculation limited to one iteration is a plain NOCI-PT2 calculation.
 
+MPI rank zero reports each preparation stage as it starts. The iteration header precedes
+the candidate pool update, and the determinant counts appear once the pool is ready.
+For each corrected state, the `NOCI-PT2 preparation` section shows which steps run before
+GMRES. For example, `Computing candidate couplings...` marks the start of the contractions
+described below.
+
 The correction is state-specific: $|\Psi^{(k)}\rangle$ may be any eigenstate of the reference
 NOCI problem, not only the lowest. `roots` lists the states to correct, and each receives its own
 generalised Fock operator, projector and amplitude equation. With spin-broken references the NOCI
