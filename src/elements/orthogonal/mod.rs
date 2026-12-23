@@ -22,6 +22,7 @@ pub(crate) use pairs::OrthogonalHamiltonianScratch;
 pub(in crate::elements) use eval::{OrthogonalFock, OrthogonalHamiltonian, OrthogonalOverlap};
 
 // Crate-visible function re-exports.
+pub(crate) use eval::{xw_fock_orthogonal, xw_hamiltonian_orthogonal};
 pub(crate) use pairs::{
     calculate_f_pair_orthogonal, calculate_h_pairs_orthogonal_batched, calculate_s_pair_orthogonal,
 };
