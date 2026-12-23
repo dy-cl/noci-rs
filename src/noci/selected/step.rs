@@ -62,7 +62,7 @@ const DAVIDSONMIN: usize = 4096;
 /// `H`, `S` and `S^2` do not depend on the corrected NOCI state, so these blocks are built once and
 /// bordered as determinants are promoted, rather than rebuilt every SNOCI iteration. The
 /// candidate-current blocks are never stored: the NOCI-PT2 problem needs them only contracted
-/// with the current state, which `build_snoci_couplings` evaluates row by row.
+/// with the current state, as evaluated by `build_snoci_couplings`.
 struct SNOCIBlocks<T: NOCIScalar> {
     /// Selected-selected Hamiltonian `H_{ij}`.
     h_ii: Array2<T>,

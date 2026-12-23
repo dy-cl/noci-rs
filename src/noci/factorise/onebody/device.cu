@@ -4,17 +4,12 @@
 // complex Krylov vectors, adjacent rows carry the real and imaginary parts.
 // Each rank applies whole group pairs. Both directions reuse the same two
 // [S, F] tables, whether stored or regenerated from Wick intermediates.
+// Coupling projections batch the three same-parent vectors with forward S tables.
 
 #include "elements/nonorthogonalwicks/eval/device.cuh"
 #include "elements/orthogonal/eval/device.cuh"
 #include "elements/pairs/device.cuh"
-
-using Index = unsigned long long;
-
-/// One parent-local pair of spin strings and its original vector index.
-struct DeviceFactorEntry {
-    Index spin[2], det;
-};
+#include "noci/factorise/onebody/device.cuh"
 
 /// @brief Read a Krylov scalar from one or two chemistry-scalar planes.
 /// @param values Position of the first plane.
@@ -236,11 +231,63 @@ struct FactorLabels {
     }
 };
 
+/// @brief The overlap is the rank-zero transition density. Use the original Wick contractions
+/// with no external labels and zero screening tolerance. The caller supplies both phases.
+/// @tparam L Fixed order for a single zero-nullity branch, negative for the general kernel.
+/// @tparam Dynamic Whether the rank requires runtime LU workspace.
+/// @param pair Branch counts and start of the ordered pair.
+/// @param combinations Intermediates of every branch combination.
+/// @param slab Original Wick contractions.
+/// @param s Spin, zero for alpha and one for beta.
+/// @param l Total contraction order.
+/// @param rows Contraction row labels.
+/// @param cols Contraction column labels.
+/// @param w Per-thread Wick scratch.
+/// @return Overlap summed over this spin's branches.
+template <int L, bool Dynamic, typename Rows, typename Cols>
+__device__ __forceinline__ T spin_overlap(
+    const DeviceWicksPair &pair, const DeviceWicksCombination *combinations, const T *slab,
+    int s, int l, Rows rows, Cols cols, WickScratch w
+) {
+    // The runtime determinant needs row and column labels but no cofactors. Each
+    // unused cofactor entry has room for both integer labels of a contraction.
+    if constexpr (Dynamic) {
+        w.rows[s] = w.cof[s].reinterpret<int>();
+        w.cols[s] = {w.rows[s].base + 1, w.rows[s].stride};
+        for (int i = 0; i < l; ++i) {
+            w.rows[s][i] = rows[i];
+            w.cols[s][i] = cols[i];
+        }
+    }
+
+    Index branches = s == 0 ? pair.na : pair.nb;
+    Index step = s == 0 ? pair.nb : 1;
+    T sum = 0.0;
+    for (Index k = 0; k < branches; ++k) {
+        const auto &spin = combinations[pair.start + k * step].spin[s];
+        if (spin.m > l) continue;
+        DeviceRdmFundamental f{{spin.x[0], spin.x[1]}, {spin.y[0], spin.y[1]}, spin.nmo};
+        if constexpr (L > 0) {
+            // A specialised rank pair has just one branch, with m = 0.
+            return xw_rdmk_same_m0_const<L>(spin, f, slab, rows, cols, 0, 0, 0.0);
+        } else if constexpr (Dynamic) {
+            sum += spin.m == 0 ? xw_rdmk_same_m0_gen(spin, f, slab, s, l, 0, 0, w, 0.0)
+                               : xw_rdmk_same_gen(spin, f, slab, s, l, 0, 0, w, 0.0);
+        } else if (l == 0) {
+            sum += spin.pref;
+        } else {
+            sum += dispatch_rdm_ranks<1>(l, spin, f, slab, rows, cols, 0, 0, 0.0);
+        }
+    }
+    return sum;
+}
+
 /// Evaluate one pair of the host's same-rank packets. Fixed ranks with one `m = 0`
 /// branch can call the specialised Wick evaluator without the dynamic LU workspace.
 /// @tparam RX Bra excitation rank, or -1 for the general evaluator.
 /// @tparam RW Ket excitation rank, or -1 for the general evaluator.
-template <int RX, int RW>
+/// @tparam OverlapOnly Whether to omit the Fock action.
+template <int RX, int RW, bool OverlapOnly>
 __device__ __forceinline__ void cached_spin_factor(
     const DeviceWicksPair &pair, const DeviceWicksCombination *combinations, const T *slab,
     const FactorStringView &bra, const FactorStringView &ket, int s, const WickScratch &w,
@@ -258,8 +305,13 @@ __device__ __forceinline__ void cached_spin_factor(
     int l = RX >= 0 ? RX + RW : bra.rank + ket.rank;
     if constexpr (RX < 0) {
         if (bra.rank > MAXEXCIT || ket.rank > MAXEXCIT) {
-            xw_spin_factor_prepared<false>(pair, combinations, slab, s, l, rows, cols, w, phase,
-                                           overlap, fock);
+            if constexpr (OverlapOnly) {
+                *overlap = phase * spin_overlap<-1, true>(
+                    pair, combinations, slab, s, l, rows, cols, w);
+            } else {
+                xw_spin_factor_prepared<false>(pair, combinations, slab, s, l, rows, cols, w,
+                                               phase, overlap, fock);
+            }
             return;
         }
     }
@@ -275,7 +327,10 @@ __device__ __forceinline__ void cached_spin_factor(
 
     // For one `m = 0` branch, restore the excitation phases after the same
     // fixed-order contraction. Other branches retain the full distribution sum.
-    if constexpr (RX >= 0) {
+    if constexpr (OverlapOnly) {
+        *overlap = phase * spin_overlap<RX + RW, false>(
+            pair, combinations, slab, s, l, fixed_rows, fixed_cols, w);
+    } else if constexpr (RX >= 0) {
         xw_onebody_m0_const<RX + RW>(first, slab, fixed_rows, fixed_cols, overlap, fock);
         *overlap = phase * (*overlap);
         *fock = phase * (*fock);
@@ -285,7 +340,7 @@ __device__ __forceinline__ void cached_spin_factor(
     }
 }
 
-/// @brief Same-spin overlap and generalised-Fock factor table of one transient parent pair, the
+/// @brief Same-spin overlap and optional generalised-Fock table of one transient parent pair, the
 /// counterpart of `build_spin_one_body_factors` for all target spin strings.
 /// `S_{ts}` and `F_{ts}` between target string `t` and source string `s`, summed over the
 /// near-zero branches and carrying both excitation phases, row-major `[t, S/F, s]`. The Wick
@@ -294,6 +349,7 @@ __device__ __forceinline__ void cached_spin_factor(
 /// Threads take table entries in a fixed stride of the grid, each with its own scratch slice.
 /// @tparam RX Bra excitation rank, or -1 for the general evaluator.
 /// @tparam RW Ket excitation rank, or -1 for the general evaluator.
+/// @tparam OverlapOnly Whether to write only the row-major overlap table `[t, s]`.
 ///
 /// @param pairs Location of each ordered reference pair's combinations.
 /// @param combinations Wick intermediates of every combination.
@@ -310,8 +366,8 @@ __device__ __forceinline__ void cached_spin_factor(
 /// @param stride Number of source spin strings across all groups.
 /// @param scratch Wick scratch of every thread of the grid.
 /// @param lmax Largest contraction order of the table.
-/// @param factors Overlap and generalised-Fock rows of the factor table.
-template <int RX, int RW>
+/// @param factors Overlap and optional generalised-Fock rows of the factor table.
+template <int RX, int RW, bool OverlapOnly>
 __device__ __forceinline__ void build_spin_one_body_factors_device(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
@@ -349,18 +405,21 @@ __device__ __forceinline__ void build_spin_one_body_factors_device(
         const auto &bra = target_left ? target : source;
         const auto &ket = target_left ? source : target;
         T overlap, fock;
-        cached_spin_factor<RX, RW>(pairs[pair], combinations, slab, bra, ket, s, w, &overlap, &fock);
+        cached_spin_factor<RX, RW, OverlapOnly>(
+            pairs[pair], combinations, slab, bra, ket, s, w, &overlap, &fock);
 
         // Restore the target bra before applying the shift, as on the host.
-        Index index = 2 * stride * targets[row].column + sources[column].column;
+        Index index = (OverlapOnly ? 1 : 2) * stride * targets[row].column + sources[column].column;
         factors[index] = target_left ? overlap : conjugate(overlap);
-        factors[index + stride] = target_left ? fock : conjugate(fock);
+        if constexpr (!OverlapOnly) {
+            factors[index + stride] = target_left ? fock : conjugate(fock);
+        }
     }
 }
 
 // Give each fixed pair a C entry point so the driver can launch one rank group
 // without reserving registers for the other orders or the general evaluator.
-#define FACTORROWS(NAME, RX, RW)                                                                  \
+#define FACTORROWS(NAME, RX, RW, OVERLAP)                                                         \
     extern "C" __global__ void NAME(                                                              \
         const DeviceWicksPair *pairs, const DeviceWicksCombination *combinations, const T *slab,  \
         Index pair, int target_left, int s, const FactorString *targets,                          \
@@ -368,13 +427,16 @@ __device__ __forceinline__ void build_spin_one_body_factors_device(
         const uchar2 *source_orbitals, Index nsource, Index stride, T *scratch, Index lmax,       \
         T *factors                                                                                \
     ) {                                                                                           \
-        build_spin_one_body_factors_device<RX, RW>(                                               \
+        build_spin_one_body_factors_device<RX, RW, OVERLAP>(                                      \
             pairs, combinations, slab, pair, target_left, s, targets, target_orbitals, ntarget,   \
             sources, source_orbitals, nsource, stride, scratch, lmax, factors);                   \
     }
 
-FACTORROWS(build_spin_one_body_factor_rows, -1, -1)
-#define SPINRANKS(RX, RW) FACTORROWS(build_spin_one_body_factor_rows_##RX##_##RW, RX, RW)
+FACTORROWS(build_spin_one_body_factor_rows, -1, -1, false)
+FACTORROWS(build_spin_overlap_factor_rows, -1, -1, true)
+#define SPINRANKS(RX, RW)                                                                        \
+    FACTORROWS(build_spin_one_body_factor_rows_##RX##_##RW, RX, RW, false)                       \
+    FACTORROWS(build_spin_overlap_factor_rows_##RX##_##RW, RX, RW, true)
 #include "spin_ranks.cuh"
 #undef SPINRANKS
 #undef FACTORROWS

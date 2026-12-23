@@ -379,11 +379,6 @@ At each iteration it:
 6. adds the candidates with $s_{xI}^{(k)} > \sigma$, at most `max_add` per iteration, to form
    $\mathcal V_N^{(k+1)}$, where $\sigma$ is `sigma`.
 
-For the couplings in step 3, MPI ranks divide the candidate rows between them.
-Each rank contracts its rows of $H$, $S$ and $F$ against the full variational
-coefficient vector on the CPU or GPU. The ranks gather the three products in
-candidate order before projection. The candidate pool and selection rule are unchanged.
-
 The iteration stops when $|E_\text{PT2}^{(k)}|$ falls below `tol`, when no candidate passes
 $\sigma$, or after `max_iter` iterations or once the space reaches `max_dim` determinants. A
 calculation limited to one iteration is a plain NOCI-PT2 calculation.
@@ -396,6 +391,42 @@ $\langle S^2\rangle = \sum_{wx} c_w^* c_x \langle{}^w\Psi|\hat S^2|{}^x\Psi\rang
 of different spin cross, listing both follows each surface through the crossing.
 
 NOCI-PT2 and SNOCI support holomorphic SCF states.
+
+### Two-body couplings
+
+In step 3 each MPI rank needs $Hc$, $Sc$ and $Fc$ on its candidate rows and
+$Fc$ on the selected rows. Let $P$ denote an orthonormal source frame spanning
+the full orbital space. Insert its complete determinant identity between the
+target bra in frame $Q$ and the operator $\hat O$,
+
+$$
+\sum_{I\in\mathcal V_P} \langle {}^Q\Psi_J|\hat O|{}^P\Psi_I\rangle c_I
+=
+\sum_K \langle {}^Q\Psi_J|{}^P\Psi_K\rangle
+\underbrace{\sum_{I\in\mathcal V_P}
+\langle {}^P\Psi_K|\hat O|{}^P\Psi_I\rangle c_I}_{W^P_K}.
+$$
+
+For $\hat O=\hat H$ the Slater–Condon rules restrict $K$ to the selected
+determinants and all their single and double substitutions in $P$. This also
+covers $\hat I$ and $\hat F$. Restricting $K$ to the selected determinants
+alone would drop terms, since a substitution in $P$ can overlap a bra in $Q$.
+
+Index $W^P$ by its two spin strings. With $A^{QP}$ and $B^{QP}$ the respective
+$\alpha$ and $\beta$ overlap matrices, the contribution is
+$A^{QP} W^P (B^{QP})^T$. The transpose is ordinary because the target bra
+already enters both overlaps. For $P=Q$ the contribution is simply $W^P$.
+
+The host constructs all three sparse actions once per root on each rank.
+CPU and GPU use the same groups of spin strings, generate Wick overlap
+factors for each block and contract them with BLAS or cuBLAS. Only the
+output rows are partitioned. MPI gathers the products in candidate order
+before projection. No persistent factor tables are required.
+
+Direct row contractions remain available when there are fewer cross-frame
+determinant pairs than spin-string pairs, when the complete source action
+cannot be formed, or when Wick evaluation is disabled or being checked.
+The candidate pool, amplitude equation and selection rule are unchanged.
 
 ### Ground-state diagonalisation
 

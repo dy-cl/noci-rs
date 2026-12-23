@@ -18,4 +18,5 @@ pub(crate) use overlap::OrthogonalOverlap;
 // Crate-visible function re-exports.
 pub(crate) use batch::xw_orthogonal_batched;
 pub(crate) use fock::xw_fock_orthogonal;
+pub(crate) use hamiltonian::xw_hamiltonian_orthogonal;
 pub(crate) use overlap::xw_overlap_orthogonal;

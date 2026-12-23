@@ -2,7 +2,7 @@
 //! Spin-factorised one-body NOCI operator contractions.
 
 #[cfg(feature = "gpu")]
-mod device;
+pub(super) mod device;
 mod generators;
 mod groups;
 mod memory;
@@ -10,6 +10,12 @@ mod memory;
 // Crate-visible type re-exports.
 #[cfg(feature = "gpu")]
 pub(crate) use device::{DeviceOneBodyFactorisation, DeviceOneBodyScratch};
+
+// Restricted type re-exports.
+pub(super) use groups::OneBodyLayout;
+
+// Restricted function re-exports.
+pub(super) use groups::group_spin_strings;
 
 // Standard library imports.
 use std::any::TypeId;
@@ -42,7 +48,6 @@ use crate::mpiutils::unanimous;
 
 // Parent/sibling imports.
 use self::generators::GeneratorContractions;
-use self::groups::OneBodyLayout;
 use self::memory::OneBodyMemory;
 use super::contracted::{ContractedPair, DOTCHUNK, contractible};
 use super::storage::{OneBodyFactorStorage, OneBodyStoragePlan};
@@ -132,7 +137,7 @@ pub(crate) struct OneBodyScratch<T: NOCIScalar, R: NOCIScalar> {
 
 /// Dense one-body contraction order for one parent pair.
 #[derive(Clone, Copy)]
-enum OneBodyContraction {
+pub(super) enum OneBodyContraction {
     /// Contract `\alpha` first to give `\Theta_{\bar a,b}` and `\Theta^F_{\bar a,b}`.
     AFirst,
     /// Contract `\beta` first to give `\Xi_{a,\bar b}` and `\Xi^F_{a,\bar b}`.
@@ -845,7 +850,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             &directions[..1 + usize::from(layout.paired)]
         {
             let c = &mut scratch.coefficients[..parts * i * j];
-            pack_coefficients(p, spin, x, i, c);
+            pack_coefficients(p, spin, x, i, true, c);
             let u = &mut scratch.product[..parts * 2 * k * j];
             contract_spin(c, left, i, u, false);
 
@@ -921,14 +926,16 @@ impl OneBodyLayout {
 /// - `alpha`: Whether `\alpha` is the first spin.
 /// - `x`: Coefficients in determinant order.
 /// - `s1`: Number of first-spin strings.
+/// - `reverse`: Conjugate the coefficients for a reversed first factor table.
 /// - `c`: Zero-padded coefficient matrix.
 /// # Returns
 /// - `()`: Sums repeated occupations into the same coefficient.
-fn pack_coefficients<T: NOCIScalar, R: NOCIScalar>(
+pub(super) fn pack_coefficients<T: NOCIScalar, R: NOCIScalar>(
     source: &ParentSpinSpace,
     alpha: bool,
     x: &[R],
     s1: usize,
+    reverse: bool,
     c: &mut [T],
 ) {
     let parts = R::LANES / T::LANES;
@@ -938,7 +945,7 @@ fn pack_coefficients<T: NOCIScalar, R: NOCIScalar>(
         &source.entries_by_a
     };
 
-    // The first table is in the reverse orientation. For complex orbitals use
+    // When the first table is in the reverse orientation, use
     // `[(C^T)^* A^{PQ}]^* = C^T (A^{QP})^T`. Real factors act on each plane separately.
     c.par_chunks_mut(parts * s1)
         .zip(columns)
@@ -948,7 +955,8 @@ fn pack_coefficients<T: NOCIScalar, R: NOCIScalar>(
                 let e = source.entries[i];
                 let j = if alpha { e.a } else { e.b };
                 let value = x[e.det];
-                row[j] += T::from_complex(Complex64::new(value.re(), value.im())).conj();
+                let z = T::from_complex(Complex64::new(value.re(), value.im()));
+                row[j] += if reverse { z.conj() } else { z };
                 if parts == 2 {
                     row[s1 + j] += T::from_real(value.im());
                 }
@@ -967,7 +975,7 @@ fn pack_coefficients<T: NOCIScalar, R: NOCIScalar>(
 /// - `()`: Writes disjoint tiles of `Y` using the existing Rayon pool.
 /// # Panics
 /// - If the contracted dimension is zero or the output has the wrong shape.
-fn contract_spin<T: NOCIScalar>(
+pub(super) fn contract_spin<T: NOCIScalar>(
     c: &[T],
     a: &[T],
     k: usize,
@@ -1092,7 +1100,7 @@ fn transform_intermediate<T: NOCIScalar, R: NOCIScalar>(
 /// - `y`: Accumulator in the Krylov scalar.
 /// # Returns
 /// - `()`: Adds every retained target once, discarding the padding.
-fn unpack_coefficients<T: NOCIScalar, R: NOCIScalar + From<T>>(
+pub(super) fn unpack_coefficients<T: NOCIScalar, R: NOCIScalar + From<T>>(
     target: &ParentSpinSpace,
     alpha: bool,
     t2: usize,

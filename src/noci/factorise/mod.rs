@@ -5,12 +5,16 @@ mod contracted;
 mod onebody;
 mod overlap;
 mod storage;
+mod twobody;
 
 // Crate-visible type re-exports.
 #[cfg(feature = "gpu")]
 pub(crate) use onebody::{DeviceOneBodyFactorisation, DeviceOneBodyScratch};
 pub(crate) use onebody::{OneBodyFactorisation, OneBodyScratch};
 pub(crate) use overlap::{AuxiliaryOverlapScratch, OverlapFactors, OverlapScratch};
+
+// Restricted function re-exports.
+pub(super) use twobody::factorised_couplings;
 
 // Crate-root imports.
 use crate::NOCIScalar;

@@ -596,7 +596,7 @@ impl OneBodyMemory {
         let bound = i32::MAX as usize / (2 * planes);
         let cells = local.clamp(1024 * 1024, bound as u128) as usize;
         world.all_reduce_into(&cells, &mut limit, SystemOperation::max());
-        group_spin_strings(spin, blocks, limit)
+        OneBodyLayout::pair(group_spin_strings(spin, blocks, limit))
     }
 
     /// Check the two product buffers and the optional persistent factor tables.
