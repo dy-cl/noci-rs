@@ -224,21 +224,30 @@ fn empty_state<T: NOCIScalar>(
 /// Print the start of a SNOCI iteration block.
 /// # Arguments:
 /// - `it`: SNOCI iteration index.
-/// - `n_current`: Number of determinants in the current selected space.
-/// - `npoolpre`: Candidate-pool size before projected-norm filter.
-/// - `npoolpost`: Candidate-pool size after projected-norm filter.
 /// # Returns:
 /// - `()`: Prints the SNOCI iteration block header to standard output.
-fn print_snoci_iteration_start(
-    it: usize,
-    n_current: usize,
-    npoolpre: usize,
-    npoolpost: usize,
-) {
+fn print_snoci_iteration_start(it: usize) {
+    if it > 0 {
+        println!("{}", "=".repeat(100));
+    }
     println!("SNOCI iteration: {}", it);
+}
+
+/// Report the determinant counts once the candidate pool is ready.
+/// # Arguments:
+/// - `n_current`: Number of selected determinants.
+/// - `n_candidates`: Number of candidates before MPI row partitioning.
+/// # Returns:
+/// - `()`: Prints the current and candidate space sizes.
+fn print_snoci_space_sizes(
+    n_current: usize,
+    n_candidates: usize,
+) {
+    println!();
     println!("  NCurr:     {}", n_current);
-    println!("  NCand (R): {}", npoolpre);
-    println!("  NCand:     {}", npoolpost);
+    println!("  NCand (R): {}", n_candidates);
+    println!("  NCand:     {}", n_candidates);
+    println!();
 }
 
 /// Print the status message for building the cached shifted Fock matrix.
@@ -374,6 +383,7 @@ fn solve_pt2_state<T, R, C>(
     let root = iteration.roots[slot];
     let it = iteration.history.sizes.len() - 1;
     let (world, previous) = run;
+    let report = world.rank() == 0;
 
     // `\langle S^2\rangle = c^\dagger \langle i|S^2|j\rangle c / c^\dagger S c` identifies the spin of the
     // corrected state in the printed results.
@@ -382,11 +392,15 @@ fn solve_pt2_state<T, R, C>(
     let s_c = coeffs_conj.dot(&blocks.s_ii.dot(coeffs));
     let s2 = scalar_real(ss_c) / scalar_real(s_c);
 
-    if world.rank() == 0 {
+    if report {
         println!();
         println!("  NOCI state:         {}", root);
         println!("  E:                  {:.12}", e_noci);
         println!("  <S^2>:              {:.12}", s2);
+        println!();
+        println!("  NOCI-PT2 preparation");
+        println!("  {}", "-".repeat(98));
+        println!("  Building NOCI density matrices...");
     }
 
     // Form multireference NOCI density and generalised AO Focks.
@@ -398,6 +412,10 @@ fn solve_pt2_state<T, R, C>(
 
         noci_density(&data, selected_space, coeffs)
     };
+
+    if report {
+        println!("  Building generalised Fock matrices...");
+    }
     let mut focks = time_call!(crate::timers::selected::add_build_generalised_fock, {
         fock(&post.ao.h, &post.ao.eri_coul, &da, &db)
     });
@@ -416,6 +434,9 @@ fn solve_pt2_state<T, R, C>(
     if input.wicks.enabled
         && let Some(ws) = wicks.as_deref_mut()
     {
+        if report {
+            println!("  Updating Wick intermediates...");
+        }
         update_wicks_fock(&fa, &fb, &post.space.parents, &post.ao.s, post.tol, ws);
     }
 
@@ -429,6 +450,9 @@ fn solve_pt2_state<T, R, C>(
     );
 
     let fock = FockData::new(&fock_mocache, &fa, &fb);
+    if report {
+        println!("  Computing candidate couplings...");
+    }
     let (mut projection, mut v_omega) = build_snoci_couplings(
         &data,
         &fock,
@@ -477,7 +501,15 @@ fn solve_pt2_state<T, R, C>(
 
     // Without a stored operator, products go through the spin factorisation whenever every
     // parent pair can be served, with or without Wick intermediates.
-    let one_body = if matches!(opts.full_m, SNOCIStorage::None) {
+    let factorise = matches!(opts.full_m, SNOCIStorage::None);
+    if report {
+        if factorise {
+            println!("  Constructing factorised one-body operator...");
+        }
+        println!();
+    }
+
+    let one_body = if factorise {
         let cache = input.wicks.cachedir.as_deref().unwrap_or(".");
         #[cfg(feature = "gpu")]
         let operator_data = NOCIData {
@@ -497,7 +529,7 @@ fn solve_pt2_state<T, R, C>(
         None
     };
 
-    if world.rank() == 0 {
+    if report {
         print_candidate_m_storage::<T>(op.candidates.len());
         print_factor_table_storage(&operator_data, &fock, one_body.as_ref());
     }
@@ -508,10 +540,10 @@ fn solve_pt2_state<T, R, C>(
         spaces.device = None;
     }
 
-    let mut m = if matches!(opts.full_m, SNOCIStorage::None) {
+    let mut m = if factorise {
         None
     } else {
-        if world.rank() == 0 {
+        if report {
             print_build_candidate_m::<T>(op.candidates.len());
         }
         let path = matches!(opts.full_m, SNOCIStorage::Disk).then(|| {
@@ -566,7 +598,7 @@ fn solve_pt2_state<T, R, C>(
             .iter()
             .any(|f| !f.orthogonal_slater_condon)
         {
-            if world.rank() == 0 {
+            if report {
                 eprintln!("fock-scaled requires orthonormal orbitals within each parent");
             }
             world.abort(1);
@@ -632,7 +664,7 @@ fn solve_pt2_state<T, R, C>(
             ),
         };
         let g = &opts.gmres;
-        let print = if world.rank() == 0 {
+        let print = if report {
             GMRESPrint::Hylleraas
         } else {
             GMRESPrint::Silent
@@ -898,6 +930,7 @@ where
 {
     time_call!(crate::timers::selected::add_snoci_step, {
         let opts = input.snoci.as_ref().unwrap();
+        let report = world.rank() == 0;
 
         let initial_indices = (0..current_space.len()).map(NOCIIndex).collect::<Vec<_>>();
         let mut space = current_space.subset(&initial_indices);
@@ -907,15 +940,25 @@ where
 
         // The candidate pool and the state-independent selected-space blocks are built once and
         // extended as determinants are promoted.
+        if report {
+            if input.write.read_restart.is_none() {
+                print_snoci_iteration_start(0);
+            }
+            println!("\n  Building candidate pool...");
+        }
         let mut pool = CandidatePool::new(&mut space, &selected_space, input);
         let mut history = Restart::read(input, &mut space, &mut selected_space, &mut pool)
             .unwrap_or_else(|err| panic!("Could not read SNOCI restart: {err}"));
         let start = history.sizes.len() - 1;
-        if history.roots.is_some() && world.rank() == 0 {
-            println!(
-                "Resuming SNOCI iteration {start} from {}",
-                input.write.read_restart.as_deref().unwrap()
-            );
+        if report {
+            if let Some(path) = &input.write.read_restart {
+                if history.roots.is_some() {
+                    println!("Resuming SNOCI iteration {start} from {path}");
+                }
+                print_snoci_iteration_start(start);
+            }
+            print_snoci_space_sizes(selected_space.len(), pool.candidates.len());
+            println!("  Building selected-space matrices...");
         }
 
         #[cfg(feature = "gpu")]
@@ -956,6 +999,9 @@ where
         };
 
         for it in start..opts.max_iter {
+            if report {
+                println!("  Solving NOCI generalised eigenvalue problem...");
+            }
             let (mut evals, mut evecs) = snoci_evp(
                 &blocks,
                 opts,
@@ -1063,18 +1109,11 @@ where
             let hcurrent = blocks.h_ii.clone();
             let scurrent = blocks.s_ii.clone();
 
-            let npoolpre = pool.candidates.len();
-            let npoolpost = pool.candidates.len();
             if pool.candidates.is_empty() {
                 return empty_state(ecurrent, coeffs, hcurrent, scurrent);
             }
 
-            if it > 0 && world.rank() == 0 {
-                println!("{}", "=".repeat(100));
-            }
-
-            if world.rank() == 0 {
-                print_snoci_iteration_start(it, selected_space.len(), npoolpre, npoolpost);
+            if report {
                 for (slot, (root, overlap)) in roots.iter().zip(&similarity).enumerate() {
                     println!(
                         "  Followed state {}:   NOCI state {}, overlap {:.6}",
@@ -1170,7 +1209,7 @@ where
                     pt2,
                     guess,
                 };
-                if world.rank() == 0 {
+                if report {
                     print_snoci_iteration_result(
                         it,
                         selected_space.len(),
@@ -1210,7 +1249,7 @@ where
                 guess,
             };
 
-            if world.rank() == 0 {
+            if report {
                 print_snoci_iteration_result(
                     it,
                     selected_space.len(),
@@ -1220,7 +1259,7 @@ where
             }
 
             if state.selected.is_empty() {
-                if world.rank() == 0 {
+                if report {
                     println!(
                         "SNOCI stopped at iteration {}: no candidates satisfied the selection threshold ({}).",
                         it, opts.sigma
@@ -1236,7 +1275,7 @@ where
                 .expect("At least one NOCI-PT2 shift must be evaluated.");
 
             if main_pt2.ept2.abs() < opts.tol {
-                if world.rank() == 0 {
+                if report {
                     println!(
                         "SNOCI stopped at iteration {}: |EPT2|: {:.12} fell below tolerance {:.12}.",
                         it,
@@ -1248,10 +1287,19 @@ where
             }
 
             // Promote the selected candidates, regenerate the pool and extend the blocks.
+            let report_next = report && it + 1 < opts.max_iter;
+            if report_next {
+                print_snoci_iteration_start(it + 1);
+                println!("\n  Updating candidate pool...");
+            }
             selected_space.extend(state.selected.iter().copied());
             history.sizes.push(selected_space.len());
             pool.update(&mut space, &state.selected, input);
 
+            if report_next {
+                print_snoci_space_sizes(selected_space.len(), pool.candidates.len());
+                println!("  Extending selected-space matrices...");
+            }
             let wview = wicks.as_ref().map(|ws| ws.view());
             let data =
                 NOCIData::new(post.ao, &space, input, post.tol, wview).withmocache(post.mocache);
@@ -1265,7 +1313,7 @@ where
             final_state = Some(state);
         }
 
-        if world.rank() == 0 {
+        if report {
             println!(
                 "SNOCI stopped: Maximum iteration was reached ({}).",
                 opts.max_iter
