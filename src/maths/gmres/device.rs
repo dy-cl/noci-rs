@@ -237,8 +237,7 @@ impl<R: NOCIScalar> RestartSpace<R> for DeviceKrylov<R> {
             let size = tile.min(q.n - start);
             self.blas.gemm(
                 (false, false),
-                (k, size, m),
-                (m, q.n, tile),
+                ((k, size, m), (m, q.n, tile)),
                 (&p, &q.q.slice(start..)),
                 (R::from_real(1.), R::from_real(0.)),
                 (1, [0; 3]),

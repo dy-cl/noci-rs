@@ -387,19 +387,30 @@ impl<T: NOCIScalar> ContractedPair<T> {
         // beta single in string order, so every sum runs in the same order on every call.
         let mut column = Vec::new();
         let mut row = Vec::new();
-        let mut grouped: Vec<Vec<(usize, R)>> = vec![Vec::new(); source.bslots.len()];
+        let mut singles = Vec::new();
         for &(a, b, value) in sources {
             match (source.aslots[a].rank, source.bslots[b].rank) {
                 (_, 0) => column.push((a, value)),
                 (0, _) => row.push((b, value)),
-                (1, 1) => grouped[b].push((a, value)),
+                (1, 1) => singles.push((b, a, value)),
                 _ => {}
             }
         }
-        let grouped = grouped
-            .into_iter()
-            .enumerate()
-            .filter(|(_, entries)| !entries.is_empty())
+
+        // Keep only occupied columns of the single-single block, as on the GPU.
+        // Stable sorting preserves the source order within each column.
+        singles.sort_by_key(|&(b, _, _)| b);
+        let grouped = singles
+            .chunk_by(|x, y| x.0 == y.0)
+            .map(|entries| {
+                (
+                    entries[0].0,
+                    entries
+                        .iter()
+                        .map(|&(_, a, value)| (a, value))
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect::<Vec<_>>();
         let ncol = grouped.len();
 

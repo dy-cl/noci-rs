@@ -18,6 +18,20 @@ use crate::elements::{DetPair, NOCIData};
 // Parent/sibling imports.
 use super::SpinTransition;
 
+/// Lower the alpha and beta orbitals `\tilde C = \mathbf S C` once per parent.
+/// # Arguments:
+/// - `data`: Shared NOCI matrix-element data.
+/// # Returns
+/// - `Vec<[Array2<T>; 2]>`: Alpha and beta orbitals in parent order.
+fn lowered_orbitals<T: NOCIScalar>(data: &NOCIData<'_, T>) -> Vec<[Array2<T>; 2]> {
+    let s = data.ao.s.mapv(<T as From<f64>>::from);
+    data.space
+        .parents()
+        .iter()
+        .map(|parent| [s.dot(&*parent.ca), s.dot(&*parent.cb)])
+        .collect()
+}
+
 /// Calculate the alpha and beta density matrices of a multireference NOCI state,
 /// `D^\alpha = \mathbf S^{-1} \big(\sum_{ij} c_i^* c_j \tilde\Gamma^\alpha_{ij} S^\beta_{ij}\big)
 /// \mathbf S^{-1}` and likewise `D^\beta` with `S^\alpha_{ij} \tilde\Gamma^\beta_{ij}`, raising the
@@ -34,11 +48,14 @@ pub(crate) fn noci_density<T: NOCIScalar>(
     states: &[NOCIIndex],
     c: &Array1<T>,
 ) -> (Array2<T>, Array2<T>) {
+    // Reuse the same lowered orbitals for every same-parent transition.
+    let lowered = lowered_orbitals(data);
+
     // On the GPU when it holds the Wick intermediates, falling back to the host if it fails.
     #[cfg(feature = "gpu")]
     if data.device.is_some() {
-        match device::noci_density_device(data, states, c) {
-            Ok(density) => return density,
+        match device::noci_density_device(data, states, c, &lowered) {
+            Ok((da, db)) => return raise_density(data, &da, &db),
             Err(e) => println!("  GPU NOCI density failed ({e}); using the host."),
         }
     }
@@ -59,7 +76,7 @@ pub(crate) fn noci_density<T: NOCIScalar>(
 
             for (j, &ket) in states.iter().enumerate() {
                 let pair = DetPair::from_space(data.space, states[i], ket);
-                let t = SpinTransition::new(data, pair, &requests, scratch, false);
+                let t = SpinTransition::new(data, &lowered, pair, &requests, scratch, false);
                 let cij = c[i].conj() * c[j];
 
                 if let Some(ga) = &t.gamma.0 {
@@ -87,10 +104,25 @@ pub(crate) fn noci_density<T: NOCIScalar>(
             },
         );
 
+    raise_density(data, &da, &db)
+}
+
+/// Raise the two covariant densities returned by either evaluator.
+/// # Arguments:
+/// - `data`: Shared NOCI matrix-element data.
+/// - `da`: Covariant alpha density.
+/// - `db`: Covariant beta density.
+/// # Returns
+/// - `(Array2<T>, Array2<T>)`: Alpha and beta densities with both indices raised.
+fn raise_density<T: NOCIScalar>(
+    data: &NOCIData<'_, T>,
+    da: &Array2<T>,
+    db: &Array2<T>,
+) -> (Array2<T>, Array2<T>) {
     // `\mathbf S^{-1} = X X` from the symmetric orthogonaliser `X = \mathbf S^{-1/2}`.
     let sinv = data.ao.x.dot(&data.ao.x).mapv(<T as From<f64>>::from);
 
-    (sinv.dot(&da).dot(&sinv), sinv.dot(&db).dot(&sinv))
+    (sinv.dot(da).dot(&sinv), sinv.dot(db).dot(&sinv))
 }
 
 /// Build the spin-squared matrix `\langle l|S^2|r\rangle` between two determinant lists, from which
@@ -123,6 +155,8 @@ pub(crate) fn build_noci_spin_square<T: NOCIScalar>(
     // `\mathbf S^{-1} = X X` raises the covariant densities.
     let sinv = data.ao.x.dot(&data.ao.x).mapv(<T as From<f64>>::from);
 
+    let lowered = lowered_orbitals(data);
+
     // Each row `l` of `\langle l|S^2|r\rangle` is evaluated independently.
     let rows: Vec<Vec<T>> = left
         .par_iter()
@@ -134,7 +168,7 @@ pub(crate) fn build_noci_spin_square<T: NOCIScalar>(
                 .iter()
                 .map(|&ket| {
                     let pair = DetPair::from_space(data.space, bra, ket);
-                    let t = SpinTransition::new(data, pair, &requests, scratch, true);
+                    let t = SpinTransition::new(data, &lowered, pair, &requests, scratch, true);
                     let (sa, sb) = t.s;
 
                     // `S_z(S_z + 1) S^\alpha S^\beta + S^\alpha \mathrm{Tr}\,G^\beta

@@ -21,7 +21,7 @@ use ndarray::s;
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::gpu::{Blas, Device, Fatbins, fatbins, threads};
+use crate::gpu::{Blas, Device, Fatbins, WARP, fatbins, threads};
 use crate::hash::FastMap;
 
 // Parent/sibling imports.
@@ -210,12 +210,12 @@ impl DeviceContractedKernels {
             prepare: module.load_function("prepare_contraction_point")?,
             expand: module.load_function("expand_occupied_doubles")?,
             pack: module.load_function("pack_occupied_doubles")?,
-            traced: module.load_function("contraction_traced")?,
-            lowered: module.load_function("contraction_lowered")?,
-            raise: module.load_function("contraction_raise")?,
+            traced: module.load_function("traced")?,
+            lowered: module.load_function("contracted")?,
+            raise: module.load_function("raise_amplitudes")?,
             virtuals: module.load_function("contraction_virtual")?,
-            doubles: module.load_function("contraction_doubles")?,
-            weighted: module.load_function("weighted_string_amplitudes")?,
+            doubles: module.load_function("raise_doubles")?,
+            weighted: module.load_function("weighted")?,
             singles: module.load_function("read_single_rows")?,
             targets: module.load_function("apply_contracted_targets")?,
         })
@@ -893,8 +893,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                 {
                     kernels.blas.gemm(
                         (true, false),
-                        (na, nb, n),
-                        (na, nb, nb),
+                        ((na, nb, n), (na, nb, nb)),
                         (left, right),
                         (one, beta),
                         (count, [n * na, n * nb, na * nb]),
@@ -985,8 +984,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
             // first product. All transposes are ordinary, including for complex `G`.
             kernels.blas.gemm(
                 (true, false),
-                (o, cols, o),
-                (o, cols, cols),
+                ((o, cols, o), (o, cols, cols)),
                 (&w.data, &*c),
                 scalars,
                 (count, [point, 0, width]),
@@ -994,8 +992,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
             );
             kernels.blas.gemm(
                 (false, false),
-                (cols, o, o),
-                (o, o, o),
+                ((cols, o, o), (o, o, o)),
                 (&*work, &w.data),
                 scalars,
                 (count, [width, point, width]),
@@ -1006,8 +1003,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
             // `-W_{ij}^{ab} + W_{ji}^{ab}` by antisymmetry.
             kernels.blas.gemm(
                 (true, false),
-                (o, cols, o),
-                (o, cols, cols),
+                ((o, cols, o), (o, cols, cols)),
                 (&bar_f_oo, &*c),
                 scalars,
                 (count, [point, width, width]),
@@ -1083,8 +1079,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
             }
             blas.gemm(
                 (true, false),
-                (o, nb * v, o),
-                (o, nb * v, nb * v),
+                ((o, nb * v, o), (o, nb * v, nb * v)),
                 (&w.data, input),
                 scalars,
                 (count, [point, stride, len]),
@@ -1119,13 +1114,12 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                     .arg(&w.zy)
                     .arg(&mut w.c1_prime)
                     .arg(&mut w.bar_c0)
-                    .launch(grid(32 * nb, count))?;
+                    .launch(grid(WARP as usize * nb, count))?;
             }
             // Virtual contraction and the barred one-body action on singles.
             blas.gemm(
                 (false, true),
-                (o * nb, v, v),
-                (v, v, v),
+                ((o * nb, v, v), (v, v, v)),
                 (&w.c1_prime, &q),
                 scalars,
                 (count, [len, point, len]),
@@ -1144,12 +1138,11 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                         .arg(&w.zy)
                         .arg(&mut w.bar_c1)
                         .arg(&mut w.bar_sigma0)
-                        .launch(grid(32 * nb, count))?;
+                        .launch(grid(WARP as usize * nb, count))?;
                 }
                 blas.gemm(
                     (false, true),
-                    (o * nb, v, v),
-                    (v, v, v),
+                    ((o * nb, v, v), (v, v, v)),
                     (&w.bar_c1, &f_vv),
                     scalars,
                     (count, [len, point, len]),
@@ -1157,8 +1150,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                 );
                 blas.gemm(
                     (true, false),
-                    (o, nb * v, o),
-                    (o, nb * v, nb * v),
+                    ((o, nb * v, o), (o, nb * v, nb * v)),
                     (&f_oo, &w.bar_c1),
                     scalars,
                     (count, [point, len, len]),
@@ -1198,8 +1190,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                     }
                     blas.gemm(
                         (false, true),
-                        (p * v, v, v),
-                        (v, v, v),
+                        ((p * v, v, v), (v, v, v)),
                         (&w.half, &q),
                         scalars,
                         (count, [tile, point, tile]),
@@ -1208,8 +1199,7 @@ impl<T: NOCIScalar> DeviceContractedPairs<T> {
                 }
                 blas.gemm(
                     (false, true),
-                    (p * v, v, v),
-                    (v, v, v),
+                    ((p * v, v, v), (v, v, v)),
                     (&w.bar_c2, &f_vv),
                     scalars,
                     (count, [tile, point, tile]),
