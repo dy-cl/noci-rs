@@ -41,6 +41,8 @@ impl DeviceNOCISpace {
         space: &NOCISpace<T>,
         indices: &[NOCIIndex],
     ) -> Result<Self, DriverError> {
+        // Neighbouring threads in a warp then read the same parent's intermediates and
+        // usually follow the same rank-specific code, improving locality and limiting divergence.
         let key = |k: usize| {
             let i = indices[k];
             (
@@ -49,8 +51,11 @@ impl DeviceNOCISpace {
                 space.beta(i).data.cache.rank,
             )
         };
+
         let mut order = (0..indices.len()).collect::<Vec<_>>();
         order.par_sort_by_key(|&k| key(k));
+
+        // Size the shared allocation for the largest excitation of either spin.
         let rank = indices
             .par_iter()
             .map(|&i| {
@@ -70,6 +75,7 @@ impl DeviceNOCISpace {
             .par_iter()
             .map(|&k| DeviceDeterminant::new(space, indices[k]))
             .collect::<Vec<_>>();
+
         Ok(Self {
             order,
             determinants: stream.clone_htod(&determinants)?,
