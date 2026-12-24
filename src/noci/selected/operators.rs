@@ -38,6 +38,7 @@ use crate::mpiutils::{DistributedRows, all_reduce_array1};
 #[cfg(feature = "gpu")]
 use crate::noci::DeviceNOCIRows;
 use crate::noci::contract_noci_rows;
+use crate::noci::factorise::factorised_couplings;
 use crate::noci::matrix::packed_upper_row;
 use crate::noci::{OneBodyFactorisation, OneBodyScratch};
 use crate::time_call;
@@ -106,8 +107,8 @@ impl<T: NOCIScalar> CandidateM<T> {
 }
 
 /// Build the projection contractions and the projected coupling vector of the NOCI-PT2 problem
-/// from the current NOCI state `|\Psi_0\rangle = \sum_i c_i |i\rangle`, contracting every
-/// candidate-current block with `c` row by row rather than storing it:
+/// from the current NOCI state `|\Psi_0\rangle = \sum_i c_i |i\rangle` without storing the
+/// candidate-current block:
 /// `E_0 = \langle \Psi_0|\hat F|\Psi_0\rangle`, `V_a = \sum_i H_{ai} c_i`,
 /// `S_{a0} = \sum_i S_{ai} c_i` and `F_{a0} = \sum_i F_{ai} c_i`. A projected candidate
 /// `|\Omega_a\rangle = |\Phi_a\rangle - |\Psi_0\rangle\langle\Psi_0|\Phi_a\rangle` then has
@@ -136,7 +137,9 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
     time_call!(crate::timers::selected::add_build_snoci_couplings, {
         let (candidates, distribution) = candidates;
         let op = Fock { fock, shift: 0.0 };
-        // Contract the same selected and candidate rows in vector order on either backend.
+        let rows = factorised_couplings(data, fock, selected_space, candidates, coeffs);
+
+        // Retain the direct row contraction for small products and incomplete source spaces.
         let host = || {
             let fock_rows = |left: &[NOCIIndex]| {
                 contract_noci_rows(
@@ -163,11 +166,12 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
             )
             .into_iter()
             .unzip();
-            (f_i0, f_a0, v_a, s_a0)
+            [f_i0, f_a0, v_a, s_a0]
         };
 
         #[cfg(feature = "gpu")]
-        let rows = spaces.and_then(|(selected, pool)| {
+        let rows = rows.or_else(|| {
+            let (selected, pool) = spaces?;
             let device = DeviceNOCIRows::new(data, Some(fock))?
                 .inspect_err(|e| {
                     println!("  GPU unavailable for the couplings ({e}), using the host.")
@@ -189,15 +193,12 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
             let (v_a, s_a0) = device
                 .contract_noci_rows_hamiltonian_overlap(data, pool, selected, coeffs)
                 .expect("GPU Hamiltonian rows failed");
-            Some((f_i0, f_a0, v_a, s_a0))
+            Some([f_i0, f_a0, v_a, s_a0])
         });
 
-        // Both paths return the selected and candidate Fock rows, then candidate Hamiltonian
-        // and overlap rows in the original determinant order. Fall back as a unit.
-        #[cfg(feature = "gpu")]
-        let (f_i0, f_a0, v_a, s_a0) = rows.unwrap_or_else(host);
-        #[cfg(not(feature = "gpu"))]
-        let (f_i0, f_a0, v_a, s_a0) = host();
+        // All paths give the selected and candidate Fock rows, then the candidate
+        // Hamiltonian and overlap rows. Fall back to direct host evaluation for all four.
+        let [f_i0, f_a0, v_a, s_a0] = rows.unwrap_or_else(host);
 
         // `E_0 = \sum_{ij} c_i^* F_{ij} c_j` and `F_{a0}` from the Fock rows.
         let e0 = coeffs

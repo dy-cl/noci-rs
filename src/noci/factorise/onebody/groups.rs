@@ -13,15 +13,15 @@ use super::OneBodyContraction;
 
 /// Ordered spin rectangles for one term of `Y^Q = \sum_P (F^{QP} + \lambda S^{QP}) C^P`.
 #[derive(Clone, Copy)]
-pub(super) struct OneBodyLayout {
+pub(in crate::noci::factorise) struct OneBodyLayout {
     /// Canonical original orbital frames and whether the target is on the left.
-    pub(super) wick: (usize, usize, bool),
+    pub(in crate::noci::factorise) wick: (usize, usize, bool),
     /// Target layout in the spin factorisation.
-    pub(super) target_parent: usize,
+    pub(in crate::noci::factorise) target_parent: usize,
     /// Source layout in the spin factorisation.
-    pub(super) source_parent: usize,
+    pub(in crate::noci::factorise) source_parent: usize,
     /// First spin to contract.
-    pub(super) contraction: OneBodyContraction,
+    pub(in crate::noci::factorise) contraction: OneBodyContraction,
     /// Use the same spin factors for the reciprocal product.
     pub(super) paired: bool,
 }
@@ -35,7 +35,7 @@ impl OneBodyLayout {
     /// - `wick`: Canonical original frame pair and bra orientation.
     /// # Returns:
     /// - `Self`: Factor and contraction order for this rectangle.
-    pub(super) fn new(
+    pub(in crate::noci::factorise) fn new(
         spin: &SpinFactorisation,
         target_parent: usize,
         source_parent: usize,
@@ -66,7 +66,7 @@ impl OneBodyLayout {
     /// - `spin`: Original and compact spin layouts.
     /// # Returns:
     /// - `[usize; 4]`: Source and target dimensions `[s_1, s_2, t_1, t_2]`.
-    pub(super) fn dimensions(
+    pub(in crate::noci::factorise) fn dimensions(
         &self,
         spin: &SpinFactorisation,
     ) -> [usize; 4] {
@@ -83,7 +83,7 @@ impl OneBodyLayout {
     /// - `blocks`: All directed products, including any one-sided remainders.
     /// # Returns:
     /// - `Vec<Self>`: Disjoint products, each with its reverse if present.
-    fn pair(blocks: Vec<Self>) -> Vec<Self> {
+    pub(super) fn pair(blocks: Vec<Self>) -> Vec<Self> {
         let mut positions = FastMap::default();
         let mut pairs: Vec<Self> = Vec::new();
         for block in blocks {
@@ -166,7 +166,7 @@ fn costs(
 /// - `limit`: Maximum number of entries in any single padded matrix, at least one.
 /// # Returns:
 /// - `Vec<OneBodyLayout>`: Disjoint products retaining the original Wick orientations.
-pub(super) fn group_spin_strings(
+pub(in crate::noci::factorise) fn group_spin_strings(
     spin: &mut SpinFactorisation,
     blocks: &[OneBodyLayout],
     limit: usize,
@@ -303,7 +303,7 @@ pub(super) fn group_spin_strings(
             }
         }
         if !split.contains(&true) {
-            return OneBodyLayout::pair(layouts);
+            return layouts;
         }
 
         // Reuse the slot of a compact group, leaving all original layouts intact.

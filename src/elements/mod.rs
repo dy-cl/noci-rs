@@ -55,6 +55,7 @@ pub(crate) use naive::{build_s_pair_floored, occ_coeffs};
 pub(crate) use nonorthogonalwicks::update_wicks_fock;
 pub(crate) use orthogonal::{
     calculate_f_pair_orthogonal, calculate_h_pairs_orthogonal_batched, calculate_s_pair_orthogonal,
+    xw_fock_orthogonal, xw_hamiltonian_orthogonal,
 };
 pub(crate) use pairs::{calculate_pairs, calculate_pairs_dense, compare_pairs_wicks_naive};
 pub(crate) use rdm::{SpinTransition, build_noci_spin_square, noci_density};
