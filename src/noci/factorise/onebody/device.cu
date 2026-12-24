@@ -27,9 +27,6 @@
 #include "elements/orthogonal/eval/device.cuh"
 #include "elements/pairs/device.cuh"
 
-/// Number of threads in a warp.
-#define WARP 32
-
 /// @brief First contraction of a factorised parent pair, `T^F = F_1 D` and `T^S = S_1 D`.
 ///
 /// One thread forms one element `(t_1, s_2)`. The source determinants are grouped by their
@@ -105,7 +102,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
 /// One warp forms one target determinant `(t_1, t_2)` of this worker's rows:
 /// `y_{(t_1, t_2)} += \sum_{s_2} T^F_{t_1 s_2} S_{2, t_2 s_2}
 ///     + T^S_{t_1 s_2} (F_{2, t_2 s_2} + \lambda S_{2, t_2 s_2})`.
-/// Each target appears once per pair, so no two warps write the same element.
+/// A warp gathers adjacent entries so the GPU can combine their loads. Each target
+/// appears once per pair, so no two warps write the same element.
 ///
 /// @param first_f First contraction `T^F`, row-major `n_t1 x n_s2`.
 /// @param first_s First contraction `T^S`, row-major `n_t1 x n_s2`.
@@ -211,15 +209,15 @@ extern "C" __global__ void apply_one_body_orthogonal(
         return;
     }
 
-    // Single-excitation couplings, `F_{ts} x_s`.
-    R value = 0.0;
-    for (unsigned long long j = single_offsets[k]; j < single_offsets[k + 1]; ++j) {
-        value += single_f[j] * x[single_source[j]];
-    }
-
     // Identical occupations, `(F_{ts} + \lambda S_{ts}) x_s`.
+    R value = 0.0;
     for (unsigned long long j = same_offsets[k]; j < same_offsets[k + 1]; ++j) {
         value += (same_f[j] + lambda * same_s[j]) * x[same_source[j]];
+    }
+
+    // Single-excitation couplings, `F_{ts} x_s`.
+    for (unsigned long long j = single_offsets[k]; j < single_offsets[k + 1]; ++j) {
+        value += single_f[j] * x[single_source[j]];
     }
 
     // Each target appears once per pair, so the addition is race-free.
@@ -375,6 +373,12 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
         const auto &bra = target_left ? target : source;
         const auto &ket = target_left ? source : target;
         cached_spin_factor(pairs[pair], combinations, slab, bra, ket, s, w, &overlap[k], &fock[k]);
+
+        // Restore the target-source order for both Hermitian factors, as in `SpinFactorLanes::write`.
+        if (!target_left) {
+            overlap[k] = conjugate(overlap[k]);
+            fock[k] = conjugate(fock[k]);
+        }
     }
 }
 

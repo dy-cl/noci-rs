@@ -25,21 +25,23 @@ pub(crate) struct DeviceOrthogonalParent {
     fock: u64,
     /// One when the Hamiltonian integrals are in an orthonormal frame and copied.
     hamiltonian: u64,
-    /// Number of molecular orbitals.
-    n: u64,
-    /// Offset of the alpha Fock matrix, row-major `n x n`.
+    /// Number of alpha molecular orbitals.
+    na: u64,
+    /// Number of beta molecular orbitals.
+    nb: u64,
+    /// Offset of the alpha Fock matrix, row-major `na x na`.
     fa: u64,
-    /// Offset of the beta Fock matrix, row-major `n x n`.
+    /// Offset of the beta Fock matrix, row-major `nb x nb`.
     fb: u64,
-    /// Offset of the alpha one-electron matrix, row-major `n x n`.
+    /// Offset of the alpha one-electron matrix, row-major `na x na`.
     ha: u64,
-    /// Offset of the beta one-electron matrix, row-major `n x n`.
+    /// Offset of the beta one-electron matrix, row-major `nb x nb`.
     hb: u64,
-    /// Offset of the antisymmetrised alpha-alpha tensor `\langle pq||rs\rangle`, row-major `n^4`.
+    /// Offset of the antisymmetrised alpha-alpha tensor `\langle pq||rs\rangle`, row-major `na^4`.
     aa: u64,
-    /// Offset of the antisymmetrised beta-beta tensor, row-major `n^4`.
+    /// Offset of the antisymmetrised beta-beta tensor, row-major `nb^4`.
     bb: u64,
-    /// Offset of the alpha-beta Coulomb tensor `(pq|rs)`, row-major `n^4`.
+    /// Offset of the alpha-beta Coulomb tensor `(pq|rs)`, row-major `na x na x nb x nb`.
     ab: u64,
 }
 
@@ -74,11 +76,14 @@ impl<T: NOCIScalar> DeviceOrthogonal<T> {
             len += size;
             start as u64
         };
+
+        // Only orthonormal parents use the Slater-Condon kernels.
         let mut parents = vec![DeviceOrthogonalParent::default(); mocache.len()];
         for (record, cache) in parents.iter_mut().zip(mocache) {
             if cache.orthogonal_slater_condon {
                 record.hamiltonian = 1;
-                record.n = cache.ha.nrows() as u64;
+                record.na = cache.ha.nrows() as u64;
+                record.nb = cache.hb.nrows() as u64;
                 record.ha = reserve(cache.ha.len());
                 record.hb = reserve(cache.hb.len());
                 record.aa = reserve(cache.eri_aa_asym.len());
@@ -89,12 +94,17 @@ impl<T: NOCIScalar> DeviceOrthogonal<T> {
 
         // SAFETY: the contiguous ranges above are all written before the first kernel launch.
         let mut integrals = unsafe { stream.alloc::<T::Device>(len)? };
+
+        // Keep the host conversion buffer below 16 MiB, including complex integrals.
         let tile = (16 * 1024 * 1024 / size_of::<T::Device>()).min(len).max(1);
         let mut staging = Vec::with_capacity(tile);
+
+        // Upload in the same row-major order used by the CPU integral cache.
         for (record, cache) in parents.iter().zip(mocache) {
             if record.hamiltonian == 0 {
                 continue;
             }
+
             for (offset, array) in [
                 (record.ha, cache.ha.view().into_dyn()),
                 (record.hb, cache.hb.view().into_dyn()),
@@ -104,9 +114,11 @@ impl<T: NOCIScalar> DeviceOrthogonal<T> {
             ] {
                 let array = array.as_standard_layout();
                 let values = array.as_slice().expect("standard layout");
+
                 for (i, chunk) in values.chunks(tile).enumerate() {
                     staging.clear();
                     staging.extend(chunk.iter().map(|v| v.to_device()));
+
                     let start = offset as usize + i * tile;
                     stream.memcpy_htod(
                         &staging,
@@ -139,7 +151,8 @@ impl<T: NOCIScalar> DeviceOrthogonal<T> {
         for (record, cache) in parents.iter_mut().zip(fock) {
             if cache.orthogonal_slater_condon {
                 record.fock = 1;
-                record.n = cache.fa.nrows() as u64;
+                record.na = cache.fa.nrows() as u64;
+                record.nb = cache.fb.nrows() as u64;
                 record.fa = slab.len() as u64;
                 slab.extend(cache.fa.iter());
                 record.fb = slab.len() as u64;

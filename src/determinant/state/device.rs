@@ -61,10 +61,8 @@ impl DeviceDeterminant {
         let state = space.determinant(index);
         let phase = [space.alpha(index).data.phase, space.beta(index).data.phase];
 
-        // Alpha and beta bitstring words in the parent frame.
-        let mut occupation = [[0; WORDS]; 2];
-        occupation[0].copy_from_slice(state.alpha.words());
-        occupation[1].copy_from_slice(state.beta.words());
+        // `Bits::words` trims trailing zeros for fingerprints. GPU records have a fixed width.
+        let occupation = [state.alpha.device_words(), state.beta.device_words()];
 
         Self {
             occupation,
@@ -87,11 +85,8 @@ impl DeviceSpinString {
         data: &SpinStringData,
         parent: usize,
     ) -> Self {
-        let mut words = [0; WORDS];
-        words.copy_from_slice(occupation.words());
-
         Self {
-            occupation: words,
+            occupation: occupation.device_words(),
             parent: parent as u64,
             phase: data.phase,
         }
