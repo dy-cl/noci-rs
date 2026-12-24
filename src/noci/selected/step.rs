@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 
 // External crate imports.
+#[cfg(feature = "gpu")]
+use cudarc::driver::CudaSlice;
 use mpi::topology::Communicator;
 use ndarray::{Array1, Array2, Axis, concatenate, s};
 use num_complex::Complex64;
@@ -11,15 +13,24 @@ use num_complex::Complex64;
 // Crate-root imports.
 use crate::NOCIScalar;
 use crate::determinant::Bits;
+#[cfg(feature = "gpu")]
+use crate::determinant::DeviceNOCISpace;
 use crate::determinant::{NOCIIndex, NOCISpace};
+#[cfg(feature = "gpu")]
+use crate::elements::DeviceOrthogonal;
 use crate::elements::nonorthogonalwicks::WicksShared;
 use crate::elements::{FockData, NOCIData};
 use crate::elements::{
     build_fock_mo_cache, build_noci_spin_square, noci_density, update_wicks_fock,
 };
+#[cfg(feature = "gpu")]
+use crate::gpu::Device;
 use crate::input::{SNOCIPreconditioner, SNOCIStorage, StateType};
-use crate::maths::gmres::{GMRESPrint, GMRESResult, gmres};
+#[cfg(feature = "gpu")]
+use crate::maths::gmres::{DeviceKrylov, KrylovSpace};
+use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, gmres};
 use crate::maths::{adjoint, general_evp};
+use crate::mpiutils::{broadcast, broadcast_array1};
 use crate::noci::{OneBodyFactorisation, OneBodyScratch, build_noci_hs};
 use crate::scf::fock;
 use crate::time_call;
@@ -28,12 +39,16 @@ use crate::{PostSCFData, input::Input};
 // Parent/sibling imports.
 use super::guess::FollowedStates;
 use super::{CandidatePool, PT2Guess, PT2ProjectedOperator, SNOCIPT2Result, SNOCIState};
+#[cfg(feature = "gpu")]
+use super::{
+    DevicePT2Projection, DevicePreconditioner, apply_factorised_shifted_omega_m_device,
+    apply_factorised_shifted_omega_m_mpi_device,
+};
 use super::{
     apply_factorised_omega_s, apply_factorised_shifted_omega_m,
     apply_factorised_shifted_omega_m_mpi, apply_omega_s, apply_omega_s_mpi, apply_shifted_omega_m,
     apply_shifted_omega_m_mpi, build_candidate_m, build_candidate_m_diag, build_candidate_m_disk,
-    build_candidate_s_diag, build_factorised_candidate_diags, build_preconditioner,
-    build_snoci_couplings, select_candidates,
+    build_candidate_s_diag, build_preconditioner, build_snoci_couplings, select_candidates,
 };
 
 /// Hamiltonian, overlap and spin-squared blocks between the selected determinants, in
@@ -49,6 +64,20 @@ struct SNOCIBlocks<T: NOCIScalar> {
     s_ii: Array2<T>,
     /// Selected-selected spin-squared matrix `\langle i|S^2|j\rangle`.
     ss_ii: Array2<T>,
+}
+
+/// Selected and candidate spaces shared by every root of one iteration. The operator
+/// acts on dense candidate indices, while coupling rows use indices in the full space.
+struct SNOCISpaces<'a, T: NOCIScalar> {
+    space: &'a NOCISpace<T>,
+    selected: &'a [NOCIIndex],
+    candidates: &'a [NOCIIndex],
+    basis: NOCISpace<T>,
+    indices: Vec<NOCIIndex>,
+    #[cfg(feature = "gpu")]
+    device_mocache: Option<&'a DeviceOrthogonal<T>>,
+    #[cfg(feature = "gpu")]
+    device: Option<(DeviceNOCISpace, DeviceNOCISpace)>,
 }
 
 impl<T: NOCIScalar> SNOCIBlocks<T> {
@@ -277,7 +306,7 @@ fn print_snoci_iteration_result<T: NOCIScalar>(
 fn solve_pt2_state<T, R, C>(
     post: &PostSCFData<'_, T>,
     input: &Input,
-    spaces: (&NOCISpace<T>, &[NOCIIndex], &[NOCIIndex], &NOCISpace<T>),
+    spaces: &mut SNOCISpaces<'_, T>,
     blocks: &SNOCIBlocks<T>,
     target: (usize, usize, f64, &Array1<T>),
     mut wicks: Option<&mut WicksShared<T>>,
@@ -289,7 +318,12 @@ where
     C: Communicator,
 {
     let opts = input.snoci.as_ref().unwrap();
-    let (space, selected_space, candidates, candidate_basis) = spaces;
+    let (space, selected_space, candidates, candidate_basis) = (
+        spaces.space,
+        spaces.selected,
+        spaces.candidates,
+        &spaces.basis,
+    );
     let (slot, root, e_noci, coeffs) = target;
     let (world, it, previous) = run;
 
@@ -311,6 +345,9 @@ where
     let (da, db) = {
         let wview = wicks.as_ref().map(|ws| ws.view());
         let data = NOCIData::new(post.ao, space, input, post.tol, wview);
+        #[cfg(feature = "gpu")]
+        let data = data.withdevice(wicks.as_ref().and_then(|ws| ws.device()), None);
+
         noci_density(&data, selected_space, coeffs)
     };
     let (fa, fb) = time_call!(crate::timers::selected::add_build_generalised_fock, {
@@ -330,9 +367,38 @@ where
     // Contract the candidate-current Hamiltonian, overlap and Fock blocks with the current state.
     let wview = wicks.as_ref().map(|ws| ws.view());
     let data = NOCIData::new(post.ao, space, input, post.tol, wview).withmocache(post.mocache);
+    #[cfg(feature = "gpu")]
+    let data = data.withdevice(
+        wicks.as_ref().and_then(|ws| ws.device()),
+        spaces.device_mocache,
+    );
+
     let fock = FockData::new(&fock_mocache, &fa, &fb);
-    let (projection, v_omega) =
-        build_snoci_couplings(&data, &fock, selected_space, candidates, coeffs, e_noci);
+    let (mut projection, mut v_omega) = build_snoci_couplings(
+        &data,
+        &fock,
+        selected_space,
+        candidates,
+        coeffs,
+        e_noci,
+        #[cfg(feature = "gpu")]
+        spaces.device.as_ref(),
+    );
+
+    // Every rank runs the same GMRES on replicated vectors and decides its restarts and
+    // convergence itself, so its inputs must agree to the last bit. Threaded sums leave them
+    // differing between ranks, and a rank stopping an iteration early would pair its reductions
+    // with another rank's different products, so every rank takes rank 0's inputs.
+    broadcast(world, &mut projection.e0);
+    for vector in [
+        &mut projection.s_a0,
+        &mut projection.s_0a,
+        &mut projection.f_a0,
+        &mut projection.f_0a,
+        &mut v_omega,
+    ] {
+        broadcast_array1(world, vector);
+    }
 
     // `M^Omega(epsilon) a(epsilon) = -V^Omega` is solved in scalar `R`.
     // Chemistry-derived projection vectors and `V^Omega` cross the scalar boundary only here.
@@ -340,15 +406,14 @@ where
     let v_omega_krylov = v_omega.mapv(<R as From<T>>::from);
 
     // PT2's numerical plan uses dense candidate-local indices into the candidate subset.
-    let candidate_indices = (0..candidate_basis.len())
-        .map(NOCIIndex)
-        .collect::<Vec<_>>();
     let operator_data =
         NOCIData::new(post.ao, candidate_basis, input, post.tol, wview).withmocache(post.mocache);
+    #[cfg(feature = "gpu")]
+    let operator_data = operator_data.withdevice(wicks.as_ref().and_then(|ws| ws.device()), None);
     let op = PT2ProjectedOperator {
         data: &operator_data,
         fock: &fock,
-        candidates: &candidate_indices,
+        candidates: &spaces.indices,
         projection: &projection,
     };
 
@@ -361,6 +426,11 @@ where
     // parent pair can be served, with or without Wick intermediates.
     let one_body = if matches!(opts.full_m, SNOCIStorage::None) {
         let cache = input.wicks.cachedir.as_deref().unwrap_or(".");
+        #[cfg(feature = "gpu")]
+        let operator_data = NOCIData {
+            device_space: spaces.device.as_ref().map(|(_, candidates)| candidates),
+            ..operator_data
+        };
         OneBodyFactorisation::new(
             &operator_data,
             &fock,
@@ -372,6 +442,12 @@ where
     } else {
         None
     };
+
+    // Free the sorted rows before allocating the last root's Krylov basis.
+    #[cfg(feature = "gpu")]
+    if slot + 1 == opts.roots.len() {
+        spaces.device = None;
+    }
 
     let m = match opts.full_m {
         SNOCIStorage::None => None,
@@ -398,15 +474,11 @@ where
     let m_slice = m.as_ref().map(|m| m.as_slice());
 
     // Candidate diagonals are needed only for actual preconditioners.
-    let (m_diag, factorised_s_diag) = match opts.preconditioner {
+    let (mut m_diag, factorised_s_diag) = match opts.preconditioner {
         SNOCIPreconditioner::None => (None, None),
         SNOCIPreconditioner::Diag | SNOCIPreconditioner::Woodbury => {
             if let Some(one_body) = one_body.as_ref() {
-                let (m_diag, s_diag) = build_factorised_candidate_diags(
-                    &op,
-                    one_body,
-                    T::from_real(-op.projection.e0),
-                );
+                let (m_diag, s_diag) = one_body.one_body_diagonals(T::from_real(-op.projection.e0));
                 (Some(m_diag), Some(s_diag))
             } else {
                 (Some(build_candidate_m_diag(&op, m_slice)), None)
@@ -421,16 +493,34 @@ where
     };
 
     // Shifted diagonal data are also unnecessary when GMRES is unpreconditioned.
-    let s_diag = if m_diag.is_some() && shifts.iter().any(|&imag_shift| imag_shift != 0.0) {
+    let mut s_diag = if m_diag.is_some() && shifts.iter().any(|&imag_shift| imag_shift != 0.0) {
         factorised_s_diag.or_else(|| Some(build_candidate_s_diag(&op)))
     } else {
         None
     };
 
+    // The preconditioner enters GMRES too, so it follows rank 0 like the other inputs.
+    for diagonal in [m_diag.as_mut(), s_diag.as_mut()].into_iter().flatten() {
+        broadcast_array1(world, diagonal);
+    }
+
     let rhs = v_omega_krylov.mapv(|x| -x);
     let mut one_body_scratch: Option<OneBodyScratch<R>> = one_body
         .as_ref()
         .map(|factorisation| factorisation.scratch());
+
+    // GMRES runs on the GPU that holds the one-body operator, so no Krylov vector leaves it during
+    // the solve except to sum the ranks' partial products.
+    #[cfg(feature = "gpu")]
+    let device = one_body
+        .as_ref()
+        .and_then(|one_body| one_body.device.as_ref())
+        .map(|one_body| {
+            let space = DeviceKrylov::<R>::new(&one_body.device);
+            let projection = DevicePT2Projection::new(&space, &krylov_projection);
+
+            (space, projection, one_body)
+        });
 
     // Evaluate NOCI-PT2 energies, scores and diagnostics for each imaginary shift.
     let mut pt2 = Vec::new();
@@ -445,60 +535,64 @@ where
             )
         });
 
-        let a = {
-            let mut apply = |x: &Array1<R>| {
-                if let (Some(one_body), Some(scratch)) =
-                    (one_body.as_ref(), one_body_scratch.as_mut())
-                {
-                    if world.size() > 1 {
-                        apply_factorised_shifted_omega_m_mpi(
-                            &op,
-                            &krylov_projection,
-                            one_body,
-                            scratch,
-                            x,
-                            world,
-                            imag_shift,
-                        )
-                    } else {
-                        apply_factorised_shifted_omega_m(
-                            &op,
-                            &krylov_projection,
-                            one_body,
-                            scratch,
-                            x,
-                            imag_shift,
-                        )
-                    }
-                } else if world.size() > 1 {
-                    apply_shifted_omega_m_mpi(
-                        &op,
-                        &krylov_projection,
+        // Start from the previous iteration's or geometry's amplitudes of this state and shift.
+        let x0 = previous.continue_to(candidate_basis, slot, imag_shift, &rhs);
+        let g = &opts.gmres;
+        let print = if world.rank() == 0 {
+            GMRESPrint::Hylleraas
+        } else {
+            GMRESPrint::Silent
+        };
+
+        // The GPU solves the amplitude equation whenever it holds the operator.
+        #[cfg(feature = "gpu")]
+        let solved = device.as_ref().map(|(space, projection, one_body)| {
+            // The right-hand side, the initial guess and the preconditioner on the GPU.
+            let b = space.upload(&rhs.to_vec());
+            let x0 = x0.as_ref().map(|x0| space.upload(&x0.to_vec()));
+            let prec = prec
+                .as_ref()
+                .map(|prec| DevicePreconditioner::new(space, prec));
+
+            // `M^\Omega(\epsilon) x` on this rank's GPU, summed over the ranks when there are
+            // several.
+            let scratch = one_body_scratch
+                .as_mut()
+                .and_then(|scratch| scratch.device.as_mut())
+                .expect("GPU one-body buffers are allocated with the operator");
+            let apply = |x: &CudaSlice<R::Device>| {
+                if world.size() > 1 {
+                    apply_factorised_shifted_omega_m_mpi_device(
+                        space,
+                        projection,
+                        one_body,
+                        operator_data.device,
+                        scratch,
                         x,
-                        m_slice,
                         world,
                         imag_shift,
                     )
                 } else {
-                    apply_shifted_omega_m(&op, &krylov_projection, x, m_slice, imag_shift)
+                    apply_factorised_shifted_omega_m_device(
+                        space,
+                        projection,
+                        one_body,
+                        operator_data.device,
+                        scratch,
+                        x,
+                        imag_shift,
+                    )
                 }
             };
 
-            // Start from the previous iteration's or geometry's amplitudes of this state and shift.
-            let x0 = previous.continue_to(candidate_basis, slot, imag_shift, &rhs);
-
-            let g = &opts.gmres;
-            let print = if world.rank() == 0 {
-                GMRESPrint::Hylleraas
-            } else {
-                GMRESPrint::Silent
-            };
-            time_call!(crate::timers::selected::add_gmres, {
+            // GMRES on GPU vectors, with the Woodbury preconditioner or none.
+            let result = time_call!(crate::timers::selected::add_gmres, {
                 if let Some(prec) = prec.as_ref() {
                     gmres(
-                        &mut apply,
-                        |x| prec.apply(x),
-                        (&rhs, x0.as_ref()),
+                        space,
+                        apply,
+                        |x: &CudaSlice<R::Device>| prec.apply(space, x),
+                        (&b, x0.as_ref()),
                         g.restart,
                         g.max_iter,
                         g.res_tol,
@@ -506,16 +600,100 @@ where
                     )
                 } else {
                     gmres(
-                        &mut apply,
-                        |x| x.clone(),
-                        (&rhs, x0.as_ref()),
+                        space,
+                        apply,
+                        |x: &CudaSlice<R::Device>| space.copy(x),
+                        (&b, x0.as_ref()),
                         g.restart,
                         g.max_iter,
                         g.res_tol,
                         print,
                     )
                 }
-            })
+            });
+
+            // The amplitudes return to the host for the energies and scores.
+            GMRESResult {
+                x: Array1::from(space.download(&result.x)),
+                residual_rms: result.residual_rms,
+                iterations: result.iterations,
+                converged: result.converged,
+            }
+        });
+        #[cfg(not(feature = "gpu"))]
+        let solved = None;
+
+        // Otherwise GMRES runs on host vectors.
+        let a = match solved {
+            Some(a) => a,
+            None => {
+                // `M^\Omega(\epsilon) x`, factorised or explicit, summed over the ranks when there
+                // are several.
+                let mut apply = |x: &Array1<R>| {
+                    if let (Some(one_body), Some(scratch)) =
+                        (one_body.as_ref(), one_body_scratch.as_mut())
+                    {
+                        if world.size() > 1 {
+                            apply_factorised_shifted_omega_m_mpi(
+                                &op,
+                                &krylov_projection,
+                                one_body,
+                                scratch,
+                                x,
+                                world,
+                                imag_shift,
+                            )
+                        } else {
+                            apply_factorised_shifted_omega_m(
+                                &op,
+                                &krylov_projection,
+                                one_body,
+                                scratch,
+                                x,
+                                imag_shift,
+                            )
+                        }
+                    } else if world.size() > 1 {
+                        apply_shifted_omega_m_mpi(
+                            &op,
+                            &krylov_projection,
+                            x,
+                            m_slice,
+                            world,
+                            imag_shift,
+                        )
+                    } else {
+                        apply_shifted_omega_m(&op, &krylov_projection, x, m_slice, imag_shift)
+                    }
+                };
+
+                // GMRES on host vectors, with the chosen preconditioner or none.
+                time_call!(crate::timers::selected::add_gmres, {
+                    if let Some(prec) = prec.as_ref() {
+                        gmres(
+                            &HostKrylov,
+                            &mut apply,
+                            |x| prec.apply(x),
+                            (&rhs, x0.as_ref()),
+                            g.restart,
+                            g.max_iter,
+                            g.res_tol,
+                            print,
+                        )
+                    } else {
+                        gmres(
+                            &HostKrylov,
+                            &mut apply,
+                            |x| x.clone(),
+                            (&rhs, x0.as_ref()),
+                            g.restart,
+                            g.max_iter,
+                            g.res_tol,
+                            print,
+                        )
+                    }
+                })
+            }
         };
 
         let ma = if let (Some(one_body), Some(scratch)) =
@@ -655,10 +833,24 @@ where
         // The candidate pool and the state-independent selected-space blocks are built once and
         // extended as determinants are promoted.
         let mut pool = CandidatePool::new(&mut space, &selected_space, input);
+        #[cfg(feature = "gpu")]
+        let device_mocache = wicks.as_ref().and_then(|ws| ws.device()).and_then(|_| {
+            DeviceOrthogonal::build_mo_cache_device(post.mocache)
+                .inspect_err(|e| {
+                    println!("  GPU unavailable for the MO integrals ({e}), using the host.")
+                })
+                .ok()
+        });
         let mut blocks = {
             let wview = wicks.as_ref().map(|ws| ws.view());
             let data =
                 NOCIData::new(post.ao, &space, input, post.tol, wview).withmocache(post.mocache);
+            #[cfg(feature = "gpu")]
+            let data = data.withdevice(
+                wicks.as_ref().and_then(|ws| ws.device()),
+                device_mocache.as_ref(),
+            );
+
             SNOCIBlocks::new(&data, &selected_space)
         };
 
@@ -780,7 +972,32 @@ where
             // PT2's numerical plan uses dense candidate-local indices. This temporary
             // NOCISpace subset shares parent frames with the selection topology and does not
             // depend on the corrected state.
-            let candidate_basis = space.subset(&pool.candidates);
+            #[cfg(feature = "gpu")]
+            let device = device_mocache.as_ref().and_then(|_| {
+                Device::new()
+                    .and_then(|device| {
+                        let selected =
+                            DeviceNOCISpace::new(&device.stream, &space, &selected_space)?;
+                        let candidates =
+                            DeviceNOCISpace::new(&device.stream, &space, &pool.candidates)?;
+                        Ok((selected, candidates))
+                    })
+                    .inspect_err(|e| {
+                        println!("  GPU unavailable for the coupling rows ({e}), using the host.")
+                    })
+                    .ok()
+            });
+            let mut spaces = SNOCISpaces {
+                space: &space,
+                selected: &selected_space,
+                candidates: &pool.candidates,
+                basis: space.subset(&pool.candidates),
+                indices: (0..pool.candidates.len()).map(NOCIIndex).collect(),
+                #[cfg(feature = "gpu")]
+                device_mocache: device_mocache.as_ref(),
+                #[cfg(feature = "gpu")]
+                device,
+            };
 
             // Each listed NOCI state receives its own state-specific NOCI-PT2 correction. Only a few
             // determinants move between iterations, so GMRES starts from the previous iteration's
@@ -792,15 +1009,16 @@ where
                 pt2.extend(solve_pt2_state::<T, R, _>(
                     post,
                     input,
-                    (&space, &selected_space, &pool.candidates, &candidate_basis),
+                    &mut spaces,
                     &blocks,
                     (slot, root, evals[root], &state_coeffs),
                     wicks.as_deref_mut(),
                     (world, it, initial),
                 ));
             }
-            let guess = PT2Guess::new(&candidate_basis, &pt2, &roots, followed.clone());
+            let guess = PT2Guess::new(&spaces.basis, &pt2, &roots, followed.clone());
 
+            drop(spaces);
             let remaining = opts.max_dim.saturating_sub(selected_space.len());
 
             // Every rank stops once the selected space is full; rank zero reports the final result.
@@ -898,6 +1116,11 @@ where
             let wview = wicks.as_ref().map(|ws| ws.view());
             let data =
                 NOCIData::new(post.ao, &space, input, post.tol, wview).withmocache(post.mocache);
+            #[cfg(feature = "gpu")]
+            let data = data.withdevice(
+                wicks.as_ref().and_then(|ws| ws.device()),
+                device_mocache.as_ref(),
+            );
             blocks.extend(&data, &selected_space, &state.selected);
 
             final_state = Some(state);

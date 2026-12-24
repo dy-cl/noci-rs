@@ -38,6 +38,8 @@ pub mod determinant;
 pub mod driver;
 pub mod elements;
 pub mod error;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod input;
 pub mod integrals;
 pub mod maths;
@@ -55,6 +57,10 @@ pub mod write;
 mod config;
 mod hash;
 
+// Public type re-exports.
+pub use error::{Error, Result};
+pub use scalar::{HSCFState, NOCIScalar, SCFState, StateScalar};
+
 // External crate imports.
 use ndarray::{Array1, Array2, Array4};
 use serde::{Deserialize, Serialize};
@@ -63,9 +69,6 @@ use serde::{Deserialize, Serialize};
 use crate::config::MAXEXCIT;
 use crate::determinant::Bits;
 use crate::elements::MOCache;
-
-pub use error::{Error, Result};
-pub use scalar::{HSCFState, NOCIScalar, SCFState, StateScalar};
 
 #[derive(Serialize, Deserialize)]
 pub struct AoData {

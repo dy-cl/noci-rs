@@ -67,7 +67,7 @@ pub(super) struct Minor {
 pub(super) struct MCombinations {
     /// Next mask to yield.
     next: u64,
-    /// `2^L`, the first mask outside the distribution space.
+    /// Largest mask with at most `L` bits.
     limit: u64,
     /// Whether every mask has been yielded.
     done: bool,
@@ -87,9 +87,9 @@ impl MCombinations {
     ) -> Self {
         // The first mask sets the lowest m bits; the `m = 0` distribution is the empty mask.
         Self {
-            next: if m == 0 { 0 } else { (1u64 << m) - 1 },
-            limit: 1u64 << l,
-            done: m > l,
+            next: 1u64.checked_shl(m as u32).unwrap_or(0).wrapping_sub(1),
+            limit: 1u64.checked_shl(l as u32).unwrap_or(0).wrapping_sub(1),
+            done: m > l || m > u64::BITS as usize,
         }
     }
 }
@@ -117,9 +117,10 @@ impl Iterator for MCombinations {
 
         // Gosper's successor keeps `\operatorname{popcount}(x)=m` while increasing the mask.
         let c = x & x.wrapping_neg();
-        let r = x + c;
+        // At full width the final carry wraps to zero.
+        let r = x.wrapping_add(c);
         let successor = (((r ^ x) >> 2) / c) | r;
-        if successor < self.limit {
+        if r != 0 && successor <= self.limit {
             self.next = successor;
         } else {
             self.done = true;
@@ -142,7 +143,7 @@ impl Iterator for MCombinations {
 /// # Returns
 /// - `Array2<T>`: Extended fundamental-contraction matrix used to build augmented RDM determinants.
 #[inline(always)]
-pub(super) fn extend_rdm_d<T: NOCIScalar>(
+pub(in crate::elements::nonorthogonalwicks) fn extend_rdm_d<T: NOCIScalar>(
     w: &SameSpinView<'_, T>,
     d: &ArrayView2<'_, T>,
     d_rdm: &ArrayView2<'_, T>,
@@ -597,7 +598,6 @@ pub(super) fn mix_dets_same_const<V: Copy, const L: usize, const D: usize>(
 /// - `scratch`: Mixed determinant, cofactor and work storage for both spin spaces.
 /// - `deta`: `Alpha-spin all-m_i = 0 and all-m_i = 1 endpoint determinants.`
 /// - `detb`: `Beta-spin all-m_i = 0 and all-m_i = 1 endpoint determinants.`
-/// - `tol`: Singular-value threshold used by the determinant and cofactor evaluation.
 /// - `f`: Receives both complete assignments, scratch storage and the two determinant values.
 /// # Returns
 /// - `()`: Calls `f` for every pair of distributions whose determinants evaluate successfully.
@@ -608,7 +608,6 @@ pub(super) fn get_det_adjt_diff<T: NOCIScalar>(
     scratch: &mut WickScratch<T>,
     deta: DetBranches<'_, T>,
     detb: DetBranches<'_, T>,
-    tol: f64,
     mut f: impl FnMut(u64, u64, &mut WickScratch<T>, T, T),
 ) {
     let (la, lb) = rank;
@@ -631,7 +630,6 @@ pub(super) fn get_det_adjt_diff<T: NOCIScalar>(
                 scratch.adjt_deta.as_mut_slice(),
                 scratch.deta_mix.as_slice(),
                 la,
-                tol,
             ) {
                 // For each retained alpha-spin distribution, independently enumerate
                 // `m_{\beta 0} + \sum_y m_{\beta y} = m_\beta`.
@@ -651,7 +649,6 @@ pub(super) fn get_det_adjt_diff<T: NOCIScalar>(
                         scratch.adjt_detb.as_mut_slice(),
                         scratch.detb_mix.as_slice(),
                         lb,
-                        tol,
                     ) {
                         f(bits_a, bits_b, scratch, det_a, det_b);
                     }
@@ -671,7 +668,6 @@ pub(super) fn get_det_adjt_diff<T: NOCIScalar>(
 /// - `minor`: `Full dimension and removed row \eta and column z.`
 /// - `minorb`: `Scratch storage for \mathbf D[\eta|z].`
 /// - `adjtb`: `Scratch storage for \operatorname{cof}[\mathbf D[\eta|z]].`
-/// - `tol`: Singular-value threshold used by the determinant and cofactor evaluation.
 /// - `f`: Receives the minor dimension, entries, cofactor matrix and determinant.
 /// # Returns
 /// - `()`: Calls `f` when the minor determinant evaluates successfully.
@@ -681,7 +677,6 @@ pub(super) fn minor_adjt<T: NOCIScalar>(
     minor: Minor,
     minorb: &mut Vec2<T>,
     adjtb: &mut Vec2<T>,
-    tol: f64,
     mut f: impl FnMut(usize, &[T], &[T], T),
 ) {
     // First Laplace minor `\mathbf M = \mathbf D[\eta|z]`, of rank `L-1`.
@@ -691,7 +686,7 @@ pub(super) fn minor_adjt<T: NOCIScalar>(
     // `\operatorname{cof}[\mathbf M]_{\xi' y'} = (-1)^{\xi'+y'}\det\mathbf M[\xi'|y']`
     // supplies the second Laplace expansion; the caller supplies `(-1)^{\eta+z}`.
     if let Some(det_minor) =
-        adjugate_transpose_generic(adjtb.as_mut_slice(), minorb.as_slice(), lm1, tol)
+        adjugate_transpose_generic(adjtb.as_mut_slice(), minorb.as_slice(), lm1)
     {
         f(lm1, minorb.as_slice(), adjtb.as_slice(), det_minor);
     }
@@ -704,19 +699,16 @@ pub(super) fn minor_adjt<T: NOCIScalar>(
 /// - `adjt`: Row-major cofactor matrix to write.
 /// - `full`: Input row-major square matrix.
 /// - `n`: Runtime matrix rank.
-/// - `tol`: Singular-value threshold used by the SVD fallback.
 /// # Returns
-/// - `Option<T>`: Determinant, or `None` when the evaluation fails.
+/// - `Option<T>`: Determinant, or `None` for non-finite arithmetic.
 #[inline(always)]
 pub(super) fn adjugate_transpose_generic<T: NOCIScalar>(
     adjt: &mut [T],
     full: &[T],
     n: usize,
-    tol: f64,
 ) -> Option<T> {
-    // `C = \det(\mathbf D)(\mathbf D^{-1})^T` on the nonsingular path. The shared
-    // SVD fallback also evaluates `C` when the inverse does not exist; no adjoint is used.
-    let mut invs = vec![0.0; n];
+    // The complete-pivot factorisation gives `C` for singular and nonsingular `\mathbf D` alike.
+    let mut perm = vec![0; 2 * n];
     let mut lu = vec![T::from_real(0.0); n * n];
-    adjugate_transpose_dynamic(adjt, &mut invs, &mut lu, full, n, tol)
+    adjugate_transpose_dynamic(adjt, &mut perm, &mut lu, full, n)
 }

@@ -1,10 +1,19 @@
 // build/build.rs
 
+#[cfg(feature = "gpu")]
+#[path = "../src/gpu/launch.rs"]
+mod launch;
+#[cfg(feature = "gpu")]
+#[path = "../src/determinant/bits/width.rs"]
+mod width;
+
 // Standard library imports.
 use std::env;
 use std::fmt::Write;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(feature = "gpu")]
+use std::process::Command;
 
 #[cfg(feature = "gnocc")]
 mod nocc {
@@ -494,6 +503,118 @@ fn generate_eval() {
         .unwrap_or_else(|e| panic!("failed to write generated dispatch.rs: {e}"));
 }
 
+/// Compile each `.cu` source below `src/` to three fatbins under `OUT_DIR`. For example,
+/// `fatbins!` loads `x/device.{dd,dz,zz}.fatbin` for `src/x/device.cu`.
+/// Compiling the fixed-rank Wick specialisations from PTX at first use is expensive. A fatbin
+/// packages native code for every architecture in `CUDA_ARCHS` (8.6 and 9.0 by default) with
+/// PTX for the newest target, so newer GPUs can still compile it using the driver. Line tables
+/// let Nsight Compute attribute counters to the CUDA sources.
+/// `NVCC` overrides the compiler. Cargo tracks the source tree recursively, including additions
+/// and removals. Headers are included relative to `src/` and compiled with their users.
+/// # Arguments:
+/// - None.
+/// # Returns:
+/// - `()`: Writes three fatbins per CUDA source under `OUT_DIR`.
+/// # Panics
+/// - If `CUDA_ARCHS` is malformed, the source tree cannot be read, or `nvcc` cannot run or fails.
+#[cfg(feature = "gpu")]
+fn compile_gpu_kernels() {
+    println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=CUDA_ARCHS");
+
+    // Share the bitstring layout and launch dimensions with the Rust code.
+    let maxexcit = maxexcit();
+    let words = width::WORDS;
+    let threads = launch::THREADS;
+    let warp = launch::WARP;
+
+    // Output root and compiler.
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
+    let nvcc = env::var("NVCC").unwrap_or_else(|_| "nvcc".to_string());
+
+    // Native code for each compute capability `CUDA_ARCHS` lists, `86 90` by default, and PTX of
+    // the newest for any newer GPU. An empty list leaves only compute 8.6 PTX, which the driver
+    // compiles on the first run, for machines without the memory to compile natively.
+    let archs = env::var("CUDA_ARCHS").unwrap_or_else(|_| "86 90".to_string());
+    let mut archs = archs
+        .split_whitespace()
+        .map(|arch| {
+            arch.parse::<u32>()
+                .unwrap_or_else(|e| panic!("invalid CUDA_ARCHS entry {arch}: {e}"))
+        })
+        .collect::<Vec<u32>>();
+    archs.sort_unstable();
+
+    // `-gencode` targets: `sm_{arch}` for each, then `compute_{newest}` PTX.
+    let mut gencode = archs
+        .iter()
+        .map(|arch| format!("arch=compute_{arch},code=sm_{arch}"))
+        .collect::<Vec<String>>();
+    let newest = archs.last().copied().unwrap_or(86);
+    gencode.push(format!("arch=compute_{newest},code=compute_{newest}"));
+
+    // Cargo reruns this script when any source or header changes, including new files.
+    // Only CUDA translation units need their own compiler invocation.
+    println!("cargo:rerun-if-changed=src");
+    let mut sources = Vec::new();
+    let mut pending = vec![PathBuf::from("src")];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).expect("cannot read the source tree") {
+            let path = entry.expect("cannot read a source entry").path();
+
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "cu") {
+                sources.push(path);
+            }
+        }
+    }
+
+    // The first BLAS letter names the host scalar `T` of the integrals and intermediates,
+    // the second the Krylov vector scalar `R`. `d` means real and `z` means complex.
+    let pairings: [(&str, &[&str]); 3] = [
+        ("dd", &[]),
+        ("dz", &["-DKRYLOV_COMPLEX"]),
+        ("zz", &["-DCHEMISTRY_COMPLEX", "-DKRYLOV_COMPLEX"]),
+    ];
+
+    for source in sources {
+        for (pairing, defines) in pairings {
+            // `OUT_DIR/<path>.<pairing>.fatbin`, its directory created first.
+            let fatbin = out
+                .join(source.strip_prefix("src").expect("CUDA source outside src"))
+                .with_extension(format!("{pairing}.fatbin"));
+            fs::create_dir_all(fatbin.parent().expect("fatbin has no directory"))
+                .expect("cannot create the fatbin directory");
+
+            // Each target needs its own flag. Flatten the pairs to `-gencode target1
+            // -gencode target2 ...` so each flag and value is a separate compiler argument.
+            let status = Command::new(&nvcc)
+                .args(["--fatbin", "-O3", "-std=c++17", "-lineinfo", "-Isrc"])
+                .args(gencode.iter().flat_map(|code| ["-gencode", code.as_str()]))
+                .arg(format!("-DMAXEXCIT={maxexcit}"))
+                .arg(format!("-DWORDS={words}"))
+                .arg(format!("-DTHREADS={threads}"))
+                .arg(format!("-DWARP={warp}"))
+                .args(defines)
+                .arg("-o")
+                .arg(&fatbin)
+                .arg(&source)
+                .status()
+                .unwrap_or_else(|e| {
+                    panic!("could not run {nvcc}: {e}; install the CUDA toolkit or set NVCC")
+                });
+
+            if !status.success() {
+                panic!(
+                    "{nvcc} failed to compile {} for {pairing}",
+                    source.display()
+                );
+            }
+        }
+    }
+}
+
 /// Generate fixed-rank Wick source and optional NOCC term data.
 /// # Arguments:
 /// - None.
@@ -506,4 +627,7 @@ fn main() {
 
     #[cfg(feature = "gnocc")]
     nocc::run();
+
+    #[cfg(feature = "gpu")]
+    compile_gpu_kernels();
 }

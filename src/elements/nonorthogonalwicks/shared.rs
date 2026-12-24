@@ -16,7 +16,7 @@ use crate::determinant::ParentDeterminant;
 use crate::elements::nonorthogonalwicks::types::{PairBranches, PairOffset};
 use crate::elements::nonorthogonalwicks::{
     DiffSpinBuild, DiffSpinMeta, PairMeta, PairZeroCounts, SameSpinBuild, SameSpinMeta,
-    WICKS_DISK_CACHE_VERSION, WicksDiskMeta, WicksRma, WicksShared, WicksView,
+    WICKSDISKCACHEVERSION, WicksDiskMeta, WicksRma, WicksShared, WicksView,
 };
 use crate::elements::nonorthogonalwicks::{
     assign_offsets, create_wicks_mmap, load_wicks_mmap, write_diff_spin, write_hcol0,
@@ -189,7 +189,7 @@ pub fn build_wicks_shared<T: NOCIScalar>(
         );
     }
 
-    match input.wicks.storage {
+    let wicks = match input.wicks.storage {
         crate::input::WicksStorage::RAM => {
             // Allocate one slab per shared-memory node; only its local leader populates it.
             let shared = Sharedffi::allocate(world, nbytes);
@@ -318,7 +318,7 @@ pub fn build_wicks_shared<T: NOCIScalar>(
 
                 let view = wicks.view();
                 let disk_meta = WicksDiskMeta::<T> {
-                    version: WICKS_DISK_CACHE_VERSION,
+                    version: WICKSDISKCACHEVERSION,
                     nref: view.nref,
                     slab_len: view.slab_len,
                     off: view.off.clone(),
@@ -332,7 +332,18 @@ pub fn build_wicks_shared<T: NOCIScalar>(
             shared.barrier();
             load_wicks_mmap::<T>(&slab_path, &meta_path).unwrap()
         }
-    }
+    };
+
+    // The GPU copy is made as soon as the intermediates exist, so every NOCI matrix and density
+    // can use it; the generalised-Fock intermediates follow each `update_wicks_fock`.
+    #[cfg(feature = "gpu")]
+    let wicks = {
+        let mut wicks = wicks;
+        wicks.update_device();
+        wicks
+    };
+
+    wicks
 }
 
 /// Update the Wick's intermediates required for fast Fock matrix element evaluation, as these
@@ -395,4 +406,8 @@ pub(crate) fn update_wicks_fock<T: NOCIScalar>(
             }
         }
     }
+
+    // The GPU copy follows the same update.
+    #[cfg(feature = "gpu")]
+    wicks.update_device();
 }

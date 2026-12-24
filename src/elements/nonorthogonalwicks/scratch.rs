@@ -104,18 +104,6 @@ impl<T> Default for Vec1<T> {
     }
 }
 
-impl<T> Vec1<T> {
-    /// Return the active work values as a mutable slice.
-    /// # Arguments:
-    /// - `self`: Reusable work vector.
-    /// # Returns
-    /// - `&mut [T]`: Mutable slice containing the active values.
-    #[inline(always)]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.data[..self.len]
-    }
-}
-
 impl<T: Clone + From<f64>> Vec1<T> {
     /// Ensure that the backing allocation can hold `len` values and set the logical length.
     /// Newly allocated entries are initialised to zero.
@@ -338,19 +326,18 @@ pub struct WickScratch<T: NOCIScalar> {
     pub adjt_deta_mix_minor: Vec2<T>,
     pub adjt_detb_mix_minor: Vec2<T>,
 
-    /// Inverse-singular-value workspace used by the SVD fallback for
-    /// `\mathbf D_{\mathrm{ov}}.`
-    pub invs: Vec1<f64>,
-    /// Inverse-singular-value workspace used by the SVD fallback for
+    /// Row and column orders of the complete-pivot factorisation of `\mathbf D_{\mathrm{ov}}.`
+    pub perm: IndexVec,
+    /// Row and column orders of the complete-pivot factorisation of
     /// `\mathbf D_{\alpha,\mathrm{ov}}.`
-    pub invsla: Vec1<f64>,
-    /// Inverse-singular-value workspace used by the SVD fallback for
+    pub permla: IndexVec,
+    /// Row and column orders of the complete-pivot factorisation of
     /// `\mathbf D_{\beta,\mathrm{ov}}.`
-    pub invslb: Vec1<f64>,
-    // Retained inverse-singular-value workspaces for the unused minor kernels.
-    pub invslm1: Vec1<f64>,
-    pub invslam1: Vec1<f64>,
-    pub invslbm1: Vec1<f64>,
+    pub permlb: IndexVec,
+    // Retained factorisation orders for the unused minor kernels.
+    pub permlm1: IndexVec,
+    pub permlam1: IndexVec,
+    pub permlbm1: IndexVec,
 
     /// `LU-factorisation workspace used for \mathbf D_{\mathrm{ov}}.`
     pub lu: Vec2<T>,
@@ -417,12 +404,12 @@ impl<T: NOCIScalar> Default for WickScratch<T> {
             adjt_detb_mix_minor: Vec2::default(),
 
             // Singular-value and LU workspaces for determinant/cofactor evaluation.
-            invs: Vec1::default(),
-            invsla: Vec1::default(),
-            invslb: Vec1::default(),
-            invslm1: Vec1::default(),
-            invslam1: Vec1::default(),
-            invslbm1: Vec1::default(),
+            perm: IndexVec::default(),
+            permla: IndexVec::default(),
+            permlb: IndexVec::default(),
+            permlm1: IndexVec::default(),
+            permlam1: IndexVec::default(),
+            permlbm1: IndexVec::default(),
             lu: Vec2::default(),
             lua: Vec2::default(),
             lub: Vec2::default(),
@@ -480,12 +467,12 @@ impl<T: NOCIScalar> WickScratch<T> {
         self.dv.ensure(l);
         self.v1.ensure(l);
         self.dv1.ensure(l);
-        self.invs.ensure(l);
+        self.perm.ensure(2 * l);
         self.lu.ensure(l, l);
 
         let lm1 = l.saturating_sub(1);
         self.dv1m.ensure(lm1);
-        self.invslm1.ensure(lm1);
+        self.permlm1.ensure(2 * lm1);
         self.det_mix2.ensure(lm1, lm1);
         self.jslice2.ensure(lm1, lm1);
         self.adjt_det2.ensure(lm1, lm1);
@@ -519,13 +506,13 @@ impl<T: NOCIScalar> WickScratch<T> {
         self.v1a.ensure(la);
         self.dv1a.ensure(la);
         self.iislicea.ensure(la, la);
-        self.invsla.ensure(la);
+        self.permla.ensure(2 * la);
         self.lua.ensure(la, la);
 
         let lam1 = la.saturating_sub(1);
         self.deta_mix_minor.ensure(lam1, lam1);
         self.adjt_deta_mix_minor.ensure(lam1, lam1);
-        self.invslam1.ensure(lam1);
+        self.permlam1.ensure(2 * lam1);
 
         self.detb0.ensure(lb, lb);
         self.detb1.ensure(lb, lb);
@@ -534,12 +521,12 @@ impl<T: NOCIScalar> WickScratch<T> {
         self.v1b.ensure(lb);
         self.dv1b.ensure(lb);
         self.iisliceb.ensure(lb, lb);
-        self.invslb.ensure(lb);
+        self.permlb.ensure(2 * lb);
         self.lub.ensure(lb, lb);
 
         let lbm1 = lb.saturating_sub(1);
         self.detb_mix_minor.ensure(lbm1, lbm1);
         self.adjt_detb_mix_minor.ensure(lbm1, lbm1);
-        self.invslbm1.ensure(lbm1);
+        self.permlbm1.ensure(2 * lbm1);
     }
 }

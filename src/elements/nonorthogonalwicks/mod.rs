@@ -47,20 +47,22 @@ mod view;
 pub use storage::WicksShared;
 pub use view::WicksView;
 
+// Public function re-exports.
+pub use shared::build_wicks_shared;
+
 // Crate-visible type re-exports.
 pub(crate) use build::{DiffSpinBuild, SINGULARTOL, SameSpinBuild};
 pub(crate) use eval::{OneBodyFactor, OverlapFactor, SpinFactor, SpinFactorRow, SpinStringSources};
 #[cfg(feature = "gnocc")]
 pub(crate) use scratch::WickScratch;
 pub(crate) use scratch::WickScratchSpin;
-pub(crate) use storage::{WICKS_DISK_CACHE_VERSION, WicksDiskMeta, WicksRma};
+pub(crate) use storage::{WICKSDISKCACHEVERSION, WicksDiskMeta, WicksRma};
 pub(crate) use types::{DiffSpinMeta, PairMeta, PairZeroCounts, SameSpinMeta};
 #[cfg(feature = "gnocc")]
 pub(crate) use view::SameSpinView;
 pub(crate) use view::WicksPairView;
-
-// Public function re-exports.
-pub use shared::build_wicks_shared;
+#[cfg(feature = "gpu")]
+pub(crate) use view::{DeviceRdmFundamentals, DeviceWicks};
 
 // Crate-visible function re-exports.
 pub(crate) use eval::{xw_hamiltonian_overlap_prepared_batched, xw_spin_factor_row};

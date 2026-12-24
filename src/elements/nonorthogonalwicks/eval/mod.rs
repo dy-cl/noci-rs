@@ -23,3 +23,7 @@ pub(crate) use batch::xw_spin_factor_row;
 pub(crate) use hamiltonian::xw_hamiltonian_overlap_prepared_batched;
 pub(crate) use overlap::xw_overlap_prepared;
 pub(crate) use rdm::xw_rdmk_same_prepared_batched;
+
+// Restricted function re-exports.
+#[cfg(feature = "gpu")]
+pub(in crate::elements::nonorthogonalwicks) use helpers::extend_rdm_d;
