@@ -112,8 +112,7 @@ pub(super) fn apply_two_body_factorised_device<T: NOCIScalar>(
         let scalars = (T::from_real(1.), T::from_real(0.));
         blas.gemm(
             (false, false),
-            (t1, s2, s1),
-            (s1, s2, s2),
+            ((t1, s2, s1), (s1, s2, s2)),
             (&a, &rect),
             scalars,
             (3, [0, s1 * s2, t1 * s2]),
@@ -121,8 +120,7 @@ pub(super) fn apply_two_body_factorised_device<T: NOCIScalar>(
         );
         blas.gemm(
             (false, true),
-            (t1, t2, s2),
-            (s2, s2, t2),
+            ((t1, t2, s2), (s2, s2, t2)),
             (&temp, &b),
             scalars,
             (3, [t1 * s2, 0, t1 * t2]),

@@ -154,8 +154,7 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         let mut out = unsafe { self.stream.alloc(m * n)? };
         self.blas.gemm(
             (false, false),
-            (m, n, k),
-            (k, n, n),
+            ((m, n, k), (k, n, n)),
             (a, b),
             (T::one(), T::zero()),
             (1, [0; 3]),
@@ -390,8 +389,7 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         let (o, n) = (self.nmo, self.nao);
         self.blas.gemm(
             (false, true),
-            (o, o, n),
-            (n, n, o),
+            ((o, o, n), (n, n, o)),
             (&right.xc_t, &tmp),
             (T::one(), T::zero()),
             (1, [0; 3]),

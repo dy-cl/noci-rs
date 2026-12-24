@@ -1378,13 +1378,5 @@ fn build_spin_one_body_factors<T: NOCIScalar>(
                 out: [overlap, fock],
             };
             xw_spin_factor_row(&OneBodyFactor, w, factors, scratch);
-
-            // The canonical Wick pair may have the source on the left. Restore
-            // `S_{ts} = S_{st}^*` and `F_{ts} = F_{st}^*` before applying `\lambda`.
-            if !target_left && T::LANES == 2 {
-                for value in row {
-                    *value = value.conj();
-                }
-            }
         });
 }
