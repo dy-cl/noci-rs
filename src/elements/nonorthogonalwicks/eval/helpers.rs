@@ -67,7 +67,7 @@ pub(super) struct Minor {
 pub(super) struct MCombinations {
     /// Next mask to yield.
     next: u64,
-    /// `2^L`, the first mask outside the distribution space.
+    /// Largest mask with at most `L` bits.
     limit: u64,
     /// Whether every mask has been yielded.
     done: bool,
@@ -87,9 +87,9 @@ impl MCombinations {
     ) -> Self {
         // The first mask sets the lowest m bits; the `m = 0` distribution is the empty mask.
         Self {
-            next: if m == 0 { 0 } else { (1u64 << m) - 1 },
-            limit: 1u64 << l,
-            done: m > l,
+            next: 1u64.checked_shl(m as u32).unwrap_or(0).wrapping_sub(1),
+            limit: 1u64.checked_shl(l as u32).unwrap_or(0).wrapping_sub(1),
+            done: m > l || m > u64::BITS as usize,
         }
     }
 }
@@ -117,9 +117,10 @@ impl Iterator for MCombinations {
 
         // Gosper's successor keeps `\operatorname{popcount}(x)=m` while increasing the mask.
         let c = x & x.wrapping_neg();
-        let r = x + c;
+        // At full width the final carry wraps to zero.
+        let r = x.wrapping_add(c);
         let successor = (((r ^ x) >> 2) / c) | r;
-        if successor < self.limit {
+        if r != 0 && successor <= self.limit {
             self.next = successor;
         } else {
             self.done = true;

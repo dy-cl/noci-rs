@@ -27,7 +27,9 @@ use crate::config::MAXEXCIT;
 use crate::determinant::{DeviceNOCISpace, NOCIIndex};
 use crate::elements::nonorthogonalwicks::{DeviceWicks, SpinStringSources};
 use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
-use crate::gpu::{Device, DeviceSlab, Fatbins, download, fatbins, threads, upload};
+use crate::gpu::{
+    BLOCKS, Device, DeviceSlab, Fatbins, THREADS, download, fatbins, threads, upload,
+};
 
 // Parent/sibling imports.
 use super::super::contracted::{
@@ -44,12 +46,6 @@ const KERNELS: Fatbins = fatbins!("noci/factorise/onebody/device");
 
 /// Side of the shared transpose tile in `transform_intermediate_device`.
 const TILE: usize = 32;
-
-/// Threads per block of the factor-row kernel.
-const THREADS: u32 = 128;
-
-/// Resident blocks per streaming multiprocessor the factor-row grid aims for.
-const BLOCKS: usize = 4;
 
 /// Parent-local spin indices and the original vector index `(a, b, I)`.
 type DeviceFactorEntries = Arc<CudaSlice<[u64; 3]>>;
@@ -491,7 +487,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             .map(|host| DeviceGeneratorContractions::new(stream, host))
             .transpose()?;
 
-        // The factor-row grid aims for `BLOCKS` resident blocks per multiprocessor, and the
+        // The factor-row grid launches up to `BLOCKS` blocks per multiprocessor, and the
         // diagonal pairs of orthonormal parents read their Slater-Condon integrals.
         let grid = (BLOCKS * device.sms).max(1) as u32;
         let orthogonal = DeviceOrthogonal::build_fock_mo_cache_device(stream, fock.fock_mocache)?;
@@ -609,7 +605,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     ///   GPU.
     /// # Errors:
     /// - A device operation fails during the contraction.
-    pub(crate) fn apply_one_body_device<R: NOCIScalar>(
+    pub(crate) fn apply_one_body_device<R: NOCIScalar + From<T>>(
         &self,
         wicks: Option<&DeviceWicks<T>>,
         x: &CudaSlice<R::Device>,
@@ -834,8 +830,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             // conjugate complex chemistry on either side of this first product.
             kernels.contracted.blas.gemm(
                 (false, false),
-                (parts * s2, 2 * t1, s1),
-                (s1, 2 * t1, 2 * t1),
+                ((parts * s2, 2 * t1, s1), (s1, 2 * t1, 2 * t1)),
                 (&*c, left),
                 (T::from_real(1.), T::from_real(0.)),
                 (1, [0; 3]),
@@ -864,8 +859,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             // `Y^Q = (\Theta^F + \lambda\Theta) (B^{QP})^T + \Theta (F^{\beta,QP})^T`.
             kernels.contracted.blas.gemm(
                 (false, true),
-                (parts * t1, t2, 2 * s2),
-                (2 * s2, 2 * s2, t2),
+                ((parts * t1, t2, 2 * s2), (2 * s2, 2 * s2, t2)),
                 (&*c, right),
                 (T::from_real(1.), T::from_real(0.)),
                 (1, [0; 3]),

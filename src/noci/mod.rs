@@ -29,6 +29,8 @@ mod factorise;
 mod matrix;
 
 // Public function re-exports.
+#[cfg(feature = "gpu")]
+pub use matrix::build_noci_hs_device;
 pub use matrix::{build_noci_hs, calculate_noci_energy};
 
 // Crate-visible type re-exports.

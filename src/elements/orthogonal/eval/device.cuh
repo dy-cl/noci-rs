@@ -18,39 +18,25 @@ struct DeviceOrthogonalParent {
     unsigned long long fock;
     /// One when the Hamiltonian integrals are in an orthonormal frame and copied.
     unsigned long long hamiltonian;
-    /// Number of molecular orbitals.
-    unsigned long long n;
-    /// Offset of the alpha Fock matrix, row-major `n x n`.
+    /// Number of alpha molecular orbitals.
+    unsigned long long na;
+    /// Number of beta molecular orbitals.
+    unsigned long long nb;
+    /// Offset of the alpha Fock matrix, row-major `na x na`.
     unsigned long long fa;
-    /// Offset of the beta Fock matrix, row-major `n x n`.
+    /// Offset of the beta Fock matrix, row-major `nb x nb`.
     unsigned long long fb;
-    /// Offset of the alpha one-electron matrix, row-major `n x n`.
+    /// Offset of the alpha one-electron matrix, row-major `na x na`.
     unsigned long long ha;
-    /// Offset of the beta one-electron matrix, row-major `n x n`.
+    /// Offset of the beta one-electron matrix, row-major `nb x nb`.
     unsigned long long hb;
-    /// Offset of the antisymmetrised alpha-alpha tensor `\langle pq||rs\rangle`, row-major `n^4`.
+    /// Offset of the antisymmetrised alpha-alpha tensor `\langle pq||rs\rangle`, row-major `na^4`.
     unsigned long long aa;
-    /// Offset of the antisymmetrised beta-beta tensor, row-major `n^4`.
+    /// Offset of the antisymmetrised beta-beta tensor, row-major `nb^4`.
     unsigned long long bb;
-    /// Offset of the alpha-beta Coulomb tensor `(pq|rs)`, row-major `n^4`.
+    /// Offset of the alpha-beta Coulomb tensor `(pq|rs)`, row-major `na x na x nb x nb`.
     unsigned long long ab;
 };
-
-/// @brief Apply `f` to every orbital an occupation holds, in ascending order, reading the bits
-/// directly rather than listing them.
-/// @tparam F Callable taking an orbital index.
-/// @param occupation Occupation bitstring.
-/// @param f Callable applied to each occupied orbital.
-template <typename F>
-__device__ void for_each_orbital(const unsigned long long *occupation, F f) {
-    for (int k = 0; k < WORDS; ++k) {
-        unsigned long long word = occupation[k];
-        while (word != 0) {
-            f(64 * k + __ffsll(word) - 1);
-            word &= word - 1;
-        }
-    }
-}
 
 /// @brief Excitation of the bra measured from the ket, the counterpart of `connection_data`.
 /// @param bra Bra determinant.
@@ -77,6 +63,7 @@ __device__ int connection_data(
         // Holes are occupied in the ket only, particles in the bra only.
         unsigned long long hole[WORDS];
         unsigned long long particle[WORDS];
+
         for (int k = 0; k < WORDS; ++k) {
             hole[k] = ket.occupation[spin][k] & ~bra.occupation[spin][k];
             particle[k] = bra.occupation[spin][k] & ~ket.occupation[spin][k];
@@ -129,14 +116,14 @@ __device__ void xw_fock_orthogonal(
     }
 
     // Alpha and beta Fock matrices `F^\sigma` of the parent.
-    unsigned long long n = parent.n;
+    const unsigned long long n[2] = {parent.na, parent.nb};
     const T *fock[2] = {integrals + parent.fa, integrals + parent.fb};
 
     if (total == 0) {
         // `F_xx = \sum_{i \in O_\alpha} F^\alpha_{ii} + \sum_{i \in O_\beta} F^\beta_{ii}`.
         T value = 0.0;
         for (int spin = 0; spin < 2; ++spin) {
-            for_each_orbital(ket.occupation[spin], [&](int i) { value += fock[spin][i * n + i]; });
+            for_each_orbital(ket.occupation[spin], [&](int i) { value += fock[spin][i * n[spin] + i]; });
         }
         *f = value;
         *s = 1.0;
@@ -145,7 +132,7 @@ __device__ void xw_fock_orthogonal(
 
     // `F_{a \leftarrow i} = p F^\sigma_{ai}` for the excited spin.
     int spin = ranks[0] == 1 ? 0 : 1;
-    *f = phase * fock[spin][particles[spin][0] * n + holes[spin][0]];
+    *f = phase * fock[spin][particles[spin][0] * n[spin] + holes[spin][0]];
 }
 
 /// @brief Hamiltonian and overlap elements of one same-parent pair, the counterpart of
@@ -178,10 +165,15 @@ __device__ void xw_hamiltonian_orthogonal(
     }
 
     // One-electron `h^\sigma`, same-spin `\langle pq||rs\rangle` and alpha-beta `(pq|rs)`.
-    unsigned long long n = parent.n;
+    const unsigned long long n[2] = {parent.na, parent.nb};
     const T *one[2] = {integrals + parent.ha, integrals + parent.hb};
     const T *same[2] = {integrals + parent.aa, integrals + parent.bb};
     const T *ab = integrals + parent.ab;
+
+    // The mixed tensor has shape `na x na x nb x nb`, as in `hamiltonian.rs`.
+    auto opposite = [&](int p, int q, int r, int t) {
+        return ((p * parent.na + q) * parent.nb + r) * parent.nb + t;
+    };
 
     if (total == 0) {
         // `H_xx = E_nuc + \sum_{i\sigma} h^\sigma_{ii}
@@ -190,21 +182,21 @@ __device__ void xw_hamiltonian_orthogonal(
         // Start from the nuclear repulsion and one-electron part.
         T value = enuc;
         for (int spin = 0; spin < 2; ++spin) {
-            for_each_orbital(ket.occupation[spin], [&](int i) { value += one[spin][i * n + i]; });
+            for_each_orbital(ket.occupation[spin], [&](int i) { value += one[spin][i * n[spin] + i]; });
         }
 
         // Same-spin part `\frac12 \sum_{ij\sigma} \langle ii||jj\rangle`.
         for (int spin = 0; spin < 2; ++spin) {
             for_each_orbital(ket.occupation[spin], [&](int i) {
                 for_each_orbital(ket.occupation[spin], [&](int j) {
-                    value += 0.5 * same[spin][idx4(n, i, i, j, j)];
+                    value += 0.5 * same[spin][idx4(n[spin], i, i, j, j)];
                 });
             });
         }
 
         // Alpha-beta part `\sum_{i \in O_\alpha, j \in O_\beta} (ii|jj)`.
         for_each_orbital(ket.occupation[0], [&](int i) {
-            for_each_orbital(ket.occupation[1], [&](int j) { value += ab[idx4(n, i, i, j, j)]; });
+            for_each_orbital(ket.occupation[1], [&](int j) { value += ab[opposite(i, i, j, j)]; });
         });
 
         *h = value;
@@ -222,16 +214,18 @@ __device__ void xw_hamiltonian_orthogonal(
         int a = particles[spin][0];
 
         // One-electron term and the same-spin sum over `j \neq i`.
-        T value = one[spin][a * n + i];
+        T value = one[spin][a * n[spin] + i];
         for_each_orbital(ket.occupation[spin], [&](int j) {
             if (j != i) {
-                value += same[spin][idx4(n, a, i, j, j)];
+                value += same[spin][idx4(n[spin], a, i, j, j)];
             }
         });
 
-        // Opposite-spin sum, with the alpha index pair first in `(pq|rs)`.
+        // As in `hamiltonian.rs`, the stored Coulomb block orders a mixed double as
+        // `(ai|jb)`. For a beta single the alpha spectator supplies `jj` and the beta
+        // hole precedes the particle, giving `(jj|ia)` even for complex orbitals.
         for_each_orbital(ket.occupation[other], [&](int j) {
-            value += spin == 0 ? ab[idx4(n, a, i, j, j)] : ab[idx4(n, j, j, i, a)];
+            value += spin == 0 ? ab[opposite(a, i, j, j)] : ab[opposite(j, j, i, a)];
         });
 
         *h = phase * value;
@@ -246,8 +240,8 @@ __device__ void xw_hamiltonian_orthogonal(
         int a = particles[spin][0];
         int b = particles[spin][1];
 
-        *h = phase * same[spin][idx4(n, a, i, j, b)];
+        *h = phase * same[spin][idx4(n[spin], a, i, j, b)];
     } else {
-        *h = phase * ab[idx4(n, particles[0][0], holes[0][0], holes[1][0], particles[1][0])];
+        *h = phase * ab[opposite(particles[0][0], holes[0][0], holes[1][0], particles[1][0])];
     }
 }

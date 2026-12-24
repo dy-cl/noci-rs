@@ -2,8 +2,8 @@
 // CUDA kernels of `noci_density_device` in `device.rs`, the GPU counterpart of `noci_density` in
 // `density.rs`: `\tilde D^\alpha = \sum_{ij} c_i^* c_j \tilde\Gamma^\alpha_{ij} S^\beta_{ij}` and
 // likewise `\tilde D^\beta`, the covariant densities the host raises with `\mathbf S^{-1}`.
-// `spin_transition_overlaps` forms the spin overlaps `S^\sigma_{ij}` of every pair, the `s` of
-// `SpinTransition`, from which the host weighs the pairs whose density it would form;
+// `spin_transition_weights` forms the spin overlaps `S^\sigma_{ij}` of every pair, the `s` of
+// `SpinTransition`, then screens and weights each pair on the GPU.
 // `noci_density` sums the weighted transition densities of one spin, one AO element per block.
 // Each pair takes the rules `SpinTransition::new` chooses: the Slater-Condon rules for two
 // determinants of one parent, and the extended Wick theorem otherwise. `build/build.rs` compiles
@@ -11,14 +11,11 @@
 
 #include "elements/nonorthogonalwicks/eval/device.cuh"
 
-/// Threads per block of `noci_density`, matching `THREADS` in `device.rs`.
-#define THREADS 128
-
 /// @brief Offsets of one parent's lowered orbitals `\tilde C = \mathbf S C` in the device slab,
 /// laid out as `DeviceLoweredOrbitals` in `device.rs`; each matrix is row-major `nao x nmo`.
 struct DeviceLoweredOrbitals {
     /// Number of molecular orbitals.
-    unsigned long long nmo;
+    unsigned long long nmo[2];
     /// Offset of the alpha orbitals.
     unsigned long long alpha;
     /// Offset of the beta orbitals.
@@ -50,7 +47,7 @@ __device__ T calculate_spin_transition_pair_orthogonal(
     int nu
 ) {
     // This spin's lowered orbitals `\tilde C`, row-major `nao x nmo`.
-    unsigned long long nmo = parent.nmo;
+    unsigned long long nmo = parent.nmo[s];
     const T *c = lowered + (s == 0 ? parent.alpha : parent.beta);
 
     // Holes, occupied in the ket but not the bra, and particles, occupied in the bra but not the
@@ -225,19 +222,23 @@ __device__ T calculate_spin_transition_pair_wicks(
 /// @param slab Device slab of `DeviceWicks`.
 /// @param states Determinants of the state.
 /// @param nstate Number of determinants.
+/// @param c State coefficients.
+/// @param tol Overlap screening threshold.
 /// @param scratch Wick scratch of every thread of the grid.
 /// @param lmax Largest contraction order of either spin.
-/// @param overlaps Overlaps to write, `S^\alpha` then `S^\beta` for pair `i n + j`.
-extern "C" __global__ void spin_transition_overlaps(
+/// @param weights Screened weights, one contiguous array per spin.
+extern "C" __global__ void spin_transition_weights(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
     unsigned long long nref,
     const T *slab,
     const DeviceDeterminant *states,
     unsigned long long nstate,
+    const T *c,
+    double tol,
     T *scratch,
     unsigned long long lmax,
-    T *overlaps
+    T *weights
 ) {
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
@@ -255,7 +256,7 @@ extern "C" __global__ void spin_transition_overlaps(
             T overlap = 0.0;
 
             // One parent: `S^\sigma_{ij} = \delta` of the two occupations. Otherwise the Wick
-            // spin factor, discarding its Fock part.
+            // overlap alone, as in `calculate_spin_transition_pair_wicks`.
             if (bra.parent == ket.parent) {
                 int differing = 0;
                 for (int word = 0; word < WORDS; ++word) {
@@ -263,13 +264,15 @@ extern "C" __global__ void spin_transition_overlaps(
                 }
                 overlap = differing == 0 ? 1.0 : 0.0;
             } else {
-                T fock;
-                xw_spin_factor(
+                overlap = xw_overlap(
                     pairs[bra.parent * nref + ket.parent], combinations, slab,
-                    spin_string(bra, s), spin_string(ket, s), s, w, &overlap, &fock);
+                    spin_string(bra, s), spin_string(ket, s), s, w);
             }
 
-            overlaps[2 * k + s] = overlap;
+            // Spin `s` supplies the spectator overlap for the other spin's density.
+            weights[(1 - s) * nstate * nstate + k] = magnitude(overlap) > tol
+                ? conjugate(c[k / nstate]) * c[k % nstate] * overlap
+                : T(0.0);
         }
     }
 }
@@ -287,9 +290,8 @@ extern "C" __global__ void spin_transition_overlaps(
 /// @param orbitals Lowered orbitals of each parent.
 /// @param lowered Slab of the lowered orbitals.
 /// @param states Determinants of the state.
-/// @param transitions Bra and ket state of each weighted pair.
 /// @param weights Weight `w_t` of each pair.
-/// @param ntransition Number of weighted pairs.
+/// @param nstate Number of determinants.
 /// @param s `0` for alpha, `1` for beta.
 /// @param nao Number of AO basis functions.
 /// @param scratch Wick scratch of every thread of the grid.
@@ -305,9 +307,8 @@ extern "C" __global__ void noci_density(
     const DeviceLoweredOrbitals *orbitals,
     const T *lowered,
     const DeviceDeterminant *states,
-    const unsigned long long *transitions,
     const T *weights,
-    unsigned long long ntransition,
+    unsigned long long nstate,
     int s,
     unsigned long long nao,
     T *scratch,
@@ -316,7 +317,7 @@ extern "C" __global__ void noci_density(
     T *density
 ) {
     // Shared memory holds no type with a constructor, so the buffer is raw storage for `T`.
-    __shared__ alignas(T) unsigned char storage[THREADS * sizeof(T)];
+    __shared__ alignas(T) unsigned char storage[THREADS / WARP * sizeof(T)];
     T *shared = reinterpret_cast<T *>(storage);
 
     // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
@@ -332,32 +333,27 @@ extern "C" __global__ void noci_density(
         // This thread's share of the pairs, `\sum_t w_t \tilde\Gamma^\sigma_{\mu\nu}(i_t, j_t)`,
         // by the Slater-Condon rules within one parent and the Wick theorem otherwise.
         T sum = 0.0;
-        for (unsigned long long t = threadIdx.x; t < ntransition; t += THREADS) {
-            const DeviceDeterminant bra = states[transitions[2 * t]];
-            const DeviceDeterminant ket = states[transitions[2 * t + 1]];
+        for (unsigned long long t = threadIdx.x; t < nstate * nstate; t += THREADS) {
+            T weight = weights[s * nstate * nstate + t];
+            if (weight == T(0.0)) {
+                continue;
+            }
+
+            const DeviceDeterminant bra = states[t / nstate];
+            const DeviceDeterminant ket = states[t % nstate];
             T gamma = bra.parent == ket.parent
                 ? calculate_spin_transition_pair_orthogonal(
                       orbitals[bra.parent], lowered, bra, ket, s, mu, nu)
                 : calculate_spin_transition_pair_wicks(
                       pairs[bra.parent * nref + ket.parent], combinations, fundamentals, rdm,
                       bra, ket, s, mu, nu, w, tol);
-            sum += weights[t] * gamma;
+            sum += weight * gamma;
         }
 
-        // Sum the shares in a fixed tree.
-        shared[threadIdx.x] = sum;
-        __syncthreads();
-        for (int stride = THREADS / 2; stride > 0; stride /= 2) {
-            if (threadIdx.x < stride) {
-                shared[threadIdx.x] += shared[threadIdx.x + stride];
-            }
-            __syncthreads();
-        }
-
-        // Thread zero writes the element; every thread waits before `shared` is reused.
+        // One partial sum per warp, followed by a single warp reduction.
+        T total = block_sum(sum, shared);
         if (threadIdx.x == 0) {
-            density[e] = shared[0];
+            density[e] = total;
         }
-        __syncthreads();
     }
 }
