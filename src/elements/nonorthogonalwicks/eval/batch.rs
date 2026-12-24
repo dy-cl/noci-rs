@@ -444,7 +444,14 @@ impl<F: SpinFactor<K>, T: NOCIScalar, const K: usize> LaneBatch
         let phase = T::from_real(self.row.target.phase * self.row.sources.states[position].phase);
 
         for (out, value) in self.row.out.iter_mut().zip(values) {
-            out[column] = phase * value;
+            // A canonical pair with the source on the left yields `M_{st}`. Restore
+            // `M_{ts} = M_{st}^*` for both Hermitian factors before applying any shift.
+            let factor = if self.row.target_left {
+                value
+            } else {
+                value.conj()
+            };
+            out[column] = phase * factor;
         }
     }
 }

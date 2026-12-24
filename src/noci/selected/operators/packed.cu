@@ -4,8 +4,7 @@
 #include "gpu/scalar.cuh"
 
 constexpr int TILE = 128;
-constexpr int WARP = 32;
-constexpr int WARPS = 4;
+constexpr int WARPS = THREADS / WARP;
 
 /// @brief Contract one upper-triangular tile. Each warp accumulates rows and their
 /// conjugate column contributions from the same loads. Each tile owns its output slots.
