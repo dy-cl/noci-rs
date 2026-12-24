@@ -23,13 +23,9 @@ use crate::determinant::ParentDeterminant;
 use crate::gpu::Device;
 
 // Parent/sibling imports.
+use super::super::build::SAMESPINJBRANCHES;
 use super::super::eval::extend_rdm_d;
 use super::WicksView;
-
-/// Sum of the assignments `(m_1, m_2, m_{\text{other}}, m_{\text{fixed}})` of each stored
-/// same-spin `\mathcal J` slot, in the order of `jslot`. A slot is stored when its sum is at most
-/// `m`.
-const JSUM: [usize; 10] = [0, 1, 1, 2, 2, 2, 3, 2, 3, 4];
 
 /// Same-spin intermediates of one combination: offsets into the device slab, stored blocks only,
 /// and scalars in their GPU layout `S`, matching the CUDA struct of the same name.
@@ -86,7 +82,8 @@ pub(crate) struct DeviceWicksMixed<S> {
     vba0: [[S; 2]; 2],
 }
 
-/// Intermediates of one near-zero branch combination of a reference pair.
+/// Intermediates of one near-zero branch combination of a reference pair. `S` is
+/// `T::Device`, the GPU representation of the chemistry scalar `T`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DeviceWicksCombination<S> {
@@ -192,52 +189,67 @@ impl<T: NOCIScalar> DeviceWicks<T> {
                     nb: branches.nb as u64,
                 });
 
-                for ia in 0..branches.na {
-                    for ib in 0..branches.nb {
+                // Each same-spin tensor depends only on its own branch. Reuse the
+                // offsets across combinations, as in `assign_same_spin` in `layout.rs`.
+                let mut spins = [
+                    vec![DeviceWicksSpin::default(); branches.na],
+                    vec![DeviceWicksSpin::default(); branches.nb],
+                ];
+                for (s, records) in spins.iter_mut().enumerate() {
+                    for (k, record) in records.iter_mut().enumerate() {
+                        let spin = if s == 0 {
+                            view.combination(idx, k, 0, false).aa
+                        } else {
+                            view.combination(idx, 0, k, false).bb
+                        };
+
+                        // Dimensions and the phased reduced overlap `{}^{xw}\tilde S`.
+                        record.m = spin.m as u64;
+                        record.nmo = spin.nmo as u64;
+                        record.nocc = spin.nocc as u64;
+                        record.pref = (spin.phase * T::from_real(spin.tilde_s_prod)).to_device();
+
+                        // `X^{(m_i)}`, `Y^{(m_i)}`, `F_0^{(m_i)}`, `\mathcal F^{(m_i,m_j)}`
+                        // and `\mathcal V^{(m_i,m_j,m_k)}` for every endpoint.
+                        for mi in 0..2 {
+                            record.x[mi] = push(spin.x_slice(mi));
+                            record.y[mi] = push(spin.y_slice(mi));
+                            record.f0f[mi] = spin.f0f[mi].to_device();
+                            record.f0h[mi] = spin.f0h[mi].to_device();
+                            for mj in 0..2 {
+                                record.ff[mi][mj] = push(spin.ff_t_slice(mi, mj));
+                                record.fh[mi][mj] = push(spin.fh_t_slice(mi, mj));
+                                for mk in 0..2 {
+                                    record.v[mi][mj][mk] = push(spin.v_t_slice(mi, mj, mk));
+                                }
+                            }
+                        }
+
+                        // Only the `\mathcal J` slots whose assignments sum to at most `m`.
+                        for (slot, &(a, b, c, d)) in SAMESPINJBRANCHES.iter().enumerate() {
+                            if a + b + c + d <= spin.m {
+                                record.j[slot] = push(spin.j_slice(slot));
+                            }
+                        }
+
+                        for (v0, value) in record.v0.iter_mut().zip(&spin.v0) {
+                            *v0 = value.to_device();
+                        }
+                    }
+                }
+
+                // The mixed-spin tensors and the combined one-column terms depend on both spins.
+                for (ia, &alpha) in spins[0].iter().enumerate() {
+                    for (ib, &beta) in spins[1].iter().enumerate() {
                         let pair = view.combination(idx, ia, ib, false);
                         let (ma, mb) = (pair.aa.m, pair.bb.m);
-                        let mut combination = DeviceWicksCombination::default();
-
-                        for (record, spin) in combination.spin.iter_mut().zip([&pair.aa, &pair.bb])
-                        {
-                            // Dimensions and the phased reduced overlap `{}^{xw}\tilde S`.
-                            record.m = spin.m as u64;
-                            record.nmo = spin.nmo as u64;
-                            record.nocc = spin.nocc as u64;
-                            record.pref =
-                                (spin.phase * T::from_real(spin.tilde_s_prod)).to_device();
-
-                            // `X^{(m_i)}`, `Y^{(m_i)}`, `F_0^{(m_i)}`, `\mathcal F^{(m_i,m_j)}`
-                            // and `\mathcal V^{(m_i,m_j,m_k)}` for every endpoint.
-                            for mi in 0..2 {
-                                record.x[mi] = push(spin.x_slice(mi));
-                                record.y[mi] = push(spin.y_slice(mi));
-                                record.f0f[mi] = spin.f0f[mi].to_device();
-                                record.f0h[mi] = spin.f0h[mi].to_device();
-                                for mj in 0..2 {
-                                    record.ff[mi][mj] = push(spin.ff_t_slice(mi, mj));
-                                    record.fh[mi][mj] = push(spin.fh_t_slice(mi, mj));
-                                    for mk in 0..2 {
-                                        record.v[mi][mj][mk] = push(spin.v_t_slice(mi, mj, mk));
-                                    }
-                                }
-                            }
-
-                            // Only the `\mathcal J` slots whose assignments sum to at most `m`.
-                            for (slot, &sum) in JSUM.iter().enumerate() {
-                                if sum <= spin.m {
-                                    record.j[slot] = push(spin.j_slice(slot));
-                                }
-                            }
-
-                            // `\mathcal H` exists only when both spins have `m = 0`.
-                            if ma == 0 && mb == 0 {
-                                record.hcol0 = push(spin.hcol0_t_slice());
-                            }
-
-                            for (v0, value) in record.v0.iter_mut().zip(&spin.v0) {
-                                *v0 = value.to_device();
-                            }
+                        let mut combination = DeviceWicksCombination {
+                            spin: [alpha, beta],
+                            mixed: DeviceWicksMixed::default(),
+                        };
+                        if ma == 0 && mb == 0 {
+                            combination.spin[0].hcol0 = push(pair.aa.hcol0_t_slice());
+                            combination.spin[1].hcol0 = push(pair.bb.hcol0_t_slice());
                         }
 
                         // Mixed-spin reference elements and one-column `\mathcal V` blocks.
@@ -322,6 +334,11 @@ impl<T: NOCIScalar> DeviceWicks<T> {
                             // `F_0^{(m_i)}` in the host record, `\mathcal F^{(m_i,m_j)}` over its
                             // block of the slab.
                             record.spin[s].f0f[mi] = spin.f0f[mi].to_device();
+                            // Refresh a shared spin block only on its first occurrence.
+                            if (s == 0 && ib != 0) || (s == 1 && ia != 0) {
+                                continue;
+                            }
+
                             for mj in 0..2 {
                                 let block = spin.ff_t_slice(mi, mj);
                                 let values =

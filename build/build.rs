@@ -1,5 +1,12 @@
 // build/build.rs
 
+#[cfg(feature = "gpu")]
+#[path = "../src/gpu/launch.rs"]
+mod launch;
+#[cfg(feature = "gpu")]
+#[path = "../src/determinant/bits/width.rs"]
+mod width;
+
 // Standard library imports.
 use std::env;
 use std::fmt::Write;
@@ -496,23 +503,14 @@ fn generate_eval() {
         .unwrap_or_else(|e| panic!("failed to write generated dispatch.rs: {e}"));
 }
 
-/// Compile every CUDA source under `src/` to fatbins for the `gpu` feature, written under
-/// `OUT_DIR` at the source's path, one per pairing of chemistry and Krylov scalar named by its
-/// BLAS letters, so `src/x/device.cu` becomes `OUT_DIR/x/device.dd.fatbin`, `device.dz.fatbin`
-/// and `device.zz.fatbin`, and the host module beside it includes them by the same path through
-/// `fatbins!` in `gpu/mod.rs`.
-///
-/// Each fatbin holds native code for the compute capabilities `CUDA_ARCHS` lists, by default 8.6
-/// (RTX 30 series) and 9.0 (H100/H200), so no kernel is compiled at run time on those GPUs, and
-/// PTX of the newest that the driver compiles for any newer GPU. Each fatbin carries a line
-/// table, which costs nothing at run time and lets Nsight Compute attribute its counters to
-/// source lines.
-///
-/// Sources include `.cuh` headers by their path below `src/`, see the build-time excitation
-/// ceiling as `MAXEXCIT` and the bitstring width as `WORDS`, and see the scalars through
-/// `gpu/scalar.cuh`. `NVCC` overrides the compiler. Each existing source and header is watched,
-/// so a new `.cu` file is first compiled when this script next runs; touch `build/build.rs` after
-/// adding one.
+/// Compile each `.cu` source below `src/` to three fatbins under `OUT_DIR`. For example,
+/// `fatbins!` loads `x/device.{dd,dz,zz}.fatbin` for `src/x/device.cu`.
+/// Compiling the fixed-rank Wick specialisations from PTX at first use is expensive. A fatbin
+/// packages native code for every architecture in `CUDA_ARCHS` (8.6 and 9.0 by default) with
+/// PTX for the newest target, so newer GPUs can still compile it using the driver. Line tables
+/// let Nsight Compute attribute counters to the CUDA sources.
+/// `NVCC` overrides the compiler. Cargo tracks the source tree recursively, including additions
+/// and removals. Headers are included relative to `src/` and compiled with their users.
 /// # Arguments:
 /// - None.
 /// # Returns:
@@ -524,13 +522,11 @@ fn compile_gpu_kernels() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=CUDA_ARCHS");
 
-    // Excitation ceiling, and words per occupation bitstring, `WORDS` in `determinant/bits.rs`.
+    // Share the bitstring layout and launch dimensions with the Rust code.
     let maxexcit = maxexcit();
-    let words = if env::var_os("CARGO_FEATURE_WIDE").is_some() {
-        4
-    } else {
-        2
-    };
+    let words = width::WORDS;
+    let threads = launch::THREADS;
+    let warp = launch::WARP;
 
     // Output root and compiler.
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
@@ -557,7 +553,9 @@ fn compile_gpu_kernels() {
     let newest = archs.last().copied().unwrap_or(86);
     gencode.push(format!("arch=compute_{newest},code=compute_{newest}"));
 
-    // Every `.cu` file below `src/`, searched depth first; `.cuh` headers are only watched.
+    // Cargo reruns this script when any source or header changes, including new files.
+    // Only CUDA translation units need their own compiler invocation.
+    println!("cargo:rerun-if-changed=src");
     let mut sources = Vec::new();
     let mut pending = vec![PathBuf::from("src")];
     while let Some(dir) = pending.pop() {
@@ -566,16 +564,14 @@ fn compile_gpu_kernels() {
 
             if path.is_dir() {
                 pending.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "cuh") {
-                println!("cargo:rerun-if-changed={}", path.display());
             } else if path.extension().is_some_and(|ext| ext == "cu") {
                 sources.push(path);
             }
         }
     }
 
-    // One fatbin per pairing of chemistry and Krylov scalar the host uses, named as `Fatbins` in
-    // `gpu/mod.rs` reads them: real `dd`, real chemistry with complex vectors `dz`, complex `zz`.
+    // The first BLAS letter names the host scalar `T` of the integrals and intermediates,
+    // the second the Krylov vector scalar `R`. `d` means real and `z` means complex.
     let pairings: [(&str, &[&str]); 3] = [
         ("dd", &[]),
         ("dz", &["-DKRYLOV_COMPLEX"]),
@@ -583,8 +579,6 @@ fn compile_gpu_kernels() {
     ];
 
     for source in sources {
-        println!("cargo:rerun-if-changed={}", source.display());
-
         for (pairing, defines) in pairings {
             // `OUT_DIR/<path>.<pairing>.fatbin`, its directory created first.
             let fatbin = out
@@ -593,12 +587,15 @@ fn compile_gpu_kernels() {
             fs::create_dir_all(fatbin.parent().expect("fatbin has no directory"))
                 .expect("cannot create the fatbin directory");
 
-            // `nvcc --fatbin` with the targets, build-time constants and scalar defines.
+            // Each target needs its own flag. Flatten the pairs to `-gencode target1
+            // -gencode target2 ...` so each flag and value is a separate compiler argument.
             let status = Command::new(&nvcc)
                 .args(["--fatbin", "-O3", "-std=c++17", "-lineinfo", "-Isrc"])
                 .args(gencode.iter().flat_map(|code| ["-gencode", code.as_str()]))
                 .arg(format!("-DMAXEXCIT={maxexcit}"))
                 .arg(format!("-DWORDS={words}"))
+                .arg(format!("-DTHREADS={threads}"))
+                .arg(format!("-DWARP={warp}"))
                 .args(defines)
                 .arg("-o")
                 .arg(&fatbin)

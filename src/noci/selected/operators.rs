@@ -178,6 +178,9 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
                 .expect("GPU Hamiltonian rows failed");
             Some((f_i0, f_a0, v_a, s_a0))
         });
+
+        // Both paths return the selected and candidate Fock rows, then candidate Hamiltonian
+        // and overlap rows in the original determinant order. Fall back as a unit.
         #[cfg(feature = "gpu")]
         let (f_i0, f_a0, v_a, s_a0) = rows.unwrap_or_else(host);
         #[cfg(not(feature = "gpu"))]

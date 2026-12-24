@@ -27,9 +27,6 @@
 #include "elements/orthogonal/eval/device.cuh"
 #include "elements/pairs/device.cuh"
 
-/// Number of threads in a warp.
-#define WARP 32
-
 /// @brief First contraction of a factorised parent pair, `T^F = F_1 D` and `T^S = S_1 D`.
 ///
 /// One thread forms one element `(t_1, s_2)`. The source determinants are grouped by their
@@ -43,7 +40,8 @@
 /// @param first First-spin string of each source.
 /// @param sources Position of each source in `x`.
 /// @param x Source determinant vector.
-/// @param n_t1 Number of target first-spin strings.
+/// @param start First target row of this batch.
+/// @param n_t1 Number of target first-spin strings in the batch.
 /// @param n_s2 Number of source second-spin strings.
 /// @param worker Index of this worker.
 /// @param nworker Number of workers.
@@ -57,6 +55,7 @@ extern "C" __global__ void apply_one_body_factorised_first(
     const unsigned long long *first,
     const unsigned long long *sources,
     const R *x,
+    unsigned long long start,
     unsigned long long n_t1,
     unsigned long long n_s2,
     unsigned long long worker,
@@ -73,7 +72,7 @@ extern "C" __global__ void apply_one_body_factorised_first(
     // Only this worker's rows `t_1 mod nworker = worker` are formed.
     unsigned long long t1 = idx / n_s2;
     unsigned long long s2 = idx % n_s2;
-    if (t1 % nworker != worker) {
+    if ((start + t1) % nworker != worker) {
         return;
     }
 
@@ -92,8 +91,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
     }
 
     // Write the elements of `T^F` and `T^S`.
-    first_f[idx] = af;
-    first_s[idx] = as;
+    first_f[start * n_s2 + idx] = af;
+    first_s[start * n_s2 + idx] = as;
 }
 
 /// @brief Second contraction of a factorised parent pair, accumulated into the target vector.
@@ -101,7 +100,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
 /// One warp forms one target determinant `(t_1, t_2)` of this worker's rows:
 /// `y_{(t_1, t_2)} += \sum_{s_2} T^F_{t_1 s_2} S_{2, t_2 s_2}
 ///     + T^S_{t_1 s_2} (F_{2, t_2 s_2} + \lambda S_{2, t_2 s_2})`.
-/// Each target appears once per pair, so no two warps write the same element.
+/// The host sums a row serially. A warp gathers adjacent entries so the GPU can combine
+/// their loads. Each target appears once per pair, so no two warps write the same element.
 ///
 /// @param first_f First contraction `T^F`, row-major `n_t1 x n_s2`.
 /// @param first_s First contraction `T^S`, row-major `n_t1 x n_s2`.
@@ -112,6 +112,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
 /// @param t1 First-spin string of each target.
 /// @param t2 Second-spin string of each target.
 /// @param ntarget Number of targets.
+/// @param start First second-spin row of this batch.
+/// @param count Number of second-spin rows in this batch.
 /// @param worker Index of this worker.
 /// @param nworker Number of workers.
 /// @param lambda Overlap shift `\lambda`.
@@ -126,6 +128,8 @@ extern "C" __global__ void apply_one_body_factorised_second(
     const unsigned long long *t1,
     const unsigned long long *t2,
     unsigned long long ntarget,
+    unsigned long long start,
+    unsigned long long count,
     unsigned long long worker,
     unsigned long long nworker,
     R lambda,
@@ -134,15 +138,16 @@ extern "C" __global__ void apply_one_body_factorised_second(
     // One warp per target, skipping targets outside this worker's rows.
     unsigned long long warp = (blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x) / WARP;
     unsigned int lane = threadIdx.x % WARP;
-    if (warp >= ntarget || t1[warp] % nworker != worker) {
+    if (warp >= ntarget || t1[warp] % nworker != worker
+        || t2[warp] < start || t2[warp] - start >= count) {
         return;
     }
 
     // Rows `T^F_{t_1 \cdot}`, `T^S_{t_1 \cdot}`, `F_{2, t_2 \cdot}` and `S_{2, t_2 \cdot}`.
     const R *first_frow = first_f + t1[warp] * n_s2;
     const R *first_srow = first_s + t1[warp] * n_s2;
-    const T *f2row = f2 + t2[warp] * n_s2;
-    const T *s2row = s2 + t2[warp] * n_s2;
+    const T *f2row = f2 + (t2[warp] - start) * n_s2;
+    const T *s2row = s2 + (t2[warp] - start) * n_s2;
 
     // Each lane sums a strided share of the second-spin strings.
     R value = 0.0;
@@ -205,15 +210,15 @@ extern "C" __global__ void apply_one_body_orthogonal(
         return;
     }
 
-    // Single-excitation couplings, `F_{ts} x_s`.
-    R value = 0.0;
-    for (unsigned long long j = single_offsets[k]; j < single_offsets[k + 1]; ++j) {
-        value += single_f[j] * x[single_source[j]];
-    }
-
     // Identical occupations, `(F_{ts} + \lambda S_{ts}) x_s`.
+    R value = 0.0;
     for (unsigned long long j = same_offsets[k]; j < same_offsets[k + 1]; ++j) {
         value += (same_f[j] + lambda * same_s[j]) * x[same_source[j]];
+    }
+
+    // Single-excitation couplings, `F_{ts} x_s`.
+    for (unsigned long long j = single_offsets[k]; j < single_offsets[k + 1]; ++j) {
+        value += single_f[j] * x[single_source[j]];
     }
 
     // Each target appears once per pair, so the addition is race-free.
@@ -236,7 +241,8 @@ extern "C" __global__ void apply_one_body_orthogonal(
 /// @param target_left Whether the target strings are the bra of the reference pair.
 /// @param s `0` for alpha, `1` for beta.
 /// @param targets Target spin strings.
-/// @param ntarget Number of target spin strings.
+/// @param start First row in the full target list.
+/// @param ntarget Number of target spin strings in the batch.
 /// @param sources Source spin strings.
 /// @param nsource Number of source spin strings.
 /// @param worker Index of this worker.
@@ -253,6 +259,7 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     int target_left,
     int s,
     const DeviceSpinString *targets,
+    unsigned long long start,
     unsigned long long ntarget,
     const DeviceSpinString *sources,
     unsigned long long nsource,
@@ -272,11 +279,11 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
 
     // Grid-stride loop over table entries `k = t \cdot nsource + s` of this worker's rows.
     for (unsigned long long k = thread; k < ntarget * nsource; k += nthread) {
-        if ((k / nsource) % nworker != worker) {
+        if ((start + k / nsource) % nworker != worker) {
             continue;
         }
 
-        const DeviceSpinString &target = targets[k / nsource];
+        const DeviceSpinString &target = targets[start + k / nsource];
         const DeviceSpinString &source = sources[k % nsource];
 
         // `S_{ts}` and `F_{ts}` with the bra of the ordered reference pair first.
@@ -286,6 +293,11 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
         } else {
             xw_spin_factor(
                 pairs[pair], combinations, slab, source, target, s, w, &overlap[k], &fock[k]);
+
+            // Restore the target-source order, as in `SpinFactorLanes::write`. The
+            // Krylov vector and its possibly complex shift keep their original phases.
+            overlap[k] = conjugate(overlap[k]);
+            fock[k] = conjugate(fock[k]);
         }
     }
 }

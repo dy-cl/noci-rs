@@ -18,7 +18,11 @@ use rayon::prelude::*;
 use crate::AoData;
 use crate::NOCIScalar;
 use crate::determinant::{DeterminantState, NOCIIndex, NOCISpace};
+#[cfg(feature = "gpu")]
+use crate::elements::DeviceOrthogonal;
 use crate::elements::PairOperator;
+#[cfg(feature = "gpu")]
+use crate::elements::nonorthogonalwicks::WicksShared;
 use crate::elements::nonorthogonalwicks::{WickScratchSpin, WicksView};
 use crate::elements::{DetPair, HamiltonianOverlap, MOCache, NOCIData, Overlap};
 use crate::elements::{calculate_pairs, calculate_pairs_dense, compare_pairs_wicks_naive};
@@ -429,6 +433,56 @@ pub fn build_noci_hs<T: NOCIScalar>(
         }
         (h, s, dt)
     })
+}
+
+/// Evaluate a Hamiltonian and overlap block on the GPU using resident Wick intermediates.
+/// Unlike the automatic selection in `build_noci_hs`, this entry point propagates device errors.
+/// # Arguments:
+/// - `data`: Matrix-element data with the host MO cache.
+/// - `wicks`: Wick intermediates of the same parents.
+/// - `left`: Bra determinant indices.
+/// - `right`: Ket determinant indices.
+/// - `symmetric`: Whether to evaluate only the upper triangle and mirror it.
+/// # Returns
+/// - `(Array2<T>, Array2<T>, Duration)`: Hamiltonian, overlap and evaluation time.
+/// # Errors
+/// - If the intermediates or MO cache are missing, or a device operation fails.
+#[cfg(feature = "gpu")]
+pub fn build_noci_hs_device<T: NOCIScalar>(
+    data: &NOCIData<'_, T>,
+    wicks: &WicksShared<T>,
+    left: &[NOCIIndex],
+    right: &[NOCIIndex],
+    symmetric: bool,
+) -> Result<(Array2<T>, Array2<T>, Duration), String> {
+    // Borrow the Wick copy already built for this geometry and upload its MO integrals.
+    let device = wicks
+        .device()
+        .ok_or("Wick intermediates unavailable on the GPU")?;
+    let cache = data.mocache.ok_or("missing MO integrals")?;
+    let integrals = DeviceOrthogonal::build_mo_cache_device(cache).map_err(|e| e.to_string())?;
+    let data = NOCIData::new(
+        data.ao,
+        data.space,
+        data.input,
+        data.tol,
+        Some(wicks.view()),
+    )
+    .withmocache(cache)
+    .withdevice(Some(device), Some(&integrals));
+
+    // As in `build_noci_hs`, scatter the symmetric block only after downloading it.
+    let rows = DeviceNOCIRows::new(&data, None)
+        .ok_or("missing device matrix data")?
+        .map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    let (mut h, mut s) = rows
+        .build_noci_hs(&data, left, right, symmetric)
+        .map_err(|e| e.to_string())?;
+    let elapsed = start.elapsed();
+    scatter_matrix_elements_dense(&mut h, &mut s, symmetric);
+
+    Ok((h, s, elapsed))
 }
 
 /// Calculate the NOCI ground-state energy by solving the generalised

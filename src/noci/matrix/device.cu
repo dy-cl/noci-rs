@@ -19,32 +19,6 @@
 #include "elements/orthogonal/eval/device.cuh"
 #include "elements/pairs/device.cuh"
 
-/// Threads per block, matching `THREADS` in `device.rs`.
-#define THREADS 128
-
-/// Threads per warp.
-#define WARP 32
-
-/// @brief Sum one value per thread of the block in a fixed tree, `\sum_{i < THREADS} v_i`.
-///
-/// @param value This thread's value.
-/// @param shared Block-shared buffer of `THREADS` entries.
-/// @return The block sum, in thread zero.
-__device__ T reduce(T value, T *shared) {
-    shared[threadIdx.x] = value;
-    __syncthreads();
-
-    // Halve the active threads each step, every thread waiting for the step to finish.
-    for (int stride = THREADS / 2; stride > 0; stride /= 2) {
-        if (threadIdx.x < stride) {
-            shared[threadIdx.x] += shared[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-
-    return shared[0];
-}
-
 /// @brief Contract generalised-Fock rows, `y_l = \sum_r (F_{lr} - shift S_{lr}) c_r`, over the
 /// GPU-evaluated reference pairs. As `calculate_fs_pairs_wicks` does, each block first evaluates
 /// the bra's factor row over the distinct ket spin strings once, then combines every Wick-routed
@@ -93,7 +67,7 @@ extern "C" __global__ void contract_fock_rows(
     T *y
 ) {
     // Shared memory holds no type with a constructor, so the buffer is raw storage for `T`.
-    __shared__ alignas(T) unsigned char storage[THREADS * sizeof(T)];
+    __shared__ alignas(T) unsigned char storage[THREADS / WARP * sizeof(T)];
     T *shared = reinterpret_cast<T *>(storage);
 
     // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
@@ -156,7 +130,7 @@ extern "C" __global__ void contract_fock_rows(
         }
 
         // `y_l` as the block sum of the threads' shares, written by thread zero.
-        T total = reduce(sum, shared);
+        T total = block_sum(sum, shared);
         if (threadIdx.x == 0) {
             y[l] = total;
         }
