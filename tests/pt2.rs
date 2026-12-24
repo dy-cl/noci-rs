@@ -1,10 +1,12 @@
 mod common;
 
+// Standard library imports.
+use std::sync::Arc;
+
 // External crate imports.
 use noci_rs::basis::generate_reference_noci_basis;
 use noci_rs::determinant::NOCISpace;
 use noci_rs::elements::{build_mo_cache, build_wicks_shared};
-use noci_rs::noci::calculate_noci_energy;
 use noci_rs::noci::selected::{PT2Guess, SNOCIState, snoci_step};
 use noci_rs::{HSCFState, PostSCFData};
 use num_complex::Complex64;
@@ -13,7 +15,7 @@ use serde::de::IgnoredAny;
 use serial_test::serial;
 
 // Parent/sibling imports.
-use self::common::{assert_close, load_test, mpi_universe};
+use self::common::{assert_close, calculate_noci_energy, load_test, mpi_universe};
 
 /// Expected exact energies for a NOCI-PT2 fixture.
 #[derive(Deserialize)]
@@ -136,7 +138,7 @@ fn solve_pt2_fixture_wicks(fixture: &str) -> (Vec<f64>, f64, SNOCIState<f64>) {
     let mut wicks =
         build_wicks_shared::<f64>(&world, &ao, reference_space.parents(), 1e-12, &input);
     let (e_ref, _c0, _dt_hs_ref) = {
-        let wicks_view = wicks.view();
+        let wicks_view = &wicks;
         calculate_noci_energy(
             &ao,
             &input,
@@ -208,17 +210,32 @@ fn run_pt2_fixture_wicks(fixture: &str) -> (Vec<f64>, f64, f64) {
 /// real-valued reference result for direct comparison.
 /// # Arguments:
 /// - `fixture`: Name of the real-valued Wick's fixture to load.
+/// - `phase`: Rephase each parent and include triples to exercise the spin-factor rows.
 /// # Returns
 /// - `(Vec<f64>, f64, f64)`: Sorted SCF state energies, the complex reference NOCI energy and the
 ///   total complex NOCI-PT2 energy.
-fn run_complex_pt2_fixture_wicks(fixture: &str) -> (Vec<f64>, f64, f64) {
+fn run_complex_pt2_fixture_wicks(
+    fixture: &str,
+    phase: Option<f64>,
+) -> (Vec<f64>, f64, f64) {
     let (mut input, ao, _expected): (_, _, ExpectedPT2) = load_test(fixture);
 
     let basis = generate_reference_noci_basis(&ao, &mut input, None, None);
     let mut scf_energies: Vec<f64> = basis.states.iter().map(|s| s.e).collect();
     scf_energies.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
-    let states: Vec<HSCFState> = basis.states.iter().map(HSCFState::from_real).collect();
+    let mut states: Vec<HSCFState> = basis.states.iter().map(HSCFState::from_real).collect();
+    if let Some(angle) = phase {
+        // A common orbital phase changes the phase of a determinant but leaves its energy
+        // invariant. Triples force the factor-row path for reversed parent pairs.
+        input.excit.orders = vec![1, 2, 3];
+        for (i, state) in states.iter_mut().enumerate() {
+            let z = Complex64::from_polar(1.0, angle * i as f64);
+            Arc::make_mut(&mut state.ca).mapv_inplace(|c| c * z);
+            Arc::make_mut(&mut state.cb).mapv_inplace(|c| c * z);
+        }
+    }
+
     let noci_reference_basis: Vec<_> = states.iter().filter(|s| s.noci_basis).cloned().collect();
     let reference_space = NOCISpace::from_scf(&noci_reference_basis);
 
@@ -227,14 +244,8 @@ fn run_complex_pt2_fixture_wicks(fixture: &str) -> (Vec<f64>, f64, f64) {
     let world = universe.world();
     let mut wicks =
         build_wicks_shared::<Complex64>(&world, &ao, reference_space.parents(), 1e-12, &input);
-    let (e_ref, _c0, _dt_hs_ref) = calculate_noci_energy(
-        &ao,
-        &input,
-        &reference_space,
-        1e-12,
-        &mocache,
-        Some(wicks.view()),
-    );
+    let (e_ref, _c0, _dt_hs_ref) =
+        calculate_noci_energy(&ao, &input, &reference_space, 1e-12, &mocache, Some(&wicks));
 
     let post = PostSCFData {
         ao: &ao,
@@ -308,8 +319,8 @@ fn pt2_h2_sto_3g_1_5_ang_energies() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs from the known good value
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h2_sto_3g_1_5_ang_energies_wicks() {
     let (_input, _ao, expected): (_, _, ExpectedPT2) = load_test("PT2_H2_STO-3G_1_5_WICKS");
     let (got_scf, got_ref, got_pt2) = run_pt2_fixture_wicks("PT2_H2_STO-3G_1_5_WICKS");
@@ -336,14 +347,24 @@ fn pt2_h2_sto_3g_1_5_ang_energies_wicks() {
     );
 }
 
+/// Run `pt2_h2_sto_3g_1_5_ang_energies_wicks` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h2_sto_3g_1_5_ang_energies_wicks_device() {
+    pt2_h2_sto_3g_1_5_ang_energies_wicks();
+}
+
 /// Test that the H2 STO-3G 1.5 Angstrom fixture agrees with and without Wick's intermediates.
 /// # Panics
 /// - If the number of SCF states differs between implementations.
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs between implementations
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h2_sto_3g_1_5_ang_energies_agree() {
     let (got_scf, got_ref, got_pt2) = run_pt2_fixture("PT2_H2_STO-3G_1_5");
     let (got_scf_wicks, got_ref_wicks, got_pt2_wicks) =
@@ -361,6 +382,16 @@ fn pt2_h2_sto_3g_1_5_ang_energies_agree() {
         "H2 reference NOCI Wicks agreement",
     );
     assert_close(got_pt2, got_pt2_wicks, 1e-8, "H2 NOCI-PT2 Wicks agreement");
+}
+
+/// Run `pt2_h2_sto_3g_1_5_ang_energies_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h2_sto_3g_1_5_ang_energies_agree_device() {
+    pt2_h2_sto_3g_1_5_ang_energies_agree();
 }
 
 /// Test that the H2 3-21G 1.5 Angstrom fixture reproduces the expected SCF state energies,
@@ -405,8 +436,8 @@ fn pt2_h2_3_21g_1_5_ang_energies() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs from the known good value
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h2_3_21g_1_5_ang_energies_wicks() {
     let (_input, _ao, expected): (_, _, ExpectedPT2) = load_test("PT2_H2_3-21G_1_5_WICKS");
     let (got_scf, got_ref, got_pt2) = run_pt2_fixture_wicks("PT2_H2_3-21G_1_5_WICKS");
@@ -433,6 +464,16 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks() {
     );
 }
 
+/// Run `pt2_h2_3_21g_1_5_ang_energies_wicks` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h2_3_21g_1_5_ang_energies_wicks_device() {
+    pt2_h2_3_21g_1_5_ang_energies_wicks();
+}
+
 /// Test that the H2 3-21G 1.5 Angstrom disk-backed full M fixture reproduces the
 /// expected SCF state energies, reference NOCI energy and total NOCI-PT2 energy.
 /// # Panics
@@ -440,8 +481,8 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs from the known good value
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h2_3_21g_1_5_ang_energies_wicks_full_m_disk() {
     let (_input, _ao, expected): (_, _, ExpectedPT2) =
         load_test("PT2_H2_3-21G_1_5_WICKS_FULL_M_DISK");
@@ -469,6 +510,16 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks_full_m_disk() {
     );
 }
 
+/// Run `pt2_h2_3_21g_1_5_ang_energies_wicks_full_m_disk` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h2_3_21g_1_5_ang_energies_wicks_full_m_disk_device() {
+    pt2_h2_3_21g_1_5_ang_energies_wicks_full_m_disk();
+}
+
 /// Test that the H2 3-21G 1.5 Angstrom transient factor tables fixture reproduces the
 /// expected SCF state energies, reference NOCI energy and total NOCI-PT2 energy.
 /// # Panics
@@ -476,8 +527,8 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks_full_m_disk() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs from the known good value
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_none() {
     let (_input, _ao, expected): (_, _, ExpectedPT2) =
         load_test("PT2_H2_3-21G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE");
@@ -506,6 +557,16 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_none() {
     );
 }
 
+/// Run `pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_none` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_none_device() {
+    pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_none();
+}
+
 /// Test that correcting the two lowest NOCI states of the H2 3-21G 1.5 Angstrom fixture reproduces
 /// each state's reference NOCI energy, total NOCI-PT2 energy and `<S^2>`. The two states are the
 /// singlet and the `M_S = 0` triplet of the UHF pair, so `<S^2>` is 0 and 2.
@@ -514,8 +575,8 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_none() {
 /// - If an SCF, reference NOCI or total NOCI-PT2 energy, or `<S^2>`, differs from the known good
 ///   value outside tolerance.
 /// - If a NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h2_3_21g_1_5_ang_energies_wicks_roots() {
     let (_input, _ao, expected): (_, _, ExpectedPT2States) =
         load_test("PT2_H2_3-21G_1_5_WICKS_ROOTS");
@@ -559,6 +620,16 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks_roots() {
     }
 }
 
+/// Run `pt2_h2_3_21g_1_5_ang_energies_wicks_roots` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h2_3_21g_1_5_ang_energies_wicks_roots_device() {
+    pt2_h2_3_21g_1_5_ang_energies_wicks_roots();
+}
+
 /// Test that the H6 STO-3G 1.5 Angstrom transient factor tables fixture reproduces the expected
 /// SCF state energies, reference NOCI energy and total NOCI-PT2 energy.
 /// # Panics
@@ -566,8 +637,8 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks_roots() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs from the known good value
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h6_sto_3g_1_5_ang_energies_wicks_factor_tables_none() {
     let (_input, _ao, expected): (_, _, ExpectedPT2) =
         load_test("PT2_H6_STO-3G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE");
@@ -596,6 +667,16 @@ fn pt2_h6_sto_3g_1_5_ang_energies_wicks_factor_tables_none() {
     );
 }
 
+/// Run `pt2_h6_sto_3g_1_5_ang_energies_wicks_factor_tables_none` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h6_sto_3g_1_5_ang_energies_wicks_factor_tables_none_device() {
+    pt2_h6_sto_3g_1_5_ang_energies_wicks_factor_tables_none();
+}
+
 /// Test complex factorised NOCI-PT2 for the physical H6 STO-3G fixture. Real SCF references are
 /// promoted exactly, so complex scalar, AVX2 and AVX-512 runs must reproduce the real test result.
 /// # Panics
@@ -603,13 +684,15 @@ fn pt2_h6_sto_3g_1_5_ang_energies_wicks_factor_tables_none() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs from the known good value
 ///   outside tolerance.
 /// - If the complex NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h6_sto_3g_1_5_ang_energies_complex_wicks_factor_tables_none() {
     let (_input, _ao, expected): (_, _, ExpectedPT2) =
         load_test("PT2_H6_STO-3G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE");
-    let (got_scf, got_ref, got_pt2) =
-        run_complex_pt2_fixture_wicks("PT2_H6_STO-3G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE");
+    let (got_scf, got_ref, got_pt2) = run_complex_pt2_fixture_wicks(
+        "PT2_H6_STO-3G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE",
+        None,
+    );
 
     let mut want_scf = expected.scf_energies;
     want_scf.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -633,6 +716,16 @@ fn pt2_h6_sto_3g_1_5_ang_energies_complex_wicks_factor_tables_none() {
     );
 }
 
+/// Run `pt2_h6_sto_3g_1_5_ang_energies_complex_wicks_factor_tables_none` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h6_sto_3g_1_5_ang_energies_complex_wicks_factor_tables_none_device() {
+    pt2_h6_sto_3g_1_5_ang_energies_complex_wicks_factor_tables_none();
+}
+
 /// Test that real and complex arithmetic agree for the H6 STO-3G 1.5 Angstrom transient factor
 /// tables fixture. The complex path promotes converged real SCF references exactly.
 /// # Panics
@@ -640,13 +733,60 @@ fn pt2_h6_sto_3g_1_5_ang_energies_complex_wicks_factor_tables_none() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs between implementations
 ///   outside tolerance.
 /// - If either NOCI-PT2 GMRES solve does not converge.
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
+fn pt2_h6_sto_3g_1_5_ang_complex_energies_agree() {
+    compare_complex_pt2_energies(false);
+}
+
+/// Run `pt2_h6_sto_3g_1_5_ang_complex_energies_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
 #[test]
 #[serial]
-fn pt2_h6_sto_3g_1_5_ang_complex_energies_agree() {
-    let (got_scf, got_ref, got_pt2) =
-        run_pt2_fixture_wicks("PT2_H6_STO-3G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE");
-    let (got_scf_complex, got_ref_complex, got_pt2_complex) =
-        run_complex_pt2_fixture_wicks("PT2_H6_STO-3G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE");
+fn pt2_h6_sto_3g_1_5_ang_complex_energies_agree_device() {
+    pt2_h6_sto_3g_1_5_ang_complex_energies_agree();
+}
+
+/// Test that the H6 NOCI-PT2 energy is invariant to complex phases of the parent orbitals
+/// when triples require same-spin factors in both parent orders.
+/// # Panics
+/// - If either GMRES solve fails or the energies differ outside tolerance.
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
+fn pt2_h6_sto_3g_1_5_ang_complex_orbital_phases_agree() {
+    compare_complex_pt2_energies(true);
+}
+
+/// Run `pt2_h6_sto_3g_1_5_ang_complex_orbital_phases_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h6_sto_3g_1_5_ang_complex_orbital_phases_agree_device() {
+    pt2_h6_sto_3g_1_5_ang_complex_orbital_phases_agree();
+}
+
+/// Compare real and complex calculations of the same H6 excitation space.
+/// # Arguments:
+/// - `phase`: Include triples and rephase the complex orbitals.
+/// # Returns
+/// - `()`: Checks the SCF, reference NOCI and total NOCI-PT2 energies.
+fn compare_complex_pt2_energies(phase: bool) {
+    let (got_scf, got_ref, got_pt2) = if phase {
+        run_complex_pt2_fixture_wicks(
+            "PT2_H6_STO-3G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE",
+            Some(0.0),
+        )
+    } else {
+        run_pt2_fixture_wicks("PT2_H6_STO-3G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE")
+    };
+    let (got_scf_complex, got_ref_complex, got_pt2_complex) = run_complex_pt2_fixture_wicks(
+        "PT2_H6_STO-3G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE",
+        phase.then_some(0.23),
+    );
 
     assert_eq!(got_scf.len(), got_scf_complex.len());
     for (i, (&x, &y)) in got_scf.iter().zip(got_scf_complex.iter()).enumerate() {
@@ -674,8 +814,8 @@ fn pt2_h6_sto_3g_1_5_ang_complex_energies_agree() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs from the known good value
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_c2h4_sto_3g_88_deg_energies_wicks_factor_tables_none() {
     let (_input, _ao, expected): (_, _, ExpectedPT2) =
         load_test("PT2_C2H4_STO-3G_88_WICKS_FULL_M_NONE_FACTOR_TABLES_NONE");
@@ -704,6 +844,16 @@ fn pt2_c2h4_sto_3g_88_deg_energies_wicks_factor_tables_none() {
     );
 }
 
+/// Run `pt2_c2h4_sto_3g_88_deg_energies_wicks_factor_tables_none` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_c2h4_sto_3g_88_deg_energies_wicks_factor_tables_none_device() {
+    pt2_c2h4_sto_3g_88_deg_energies_wicks_factor_tables_none();
+}
+
 /// Test that the H2 3-21G 1.5 Angstrom RAM-backed factor tables fixture reproduces the
 /// expected SCF state energies, reference NOCI energy and total NOCI-PT2 energy.
 /// # Panics
@@ -711,8 +861,8 @@ fn pt2_c2h4_sto_3g_88_deg_energies_wicks_factor_tables_none() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs from the known good value
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_ram() {
     let (_input, _ao, expected): (_, _, ExpectedPT2) =
         load_test("PT2_H2_3-21G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_RAM");
@@ -741,6 +891,16 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_ram() {
     );
 }
 
+/// Run `pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_ram` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_ram_device() {
+    pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_ram();
+}
+
 /// Test that the H2 3-21G 1.5 Angstrom disk-backed factor tables fixture reproduces the
 /// expected SCF state energies, reference NOCI energy and total NOCI-PT2 energy.
 /// # Panics
@@ -748,8 +908,8 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_ram() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs from the known good value
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_disk() {
     let (_input, _ao, expected): (_, _, ExpectedPT2) =
         load_test("PT2_H2_3-21G_1_5_WICKS_FULL_M_NONE_FACTOR_TABLES_DISK");
@@ -778,6 +938,16 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_disk() {
     );
 }
 
+/// Run `pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_disk` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_disk_device() {
+    pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_disk();
+}
+
 /// Test that the H2 3-21G 1.5 Angstrom storage backends agree with the full-M RAM
 /// Wick's fixture.
 /// # Panics
@@ -785,8 +955,8 @@ fn pt2_h2_3_21g_1_5_ang_energies_wicks_factor_tables_disk() {
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs between storage backends
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h2_3_21g_1_5_ang_storage_backends_agree() {
     let (got_scf_ram, got_ref_ram, got_pt2_ram) = run_pt2_fixture_wicks("PT2_H2_3-21G_1_5_WICKS");
     let (got_scf_full_m_disk, got_ref_full_m_disk, got_pt2_full_m_disk) =
@@ -903,14 +1073,24 @@ fn pt2_h2_3_21g_1_5_ang_storage_backends_agree() {
     );
 }
 
+/// Run `pt2_h2_3_21g_1_5_ang_storage_backends_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h2_3_21g_1_5_ang_storage_backends_agree_device() {
+    pt2_h2_3_21g_1_5_ang_storage_backends_agree();
+}
+
 /// Test that the H2 3-21G 1.5 Angstrom fixture agrees with and without Wick's intermediates.
 /// # Panics
 /// - If the number of SCF states differs between implementations.
 /// - If SCF, reference NOCI or total NOCI-PT2 energy differs between implementations
 ///   outside tolerance.
 /// - If the NOCI-PT2 GMRES solve does not converge.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn pt2_h2_3_21g_1_5_ang_energies_agree() {
     let (got_scf, got_ref, got_pt2) = run_pt2_fixture("PT2_H2_3-21G_1_5");
     let (got_scf_wicks, got_ref_wicks, got_pt2_wicks) =
@@ -928,4 +1108,14 @@ fn pt2_h2_3_21g_1_5_ang_energies_agree() {
         "H2 reference NOCI Wicks agreement",
     );
     assert_close(got_pt2, got_pt2_wicks, 1e-8, "H2 NOCI-PT2 Wicks agreement");
+}
+
+/// Run `pt2_h2_3_21g_1_5_ang_energies_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn pt2_h2_3_21g_1_5_ang_energies_agree_device() {
+    pt2_h2_3_21g_1_5_ang_energies_agree();
 }

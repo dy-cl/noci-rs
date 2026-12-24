@@ -16,7 +16,7 @@ use crate::NOCIScalar;
 use crate::determinant::{Bits, DeviceDeterminant, DeviceNOCISpace, DeviceSpinString, NOCIIndex};
 use crate::elements::nonorthogonalwicks::DeviceWicks;
 use crate::elements::{DeviceOrthogonal, FockData, NOCIData, Overlap, PairOperator};
-use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
+use crate::gpu::{BLOCKS, Device, Fatbins, THREADS, WARP, download, fatbins, threads, upload};
 use crate::hash::FastMap;
 
 // Parent/sibling imports.
@@ -24,12 +24,6 @@ use super::packed_upper_row;
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
 const KERNELS: Fatbins = fatbins!("noci/matrix/device");
-
-/// Threads per block, matching `THREADS` in `device.cu`.
-const THREADS: u32 = 128;
-
-/// Resident blocks per streaming multiprocessor the row grid aims for.
-const BLOCKS: usize = 4;
 
 /// Target transfer size for a band of the packed candidate matrix.
 const PACKEDFOCKBANDBYTES: usize = 16 * 1024 * 1024;
@@ -187,6 +181,7 @@ impl<'a, T: NOCIScalar, R: NOCIScalar> DeviceOverlapRows<'a, T, R> {
             .arg(&self.lmax)
             .arg(&self.determinants);
         launch.arg(&n).arg(&self.first).arg(&self.stride);
+
         launch
             .arg(&rows.strings)
             .arg(&rows.nalpha)
@@ -282,7 +277,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         let stream = &self.device.stream;
 
         // The sorted determinants and coefficients, the distinct ket spin strings and the rows.
-        let mut batch = DeviceRowBatch::new(&self.device, left, right, Some(c))?;
+        let mut batch = DeviceRowBatch::new(&self.device, left, right, Some(c), left.order.len())?;
         let mut rows = DeviceSpinRows::new(
             &self.device,
             data,
@@ -303,6 +298,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         let mut launch = stream.launch_builder(&self.contract_fock);
         launch.arg(&wicks.pairs).arg(&wicks.combinations);
         launch.arg(&nref).arg(&wicks.slab);
+
         let cache = self
             .fock_mocache
             .as_ref()
@@ -310,6 +306,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         launch.arg(&cache.parents).arg(&cache.integrals);
         launch.arg(&mut batch.scratch).arg(&batch.lmax);
         launch.arg(&batch.left.determinants).arg(&batch.nleft);
+
         let coefficients = batch
             .coefficients
             .as_ref()
@@ -318,12 +315,14 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
             .arg(&batch.right.determinants)
             .arg(coefficients)
             .arg(&batch.nright);
+
         launch
             .arg(&rows.strings)
             .arg(&rows.nalpha)
             .arg(&rows.nstring);
         launch.arg(&rows.slots).arg(&mut rows.factors);
         launch.arg(&shift).arg(&mut y);
+
         unsafe { launch.launch(batch.config) }?;
 
         // Return the rows to the caller's order.
@@ -409,6 +408,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
             let mut launch = stream.launch_builder(&self.build_packed_fock);
             launch.arg(&wicks.pairs).arg(&wicks.combinations);
             launch.arg(&nref).arg(&wicks.slab);
+
             let cache = self
                 .fock_mocache
                 .as_ref()
@@ -465,7 +465,13 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         let stream = &self.device.stream;
 
         // The sorted determinants and coefficients, and both rows.
-        let mut batch = DeviceRowBatch::new(&self.device, left, right, Some(c))?;
+        let mut batch = DeviceRowBatch::new(
+            &self.device,
+            left,
+            right,
+            Some(c),
+            left.order.len().div_ceil((THREADS / WARP) as usize),
+        )?;
         let mut v = stream.alloc_zeros::<T::Device>(left.order.len())?;
         let mut s = stream.alloc_zeros::<T::Device>(left.order.len())?;
 
@@ -486,6 +492,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         launch.arg(&cache.parents).arg(&cache.integrals);
         launch.arg(&mut batch.scratch).arg(&batch.lmax);
         launch.arg(&batch.left.determinants).arg(&batch.nleft);
+
         let coefficients = batch
             .coefficients
             .as_ref()
@@ -495,6 +502,7 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
             .arg(coefficients)
             .arg(&batch.nright);
         launch.arg(&enuc).arg(&mut v).arg(&mut s);
+
         unsafe { launch.launch(batch.config) }?;
 
         // Return both rows to the caller's order.
@@ -536,14 +544,25 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         }
 
         let stream = &self.device.stream;
+        // Sort each distinct subset once. A square block can share the determinant records.
         let bras = DeviceNOCISpace::new(stream, data.space, left)?;
         let kets = if std::ptr::eq(left, right) {
             None
         } else {
             Some(DeviceNOCISpace::new(stream, data.space, right)?)
         };
-        let mut batch =
-            DeviceRowBatch::<T>::new(&self.device, &bras, kets.as_ref().unwrap_or(&bras), None)?;
+
+        // One thread per determinant pair. Size the scratch once for this grid.
+        let blocks = (nl * nr).div_ceil(THREADS as usize);
+        let mut batch = DeviceRowBatch::<T>::new(
+            &self.device,
+            &bras,
+            kets.as_ref().unwrap_or(&bras),
+            None,
+            blocks,
+        )?;
+
+        // The kernel adds the nuclear repulsion times the overlap and can skip the lower triangle.
 
         let wicks = data
             .device
@@ -560,18 +579,6 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
         // Row-major blocks `H_{lr}` and `S_{lr}` in the caller's order.
         let mut h = stream.alloc_zeros::<T::Device>(nl * nr)?;
         let mut s = stream.alloc_zeros::<T::Device>(nl * nr)?;
-
-        // Pairs rather than rows share the grid, so it fills the GPU whatever the number of rows.
-        let config = LaunchConfig {
-            grid_dim: ((BLOCKS * self.device.sms) as u32, 1, 1),
-            ..batch.config
-        };
-
-        // Grow the scratch to `11 L^2 + 2 L` entries for every thread of the larger grid.
-        let size = row_scratch_len(batch.lmax as usize, config.grid_dim.0 as usize);
-        if size > batch.scratch.len() {
-            batch.scratch = stream.alloc_zeros(size)?;
-        }
 
         // `H_{lr}` and `S_{lr}` of every pair, or of those on and above the diagonal for a
         // symmetric block, written at the caller's positions.
@@ -592,7 +599,8 @@ impl<T: NOCIScalar> DeviceNOCIRows<T> {
             .arg(&columns)
             .arg(&batch.nright);
         launch.arg(&symmetric).arg(&enuc).arg(&mut h).arg(&mut s);
-        unsafe { launch.launch(config) }?;
+
+        unsafe { launch.launch(batch.config) }?;
 
         // Download both blocks.
         let h = Array2::from_shape_vec((nl, nr), download(stream, &h)?)
@@ -611,6 +619,7 @@ impl<'a, T: NOCIScalar> DeviceRowBatch<'a, T> {
     /// - `left`: Sorted bra determinants.
     /// - `right`: Sorted ket determinants.
     /// - `c`: Ket coefficients in vector order, for a contraction.
+    /// - `blocks`: Blocks needed to cover all rows or pairs in one pass.
     /// # Returns
     /// - `Self`: The row buffers for this call.
     /// # Errors
@@ -620,14 +629,15 @@ impl<'a, T: NOCIScalar> DeviceRowBatch<'a, T> {
         left: &'a DeviceNOCISpace,
         right: &'a DeviceNOCISpace,
         c: Option<&Array1<T>>,
+        blocks: usize,
     ) -> Result<Self, DriverError> {
         let stream = &device.stream;
         let lmax = (left.rank + right.rank).max(1);
         let coefficients = c.map(|c| right.order.iter().map(|&k| c[k]).collect::<Vec<T>>());
 
         // `11 L^2 + 2 L` entries for every thread of the grid, as `wick_scratch` in
-        // `elements/nonorthogonalwicks/eval/device.cuh` lays them out.
-        let config = row_config(device, left.order.len());
+        // `elements/nonorthogonalwicks/scratch.cuh` lays them out.
+        let config = row_config(device, blocks);
         let size = row_scratch_len(lmax, config.grid_dim.0 as usize);
 
         Ok(Self {

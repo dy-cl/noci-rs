@@ -13,9 +13,11 @@
 //! `Fatbins::select` picks the one of a pairing.
 
 mod blas;
+mod launch;
 
 // Restricted type re-exports.
 pub(crate) use blas::Blas;
+pub(crate) use launch::{THREADS, WARP};
 
 /// The `Fatbins` of the `.cu` file at a path below `src`, given without its extension.
 macro_rules! fatbins {
@@ -44,10 +46,9 @@ use mpi::topology::Communicator;
 // Crate-root imports.
 use crate::NOCIScalar;
 
-/// Threads per block of the kernels launched one thread per work item. A complex scalar's kernels
-/// take many registers, and 128 threads of the most a thread may take, 255, still fit the 64K
-/// registers of one block.
-const THREADS: u32 = 128;
+/// Maximum blocks launched per streaming multiprocessor in a persistent grid. The hardware
+/// schedules as many at once as register and shared-memory requirements permit.
+pub(crate) const BLOCKS: usize = 4;
 
 /// Index of the GPU every `Device` of this process opens, set once by `select`.
 static ORDINAL: OnceLock<usize> = OnceLock::new();
@@ -178,7 +179,7 @@ pub(crate) fn select(world: &impl Communicator) {
 /// - `LaunchConfig`: Grid covering `items`, at least one thread.
 pub(crate) fn threads(items: usize) -> LaunchConfig {
     LaunchConfig {
-        grid_dim: ((items.max(1) as u32).div_ceil(THREADS), 1, 1),
+        grid_dim: (items.max(1).div_ceil(THREADS as usize) as u32, 1, 1),
         block_dim: (THREADS, 1, 1),
         shared_mem_bytes: 0,
     }
