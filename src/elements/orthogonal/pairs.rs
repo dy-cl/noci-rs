@@ -187,18 +187,16 @@ pub(crate) fn calculate_f_pair_orthogonal<T: NOCIScalar>(
 /// larger difference gives zero. A density is formed only when the other spin's overlap is
 /// non-zero, unless `cross` asks for both.
 /// # Arguments:
-/// - `data`: Shared data holding the parent orbitals and the AO overlap.
+/// - `lowered`: Lowered alpha and beta orbitals of the shared parent.
 /// - `pair`: Bra and ket determinants of the same parent.
 /// - `cross`: Whether to form each density whatever the other spin's overlap.
 /// # Returns:
 /// - `SpinTransition<T>`: Spin overlaps and covariant transition densities.
 pub(in crate::elements) fn calculate_spin_transition_pair_orthogonal<T: NOCIScalar>(
-    data: &NOCIData<'_, T>,
+    lowered: &[Array2<T>; 2],
     pair: DetPair,
     cross: bool,
 ) -> SpinTransition<T> {
-    let parent = &data.space.parents()[pair.bra.parent];
-    let s = data.ao.s.mapv(<T as From<f64>>::from);
     let zero = <T as From<f64>>::from(0.0);
     let one = <T as From<f64>>::from(1.0);
 
@@ -218,13 +216,13 @@ pub(in crate::elements) fn calculate_spin_transition_pair_orthogonal<T: NOCIScal
         let (holes, parts) = (string.excitation.holes, string.excitation.parts);
         match holes.count_ones() {
             0 => {
-                let lowered = s.dot(&occ_coeffs(c, occ));
+                let lowered = occ_coeffs(c, occ);
                 Some(lowered.dot(&lowered.mapv(|x| x.conj()).t()))
             }
             1 => {
                 let phase = <T as From<f64>>::from(string.phase);
-                let lq = s.dot(&c.column(holes.first()));
-                let lp = s.dot(&c.column(parts.first()));
+                let lq = c.column(holes.first());
+                let lp = c.column(parts.first());
 
                 Some(Array2::from_shape_fn((lq.len(), lp.len()), |(mu, nu)| {
                     phase * lq[mu] * lp[nu].conj()
@@ -235,10 +233,10 @@ pub(in crate::elements) fn calculate_spin_transition_pair_orthogonal<T: NOCIScal
     };
 
     let ga = (cross || rb == 0)
-        .then(|| density(&parent.ca, pair.ket.alpha, &connection.alpha))
+        .then(|| density(&lowered[0], pair.ket.alpha, &connection.alpha))
         .flatten();
     let gb = (cross || ra == 0)
-        .then(|| density(&parent.cb, pair.ket.beta, &connection.beta))
+        .then(|| density(&lowered[1], pair.ket.beta, &connection.beta))
         .flatten();
 
     SpinTransition {

@@ -260,8 +260,7 @@ impl Blas {
     /// # Arguments:
     /// - `self`: cuBLAS handle.
     /// - `trans`: Whether `A` and `B` are transposed.
-    /// - `dims`: `m`, `n` and `k` of `C = op(A) op(B)`, with `C` an `m x n` matrix.
-    /// - `lds`: Row lengths of `A`, `B` and `C` as stored.
+    /// - `shape`: Dimensions `(m, n, k)` of the product and stored row lengths of `A`, `B` and `C`.
     /// - `operands`: `A` and `B`.
     /// - `scalars`: `\alpha` and `\beta`.
     /// - `batch`: Number of products and the strides of `A`, `B` and `C` between them.
@@ -270,12 +269,10 @@ impl Blas {
     /// - `()`: Writes `C`.
     /// # Panics
     /// - If cuBLAS fails.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn gemm<S: NOCIScalar>(
         &self,
         trans: (bool, bool),
-        dims: (usize, usize, usize),
-        lds: (usize, usize, usize),
+        shape: ((usize, usize, usize), (usize, usize, usize)),
         operands: (&impl DevicePtr<S::Device>, &impl DevicePtr<S::Device>),
         scalars: (S, S),
         batch: (usize, [usize; 3]),
@@ -283,7 +280,8 @@ impl Blas {
     ) {
         // Unpack the shapes; `op` maps a transpose flag to its cuBLAS operation.
         let handle = *self.blas.handle();
-        let ((ta, tb), (m, n, k)) = (trans, dims);
+        let (ta, tb) = trans;
+        let ((m, n, k), lds) = shape;
         let (lda, ldb, ldc) = (lds.0 as i32, lds.1 as i32, lds.2 as i32);
         let op = |t: bool| {
             if t {
