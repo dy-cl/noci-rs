@@ -188,7 +188,7 @@ extern "C" __global__ void pack_occupied_doubles(
 
 /// Contract C'_{ijab} against alpha and bar_f_ov Q. For a given i, only
 /// occupied pairs containing i contribute. Visit them in packed order.
-extern "C" __global__ void contraction_lowered(
+extern "C" __global__ void contracted(
     DeviceContractionSpin s, const T *points, const T *prime, T *zy
 ) {
     const Index k = item(), o = s.o, v = s.v;
@@ -213,18 +213,18 @@ extern "C" __global__ void contraction_lowered(
 
 /// One warp per column. Lower the reference with alpha before applying Q,
 /// then take the Fock trace of bar_C_1 on the second pass.
-extern "C" __global__ void contraction_traced(
+extern "C" __global__ void traced(
     DeviceContractionSpin s, const T *points, const T *input, Index stride,
     int fock, int doubles, const T *zy, T *singles, T *out
 ) {
-    const Index n = item() / 32, lane = threadIdx.x % 32;
+    const Index n = item() / WARP, lane = threadIdx.x % WARP;
     if (n >= s.nb) return;
     const DeviceContractionPoint point(points, s);
     const T *m = fock ? point.ov : point.alpha;
     const Index size = s.o * s.v;
     singles += blockIdx.y * s.singles();
     T sum = 0.0;
-    for (Index k = lane; k < size; k += 32) {
+    for (Index k = lane; k < size; k += WARP) {
         const Index idx = (k / s.v * s.nb + n) * s.v + k % s.v;
         T value = singles[idx];
         if (doubles) {
@@ -234,7 +234,7 @@ extern "C" __global__ void contraction_traced(
         }
         sum = multiply_add(value, m[k], sum);
     }
-    for (int j = 16; j > 0; j /= 2) sum += shuffle_down(sum, j);
+    for (int j = WARP / 2; j > 0; j /= 2) sum += shuffle_down(sum, j);
     if (!lane) {
         const T base = input[blockIdx.y * stride + n];
         out[blockIdx.y * s.nb + n] = sum + (fock ? point.e0 * base : base);
@@ -243,7 +243,7 @@ extern "C" __global__ void contraction_traced(
 
 /// Apply the one-body operator to barred singles and transform the bra back.
 /// Keep bar_sigma_1 for the subsequent doubles transformation.
-extern "C" __global__ void contraction_raise(
+extern "C" __global__ void raise_amplitudes(
     DeviceContractionSpin s, const T *points, int fock, int doubles,
     const T *c0, const T *c1, const T *sigma0, const T *vv, const T *oo,
     const T *zy, T *sigma1, T *out
@@ -288,7 +288,7 @@ extern "C" __global__ void contraction_virtual(
 }
 
 /// Pass B. Read each target double directly from the shared string layout.
-extern "C" __global__ void contraction_doubles(
+extern "C" __global__ void raise_doubles(
     const DeviceContractedPair *pairs, const DeviceStringSlot *slots,
     DeviceContractionSpin s, const T *points, int fock, int doubles,
     const T *c0, const T *c1, const T *sigma0, const T *sigma1,
@@ -324,7 +324,7 @@ extern "C" __global__ void contraction_doubles(
 /// Class 3 at reference targets. Form both D^{11} w rows for alpha and
 /// scatter the reference components of the alpha columns into beta singles.
 /// Each row has o v singles followed by a zero reference coefficient.
-extern "C" __global__ void weighted_string_amplitudes(
+extern "C" __global__ void weighted(
     DeviceContractionLayout source, const DeviceStringSlot *slots, const Index *singles,
     Index oa, Index va, Index ob, Index vb, const T *ca, const T *fa, const T *fb,
     T *ws, T *wf, T *uf, T *us
@@ -406,8 +406,10 @@ extern "C" __global__ void apply_contracted_targets(
 
     const T fa1 = alpha(a1, 0), sa1 = alpha(a1, 1);
     const T fb2 = beta(b2, 0), sb2 = beta(b2, 1);
-    T f = fa1 * b0[1] + sa1 * b0[0] + a0[0] * sb2 + a0[1] * fb2;
-    T s = sa1 * b0[1] + a0[1] * sb2;
+    const T fa0 = a0[0], sa0 = a0[1];
+    const T fb0 = b0[0], sb0 = b0[1];
+    T f = fa1 * sb0 + sa1 * fb0 + fa0 * sb2 + sa0 * fb2;
+    T s = sa1 * sb0 + sa0 * sb2;
     if (ncol) {
         if (b.rank == 0) {
             f += alpha(ws, 0) + alpha(wf, 1);

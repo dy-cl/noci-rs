@@ -91,7 +91,8 @@ pub(crate) struct DeviceWicksMixed<S> {
     vba0: [[S; 2]; 2],
 }
 
-/// Intermediates of one near-zero branch combination of a reference pair.
+/// Intermediates of one near-zero branch combination of a reference pair. `S` is
+/// `T::Device`, the GPU representation of the chemistry scalar `T`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DeviceWicksCombination<S> {
@@ -448,7 +449,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
                             // `F_0^{(m_i)}` in the host record, `\mathcal F^{(m_i,m_j)}` over its
                             // block of the slab.
                             record.spin[s].f0f[mi] = spin.f0f[mi].to_device();
-                            if !upload_columns {
+                            // Combinations share same-spin columns, so transfer each only once.
+                            if !upload_columns || (s == 0 && ib != 0) || (s == 1 && ia != 0) {
                                 continue;
                             }
                             for mj in 0..2 {
