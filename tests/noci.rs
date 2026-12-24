@@ -9,7 +9,6 @@ use noci_rs::determinant::NOCISpace;
 use noci_rs::elements::{build_mo_cache, build_wicks_shared};
 use noci_rs::input::{Input, load_input};
 use noci_rs::integrals::generate_ao_data;
-use noci_rs::noci::calculate_noci_energy;
 use noci_rs::{AoData, HSCFState, SCFState};
 use num_complex::Complex64;
 use serde::Deserialize;
@@ -17,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serial_test::serial;
 
 // Parent/sibling imports.
-use self::common::{assert_close, fixture_dir, load_test, mpi_universe};
+use self::common::{assert_close, calculate_noci_energy, fixture_dir, load_test, mpi_universe};
 
 /// Expected exact energies for a reference NOCI fixture.
 #[derive(Deserialize)]
@@ -117,7 +116,7 @@ fn run_reference_noci_fixture_wicks(fixture: &str) -> (Vec<f64>, f64) {
     let mocache = build_mo_cache(&ao, space.parents(), input.scf.d_tol);
     let wicks = build_wicks_shared::<f64>(&world, &ao, space.parents(), 1e-12, &input);
     let (e_ref, _coeffs, _dt_hs) =
-        calculate_noci_energy(&ao, &input, &space, 1e-12, &mocache, Some(wicks.view()));
+        calculate_noci_energy(&ao, &input, &space, 1e-12, &mocache, Some(&wicks));
 
     (scf_energies, e_ref)
 }
@@ -174,7 +173,7 @@ fn run_holomorphic_reference_noci_fixture(
         } else {
             None
         };
-        let wicks_view = wicks.as_ref().map(|w| w.view());
+        let wicks_view = wicks.as_ref();
         let (e_ref, _c0, _dt_hs) =
             calculate_noci_energy(ao, &input, &space, 1e-12, &mocache, wicks_view);
 
@@ -233,8 +232,8 @@ fn reference_noci_h2_sto_3g_1_5_ang_energies() {
 /// # Panics
 /// - If the number of SCF states differs from the stored reference.
 /// - If SCF or reference NOCI energy differs from known good value outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn reference_noci_h2_sto_3g_1_5_ang_energies_wicks() {
     let (_input, _ao, expected): (_, _, ExpectedReferenceNoci) =
         load_test("REF_NOCI_H2_STO-3G_1_5_WICKS");
@@ -255,12 +254,22 @@ fn reference_noci_h2_sto_3g_1_5_ang_energies_wicks() {
     );
 }
 
+/// Run `reference_noci_h2_sto_3g_1_5_ang_energies_wicks` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn reference_noci_h2_sto_3g_1_5_ang_energies_wicks_device() {
+    reference_noci_h2_sto_3g_1_5_ang_energies_wicks();
+}
+
 /// Test that the H2 STO-3G 1.5 Angstrom fixture agrees with and without Wick's intermediates.
 /// # Panics
 /// - If the number of SCF states differs between implementations.
 /// - If SCF or reference NOCI energy differs between implementations outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn reference_noci_h2_sto_3g_1_5_ang_energies_agree() {
     let (got_scf, got_ref) = run_reference_noci_fixture("REF_NOCI_H2_STO-3G_1_5");
     let (got_scf_wicks, got_ref_wicks) =
@@ -276,6 +285,16 @@ fn reference_noci_h2_sto_3g_1_5_ang_energies_agree() {
         1e-8,
         "H2 reference NOCI Wicks agreement",
     );
+}
+
+/// Run `reference_noci_h2_sto_3g_1_5_ang_energies_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn reference_noci_h2_sto_3g_1_5_ang_energies_agree_device() {
+    reference_noci_h2_sto_3g_1_5_ang_energies_agree();
 }
 
 /// Test that the H2 3-21G 1.0 Angstrom holomorphic fixture reproduces expected energies.
@@ -340,8 +359,8 @@ fn reference_noci_h2_3_21g_1_0_ang_holomorphic_energies() {
 /// - If reference NOCI, final real SCF or final h-SCF energies differ from known good values
 ///   outside tolerance.
 /// - If holomorphic continuation does not leave a non-negligible imaginary orbital component.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn reference_noci_h2_3_21g_1_0_ang_holomorphic_energies_wicks() {
     let (input, aos, expected): (_, _, ExpectedHolomorphicReferenceNoci) =
         load_scan_test("REF_NOCI_H2_3-21G_1_0_WICKS");
@@ -391,12 +410,22 @@ fn reference_noci_h2_3_21g_1_0_ang_holomorphic_energies_wicks() {
     assert!(got_imag > 1e-3);
 }
 
+/// Run `reference_noci_h2_3_21g_1_0_ang_holomorphic_energies_wicks` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn reference_noci_h2_3_21g_1_0_ang_holomorphic_energies_wicks_device() {
+    reference_noci_h2_3_21g_1_0_ang_holomorphic_energies_wicks();
+}
+
 /// Test that the H2 3-21G 1.0 Angstrom holomorphic fixture agrees with and without Wick's intermediates.
 /// # Panics
 /// - If reference NOCI, final real SCF or final h-SCF energies differ between implementations
 ///   outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn reference_noci_h2_3_21g_1_0_ang_holomorphic_energies_agree() {
     let (input, aos, _expected): (_, _, ExpectedHolomorphicReferenceNoci) =
         load_scan_test("REF_NOCI_H2_3-21G_1_0");
@@ -447,6 +476,16 @@ fn reference_noci_h2_3_21g_1_0_ang_holomorphic_energies_agree() {
     assert!(got_imag_wicks > 1e-3);
 }
 
+/// Run `reference_noci_h2_3_21g_1_0_ang_holomorphic_energies_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn reference_noci_h2_3_21g_1_0_ang_holomorphic_energies_agree_device() {
+    reference_noci_h2_3_21g_1_0_ang_holomorphic_energies_agree();
+}
+
 /// Test that the LiH 6-31G 2.8 Angstrom fixture reproduces the expected SCF state energies and reference
 /// NOCI energy.
 /// # Panics
@@ -479,8 +518,8 @@ fn reference_noci_lih_6_31g_2_8_ang_energies() {
 /// # Panics
 /// - If the number of SCF states differs from the stored reference.
 /// - If SCF or reference NOCI energy differs from known good value outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn reference_noci_lih_6_31g_2_8_ang_energies_wicks() {
     let (_input, _ao, expected): (_, _, ExpectedReferenceNoci) =
         load_test("REF_NOCI_LiH_6-31G_2_8_WICKS");
@@ -501,12 +540,22 @@ fn reference_noci_lih_6_31g_2_8_ang_energies_wicks() {
     );
 }
 
+/// Run `reference_noci_lih_6_31g_2_8_ang_energies_wicks` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn reference_noci_lih_6_31g_2_8_ang_energies_wicks_device() {
+    reference_noci_lih_6_31g_2_8_ang_energies_wicks();
+}
+
 /// Test that the LiH 6-31G 2.8 Angstrom fixture agrees with and without Wick's intermediates.
 /// # Panics
 /// - If the number of SCF states differs between implementations.
 /// - If SCF or reference NOCI energy differs between implementations outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn reference_noci_lih_6_31g_2_8_ang_energies_agree() {
     let (got_scf, got_ref) = run_reference_noci_fixture("REF_NOCI_LiH_6-31G_2_8");
     let (got_scf_wicks, got_ref_wicks) =
@@ -522,6 +571,16 @@ fn reference_noci_lih_6_31g_2_8_ang_energies_agree() {
         1e-8,
         "LiH reference NOCI Wicks agreement",
     );
+}
+
+/// Run `reference_noci_lih_6_31g_2_8_ang_energies_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn reference_noci_lih_6_31g_2_8_ang_energies_agree_device() {
+    reference_noci_lih_6_31g_2_8_ang_energies_agree();
 }
 
 /// Test that the H4 STO-3G 1.75 Angstrom fixture reproduces the expected SCF state energies and reference
@@ -556,8 +615,8 @@ fn reference_noci_h4_sto_3g_1_75_ang_energies() {
 /// # Panics
 /// - If the number of SCF states differs from the stored reference.
 /// - If SCF or reference NOCI energy differs from known good value outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn reference_noci_h4_sto_3g_1_75_ang_energies_wicks() {
     let (_input, _ao, expected): (_, _, ExpectedReferenceNoci) =
         load_test("REF_NOCI_H4_STO-3G_1_75_WICKS");
@@ -578,12 +637,22 @@ fn reference_noci_h4_sto_3g_1_75_ang_energies_wicks() {
     );
 }
 
+/// Run `reference_noci_h4_sto_3g_1_75_ang_energies_wicks` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn reference_noci_h4_sto_3g_1_75_ang_energies_wicks_device() {
+    reference_noci_h4_sto_3g_1_75_ang_energies_wicks();
+}
+
 /// Test that the H4 STO-3G 1.75 Angstrom fixture agrees with and without Wick's intermediates.
 /// # Panics
 /// - If the number of SCF states differs between implementations.
 /// - If SCF or reference NOCI energy differs between implementations outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn reference_noci_h4_sto_3g_1_75_ang_energies_agree() {
     let (got_scf, got_ref) = run_reference_noci_fixture("REF_NOCI_H4_STO-3G_1_75");
     let (got_scf_wicks, got_ref_wicks) =
@@ -599,6 +668,16 @@ fn reference_noci_h4_sto_3g_1_75_ang_energies_agree() {
         1e-8,
         "H4 reference NOCI Wicks agreement",
     );
+}
+
+/// Run `reference_noci_h4_sto_3g_1_75_ang_energies_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn reference_noci_h4_sto_3g_1_75_ang_energies_agree_device() {
+    reference_noci_h4_sto_3g_1_75_ang_energies_agree();
 }
 
 /// Test that the F2 STO-3G 1.75 Angstrom fixture reproduces the expected SCF state energies and reference
@@ -633,8 +712,8 @@ fn reference_noci_f2_sto_3g_1_75_ang_energies() {
 /// # Panics
 /// - If the number of SCF states differs from the stored reference.
 /// - If SCF or reference NOCI energy differs from known good value outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn reference_noci_f2_sto_3g_1_75_ang_energies_wicks() {
     let (_input, _ao, expected): (_, _, ExpectedReferenceNoci) =
         load_test("REF_NOCI_F2_STO-3G_1_75_WICKS");
@@ -655,12 +734,22 @@ fn reference_noci_f2_sto_3g_1_75_ang_energies_wicks() {
     );
 }
 
+/// Run `reference_noci_f2_sto_3g_1_75_ang_energies_wicks` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn reference_noci_f2_sto_3g_1_75_ang_energies_wicks_device() {
+    reference_noci_f2_sto_3g_1_75_ang_energies_wicks();
+}
+
 /// Test that the F2 STO-3G 1.75 Angstrom fixture agrees with and without Wick's intermediates.
 /// # Panics
 /// - If the number of SCF states differs between implementations.
 /// - If SCF or reference NOCI energy differs between implementations outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn reference_noci_f2_sto_3g_1_75_ang_energies_agree() {
     let (got_scf, got_ref) = run_reference_noci_fixture("REF_NOCI_F2_STO-3G_1_75");
     let (got_scf_wicks, got_ref_wicks) =
@@ -676,4 +765,14 @@ fn reference_noci_f2_sto_3g_1_75_ang_energies_agree() {
         1e-8,
         "F2 reference NOCI Wicks agreement",
     );
+}
+
+/// Run `reference_noci_f2_sto_3g_1_75_ang_energies_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn reference_noci_f2_sto_3g_1_75_ang_energies_agree_device() {
+    reference_noci_f2_sto_3g_1_75_ang_energies_agree();
 }
