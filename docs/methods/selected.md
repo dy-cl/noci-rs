@@ -320,6 +320,11 @@ At each iteration it:
 6. adds the candidates with $s_{xI}^{(k)} > \sigma$, at most `max_add` per iteration, to form
    $\mathcal V_N^{(k+1)}$, where $\sigma$ is `sigma`.
 
+For the couplings in step 3, MPI ranks divide the candidate rows between them.
+Each rank contracts its rows of $H$, $S$ and $F$ against the full variational
+coefficient vector on the CPU or GPU. The ranks gather the three products in
+candidate order before projection. The candidate pool and selection rule are unchanged.
+
 The iteration stops when $|E_\text{PT2}^{(k)}|$ falls below `tol`, when no candidate passes
 $\sigma$, or after `max_iter` iterations or once the space reaches `max_dim` determinants. A
 calculation limited to one iteration is a plain NOCI-PT2 calculation.

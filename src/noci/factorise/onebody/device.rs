@@ -865,7 +865,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         f_diag.truncate(ndet);
         s_diag.truncate(ndet);
 
-        Ok((rows.unsort(f_diag), rows.unsort(s_diag)))
+        Ok((rows.unsort(f_diag, 0), rows.unsort(s_diag, 0)))
     }
 
     /// Contract `(F_1 D, S_1 D)` for the global target `rows` into `scratch`.
