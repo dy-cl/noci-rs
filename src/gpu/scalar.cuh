@@ -113,7 +113,8 @@ __device__ inline complex shuffle_down(complex value, int offset) {
 /// @param value This thread's value.
 /// @param shared One shared entry per warp.
 /// @return The sum in thread zero.
-__device__ inline T block_sum(T value, T *shared) {
+template <typename Scalar>
+__device__ inline Scalar block_sum(Scalar value, Scalar *shared) {
     // Lane zero in each warp writes its partial sum.
     int lane = threadIdx.x % WARP;
     int warp = threadIdx.x / WARP;
@@ -127,7 +128,7 @@ __device__ inline T block_sum(T value, T *shared) {
 
     // Warp zero reduces the partial sums. Every lane participates in each shuffle.
     if (warp == 0) {
-        value = lane < THREADS / WARP ? shared[lane] : T(0.0);
+        value = lane < THREADS / WARP ? shared[lane] : Scalar(0.0);
         for (int offset = WARP / 2; offset > 0; offset /= 2) {
             value += shuffle_down(value, offset);
         }

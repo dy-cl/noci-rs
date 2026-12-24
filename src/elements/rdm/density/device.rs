@@ -122,7 +122,7 @@ pub(super) fn noci_density_device<T: NOCIScalar>(
     unsafe { launch.launch(config) }?;
 
     // The extended contractions of every combination and the lowered orbitals of every parent.
-    let fundamentals = DeviceRdmFundamentals::new(stream, view, parents)?;
+    let fundamentals = DeviceRdmFundamentals::new(wicks, view, parents)?;
 
     // `\tilde C = \mathbf S C` for each spin of every parent, row-major `nao x nmo`.
     let mut lowered: Vec<T> = Vec::new();

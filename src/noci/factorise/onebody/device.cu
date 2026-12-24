@@ -11,8 +11,8 @@
 //     y_{(t_1, t_2)} += \sum_{s_2} T^F_{t_1 s_2} S_{2, t_2 s_2}
 //                       + T^S_{t_1 s_2} (F_{2, t_2 s_2} + \lambda S_{2, t_2 s_2}),
 // where `D` holds the source amplitudes at their spin strings. A transient pair regenerates its
-// tables on every application with `build_spin_one_body_factor_rows`, from the Wick intermediates
-// of `elements/nonorthogonalwicks/eval/device.cuh`. Same-parent pairs of an orthonormal parent
+// factor rows in batches on every application with `build_spin_one_body_factor_rows`, from the
+// Wick intermediates of `elements/nonorthogonalwicks/eval/device.cuh`. Same-parent pairs of an orthonormal parent
 // apply tabulated Slater-Condon couplings instead. `diagonals` evaluates the diagonal
 // pairs `(I, I)` by the general pair dispatch, as the host's `diagonals` does.
 //
@@ -40,8 +40,8 @@
 /// @param first First-spin string of each source.
 /// @param sources Position of each source in `x`.
 /// @param x Source determinant vector.
-/// @param start First target row of this batch.
-/// @param n_t1 Number of target first-spin strings in the batch.
+/// @param row_start First target string in this batch.
+/// @param n_t1 Number of target first-spin strings in this batch.
 /// @param n_s2 Number of source second-spin strings.
 /// @param worker Index of this worker.
 /// @param nworker Number of workers.
@@ -55,7 +55,7 @@ extern "C" __global__ void apply_one_body_factorised_first(
     const unsigned long long *first,
     const unsigned long long *sources,
     const R *x,
-    unsigned long long start,
+    unsigned long long row_start,
     unsigned long long n_t1,
     unsigned long long n_s2,
     unsigned long long worker,
@@ -70,15 +70,16 @@ extern "C" __global__ void apply_one_body_factorised_first(
     }
 
     // Only this worker's rows `t_1 mod nworker = worker` are formed.
-    unsigned long long t1 = idx / n_s2;
+    unsigned long long row = idx / n_s2;
+    unsigned long long t1 = row_start + row;
     unsigned long long s2 = idx % n_s2;
-    if ((start + t1) % nworker != worker) {
+    if (nworker > 1 && t1 % nworker != worker) {
         return;
     }
 
     // Rows `F_{1, t_1 \cdot}` and `S_{1, t_1 \cdot}` of the first-spin tables.
-    const T *f1row = f1 + t1 * n_s1;
-    const T *s1row = s1 + t1 * n_s1;
+    const T *f1row = f1 + row * n_s1;
+    const T *s1row = s1 + row * n_s1;
 
     // `T^F_{t_1 s_2} = \sum_{s_1} F_{1, t_1 s_1} D_{s_1 s_2}` and likewise `T^S`, summed over the
     // sources of second-spin string `s_2`.
@@ -91,8 +92,9 @@ extern "C" __global__ void apply_one_body_factorised_first(
     }
 
     // Write the elements of `T^F` and `T^S`.
-    first_f[start * n_s2 + idx] = af;
-    first_s[start * n_s2 + idx] = as;
+    unsigned long long out = row_start * n_s2 + idx;
+    first_f[out] = af;
+    first_s[out] = as;
 }
 
 /// @brief Second contraction of a factorised parent pair, accumulated into the target vector.
@@ -100,8 +102,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
 /// One warp forms one target determinant `(t_1, t_2)` of this worker's rows:
 /// `y_{(t_1, t_2)} += \sum_{s_2} T^F_{t_1 s_2} S_{2, t_2 s_2}
 ///     + T^S_{t_1 s_2} (F_{2, t_2 s_2} + \lambda S_{2, t_2 s_2})`.
-/// The host sums a row serially. A warp gathers adjacent entries so the GPU can combine
-/// their loads. Each target appears once per pair, so no two warps write the same element.
+/// A warp gathers adjacent entries so the GPU can combine their loads. Each target
+/// appears once per pair, so no two warps write the same element.
 ///
 /// @param first_f First contraction `T^F`, row-major `n_t1 x n_s2`.
 /// @param first_s First contraction `T^S`, row-major `n_t1 x n_s2`.
@@ -111,9 +113,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
 /// @param targets Position of each target in `y`.
 /// @param t1 First-spin string of each target.
 /// @param t2 Second-spin string of each target.
+/// @param row_start First second-spin string in the factor batch.
 /// @param ntarget Number of targets.
-/// @param start First second-spin row of this batch.
-/// @param count Number of second-spin rows in this batch.
 /// @param worker Index of this worker.
 /// @param nworker Number of workers.
 /// @param lambda Overlap shift `\lambda`.
@@ -127,9 +128,8 @@ extern "C" __global__ void apply_one_body_factorised_second(
     const unsigned long long *targets,
     const unsigned long long *t1,
     const unsigned long long *t2,
+    unsigned long long row_start,
     unsigned long long ntarget,
-    unsigned long long start,
-    unsigned long long count,
     unsigned long long worker,
     unsigned long long nworker,
     R lambda,
@@ -138,16 +138,15 @@ extern "C" __global__ void apply_one_body_factorised_second(
     // One warp per target, skipping targets outside this worker's rows.
     unsigned long long warp = (blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x) / WARP;
     unsigned int lane = threadIdx.x % WARP;
-    if (warp >= ntarget || t1[warp] % nworker != worker
-        || t2[warp] < start || t2[warp] - start >= count) {
+    if (warp >= ntarget || (nworker > 1 && t1[warp] % nworker != worker)) {
         return;
     }
 
     // Rows `T^F_{t_1 \cdot}`, `T^S_{t_1 \cdot}`, `F_{2, t_2 \cdot}` and `S_{2, t_2 \cdot}`.
     const R *first_frow = first_f + t1[warp] * n_s2;
     const R *first_srow = first_s + t1[warp] * n_s2;
-    const T *f2row = f2 + (t2[warp] - start) * n_s2;
-    const T *s2row = s2 + (t2[warp] - start) * n_s2;
+    const T *f2row = f2 + (t2[warp] - row_start) * n_s2;
+    const T *s2row = s2 + (t2[warp] - row_start) * n_s2;
 
     // Each lane sums a strided share of the second-spin strings.
     R value = 0.0;
@@ -225,6 +224,86 @@ extern "C" __global__ void apply_one_body_orthogonal(
     y[targets[k]] += value;
 }
 
+/// One spin uses four Wick matrices and two LU work matrices at runtime ranks.
+/// Fixed ranks keep their matrices local.
+__device__ WickScratch factor_row_scratch(
+    T *scratch, unsigned long long thread, unsigned long long nthread, int lmax, int spin
+) {
+    WickScratch w{};
+    if (lmax == 0) {
+        return w;
+    }
+    unsigned long long area = (unsigned long long)lmax * lmax;
+    Interleaved<T> base{scratch + thread, nthread};
+    w.d0[spin] = base;
+    w.d1[spin] = base + area;
+    w.mixed[spin] = base + 2 * area;
+    w.cof[spin] = base + 3 * area;
+    w.work = base + 4 * area;
+    return w;
+}
+
+/// One string in the host's canonical order. Each orbital pair is (hole, particle).
+struct FactorString {
+    unsigned long long offset;
+    unsigned long long rank;
+    double phase;
+};
+
+struct FactorStringView {
+    const uchar2 *orbitals;
+    int rank;
+    double phase;
+};
+
+__device__ FactorStringView factor_string(const FactorString &state, const uchar2 *orbitals) {
+    return {orbitals + state.offset, (int)state.rank, state.phase};
+}
+
+/// Wick labels in the host packet's order, bra (a - nocc, i) followed by ket (nvirt + j, b).
+template <bool Row>
+struct FactorLabels {
+    const uchar2 *bra;
+    const uchar2 *ket;
+    int rx;
+    int nocc;
+    int nvirt;
+    __device__ int operator[](int i) const {
+        if (i < rx) {
+            const uchar2 p = bra[i];
+            return Row ? p.y - nocc : p.x;
+        }
+        const uchar2 p = ket[i - rx];
+        return Row ? nvirt + p.x : p.y;
+    }
+};
+
+__device__ void cached_spin_factor(
+    const DeviceWicksPair &pair, const DeviceWicksCombination *combinations, const T *slab,
+    const FactorStringView &bra, const FactorStringView &ket, int s, const WickScratch &w,
+    T *overlap, T *fock
+) {
+    const auto &first = combinations[pair.start].spin[s];
+    int nocc = (int)first.nocc;
+    int nvirt = (int)first.nmo - nocc;
+    FactorLabels<true> rows{bra.orbitals, ket.orbitals, bra.rank, nocc, nvirt};
+    FactorLabels<false> cols{bra.orbitals, ket.orbitals, bra.rank, nocc, nvirt};
+    int l = bra.rank + ket.rank;
+    double phase = bra.phase * ket.phase;
+    if (bra.rank <= MAXEXCIT && ket.rank <= MAXEXCIT) {
+        int fixed_rows[MAXL], fixed_cols[MAXL];
+        for (int i = 0; i < l; ++i) {
+            fixed_rows[i] = rows[i];
+            fixed_cols[i] = cols[i];
+        }
+        xw_spin_factor_prepared<true>(pair, combinations, slab, s, l, fixed_rows, fixed_cols, w,
+                                      phase, overlap, fock);
+    } else {
+        xw_spin_factor_prepared<false>(pair, combinations, slab, s, l, rows, cols, w, phase,
+                                       overlap, fock);
+    }
+}
+
 /// @brief Same-spin overlap and generalised-Fock factor table of one transient parent pair, the
 /// counterpart of `build_spin_one_body_factor_row` applied to every target spin string:
 /// `S_{ts}` and `F_{ts}` between target string `t` and source string `s`, summed over the
@@ -241,13 +320,15 @@ extern "C" __global__ void apply_one_body_orthogonal(
 /// @param target_left Whether the target strings are the bra of the reference pair.
 /// @param s `0` for alpha, `1` for beta.
 /// @param targets Target spin strings.
-/// @param start First row in the full target list.
-/// @param ntarget Number of target spin strings in the batch.
+/// @param target_orbitals Cached orbital labels of the target strings.
+/// @param ntarget Number of target spin strings in this batch.
 /// @param sources Source spin strings.
+/// @param source_orbitals Cached orbital labels of the source strings.
 /// @param nsource Number of source spin strings.
 /// @param worker Index of this worker.
 /// @param nworker Number of workers, `1` for every row.
 /// @param scratch Wick scratch of every thread of the grid.
+/// @param row_start First global target row in this batch.
 /// @param lmax Largest contraction order of the table.
 /// @param overlap Overlap factors to write.
 /// @param fock Generalised-Fock factors to write.
@@ -258,10 +339,12 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     unsigned long long pair,
     int target_left,
     int s,
-    const DeviceSpinString *targets,
-    unsigned long long start,
+    const FactorString *targets,
+    const uchar2 *target_orbitals,
+    unsigned long long row_start,
     unsigned long long ntarget,
-    const DeviceSpinString *sources,
+    const FactorString *sources,
+    const uchar2 *source_orbitals,
     unsigned long long nsource,
     unsigned long long worker,
     unsigned long long nworker,
@@ -273,29 +356,26 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
 
-    // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
-    WickScratch w = wick_scratch(
-        scratch, thread, nthread, (int)lmax);
+    WickScratch w = factor_row_scratch(scratch, thread, nthread, (int)lmax, s);
 
     // Grid-stride loop over table entries `k = t \cdot nsource + s` of this worker's rows.
     for (unsigned long long k = thread; k < ntarget * nsource; k += nthread) {
-        if ((start + k / nsource) % nworker != worker) {
+        unsigned long long row = row_start + k / nsource;
+        if (nworker > 1 && row % nworker != worker) {
             continue;
         }
 
-        const DeviceSpinString &target = targets[start + k / nsource];
-        const DeviceSpinString &source = sources[k % nsource];
+        unsigned long long column = k % nsource;
+        FactorStringView target = factor_string(targets[row], target_orbitals);
+        FactorStringView source = factor_string(sources[column], source_orbitals);
 
         // `S_{ts}` and `F_{ts}` with the bra of the ordered reference pair first.
-        if (target_left) {
-            xw_spin_factor(
-                pairs[pair], combinations, slab, target, source, s, w, &overlap[k], &fock[k]);
-        } else {
-            xw_spin_factor(
-                pairs[pair], combinations, slab, source, target, s, w, &overlap[k], &fock[k]);
+        const auto &bra = target_left ? target : source;
+        const auto &ket = target_left ? source : target;
+        cached_spin_factor(pairs[pair], combinations, slab, bra, ket, s, w, &overlap[k], &fock[k]);
 
-            // Restore the target-source order, as in `SpinFactorLanes::write`. The
-            // Krylov vector and its possibly complex shift keep their original phases.
+        // Restore the target-source order for both Hermitian factors, as in `SpinFactorLanes::write`.
+        if (!target_left) {
             overlap[k] = conjugate(overlap[k]);
             fock[k] = conjugate(fock[k]);
         }
