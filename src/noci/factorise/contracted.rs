@@ -1,21 +1,24 @@
 // noci/factorise/contracted.rs
-//! Contraction form of the same-spin one-body and overlap factors between a pair of references,
-//! the same one or two different ones, for determinants with at most two replacements. The ket occupied orbitals are made biorthogonal
-//! to the bra ones, both virtual spaces are reduced to their remainders outside the occupied
-//! spaces, and the operator acts by the orthogonal one-body rules, so a whole amplitude vector
-//! is applied by matrix products over orbital indices rather than element by element. Near-zero
-//! occupied overlaps are handled exactly by deformation and extrapolation. The NOCI-PT2 one-body
-//! operator and the QMC overlap products share it.
+//! Same-spin one-body and overlap products for determinants with at most two replacements.
+//! For each reference pair the ket occupied orbitals are made biorthogonal to the bra ones.
+//! Both virtual spaces are reduced to their remainders outside the occupied spaces. The
+//! orthogonal one-body rules then apply to whole amplitude vectors by orbital-indexed matrix
+//! products. Near-zero occupied overlaps are handled by deformation and interpolation.
+//! The NOCI-PT2 one-body operator and the QMC overlap products share this construction.
 
 #[cfg(feature = "gpu")]
 mod device;
 
 // Restricted type re-exports.
 #[cfg(feature = "gpu")]
-pub(super) use device::{DeviceContractedKernels, DeviceContractedPair};
+pub(super) use device::{
+    ContractionSize, DeviceContractedKernels, DeviceContractedPairs, DeviceContractedScratch,
+    STAGING,
+};
 
 // Standard library imports.
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 // External crate imports.
 use ndarray::linalg::general_mat_mul;
@@ -28,6 +31,7 @@ use crate::NOCIScalar;
 use crate::determinant::Bits;
 use crate::elements::nonorthogonalwicks::{SINGULARTOL, SameSpinBuild};
 use crate::elements::{FockData, NOCIData};
+use crate::hash::FastMap;
 use crate::maths::adjoint;
 
 // Parent/sibling imports.
@@ -36,13 +40,30 @@ use super::{SpinFactorisation, StringSlot};
 /// Largest same-spin replacement rank applied in contraction form.
 pub(super) const CONTRACTRANK: usize = 2;
 /// Extrapolation points `\epsilon` for deformed near-zero occupied overlaps.
-const EPSNODES: [f64; 6] = [1.0, -1.0, 2.0, -2.0, 3.0, -3.0];
+pub(super) const EPSNODES: [f64; 6] = [1.0, -1.0, 2.0, -2.0, 3.0, -3.0];
 /// Minimum number of target determinants per Rayon task when one spin string's products are split.
 pub(super) const DOTCHUNK: usize = 64;
 /// Class-3 columns applied together as one batch per Rayon task.
 const COLCHUNK: usize = 64;
 /// Maximum number of scalars in one occupied-index work array, allowing at least one virtual pair.
 const OCCBLOCK: usize = 1 << 17;
+
+/// Double replacements of a target spin, grouped by occupied pair.
+type TargetDoubles = Arc<[Vec<(usize, usize, usize)>]>;
+
+/// Both successful and singular transformations are shared within one Fock operator.
+type SpinPoints<T> = OnceLock<Option<Arc<[ContractionPoint<T>]>>>;
+
+/// Orbitals are determined by the two ordered spin occupations in their original frames.
+/// String order and fermionic phases belong to the actual target, including its other spin.
+pub(super) struct ContractionCache<'a, T: NOCIScalar> {
+    /// Frame-local spin identities shared with the memory planner.
+    ids: &'a [[usize; 2]],
+    /// One transformation per spin and ordered pair of spin identities.
+    points: FastMap<[usize; 3], SpinPoints<T>>,
+    /// One list of target doubles per spin of each target.
+    doubles: Vec<[OnceLock<TargetDoubles>; 2]>,
+}
 
 /// Parent pair `QP`, same-parent or not, applied in contraction form: every same-spin factor is
 /// applied to whole amplitude vectors through orbital-indexed matrices, never element by element.
@@ -52,9 +73,9 @@ pub(super) struct ContractedPair<T: NOCIScalar> {
     /// Source parent `P`, the ket.
     pub(super) source_parent: usize,
     /// Alpha extrapolation points of `F^\alpha` and `S^\alpha`.
-    alpha: Vec<ContractionPoint<T>>,
+    alpha: Arc<[ContractionPoint<T>]>,
     /// Beta extrapolation points of `F^\beta` and `S^\beta`.
-    beta: Vec<ContractionPoint<T>>,
+    beta: Arc<[ContractionPoint<T>]>,
     /// Whether the pair is a same-parent pair of an orthonormal parent, whose biorthogonal frame
     /// is the identity, `G = I`, `\alpha = \beta = 0` and `Q = I`, and whose overlap is
     /// `S^{PP} = I` on the parent's strings.
@@ -65,15 +86,15 @@ pub(super) struct ContractedPair<T: NOCIScalar> {
     reference_beta: (Vec<T>, Vec<T>),
     /// Target alpha double replacements grouped by packed hole pair `p = j(j-1)/2 + i` of
     /// `i < j`, each with its string index and particle positions `a < b`.
-    doubles_alpha: Vec<Vec<(usize, usize, usize)>>,
+    doubles_alpha: TargetDoubles,
     /// Target beta double replacements grouped as `doubles_alpha`.
-    doubles_beta: Vec<Vec<(usize, usize, usize)>>,
+    doubles_beta: TargetDoubles,
 }
 
 /// One spin at one deformation point. The bra is `x` and the ket is `w`.
 /// Tildes denote Löwdin-paired occupied orbitals. Bars denote the dual orbital
 /// sets with `\langle{}^x\bar\psi_p|{}^w\bar\psi_q\rangle = \delta_{pq}`.
-struct ContractionPoint<T: NOCIScalar> {
+pub(super) struct ContractionPoint<T: NOCIScalar> {
     /// Lagrange weight times the reference overlap `{}^{xw}S = \det {}^{xw}S_{oo}`.
     scale: T,
     /// `G = ({}^{xw}S_{oo})^{-1}`, giving `{}^w\bar C_o = {}^w C_o G`.
@@ -108,7 +129,43 @@ struct StringAmplitudes<R: NOCIScalar> {
     d2: Vec<R>,
 }
 
+impl<'a, T: NOCIScalar> ContractionCache<'a, T> {
+    /// Allocate shared slots only for the pairs assigned to this worker.
+    /// # Arguments:
+    /// - `ids`: Unique spin labels in each generator's original orbital frame.
+    /// - `rows`: Ordered sources per target.
+    /// # Returns:
+    /// - An empty slot for every distinct transformation used on this rank.
+    pub(super) fn new(
+        ids: &'a [[usize; 2]],
+        rows: &[Vec<usize>],
+    ) -> Self {
+        let mut points = FastMap::default();
+        for (t, row) in rows.iter().enumerate() {
+            for &s in row {
+                for k in 0..2 {
+                    points.entry([k, ids[t][k], ids[s][k]]).or_default();
+                }
+            }
+        }
+        Self {
+            ids,
+            points,
+            doubles: vec![Default::default(); rows.len()],
+        }
+    }
+}
+
 impl<T: NOCIScalar> ContractedPair<T> {
+    /// Count the point matrices copied to the device for this pair.
+    /// # Arguments:
+    /// - `self`: Stored pair in the original reference frame.
+    /// # Returns:
+    /// - `(usize, usize)`: Alpha and beta interpolation counts.
+    pub(super) fn point_counts(&self) -> (usize, usize) {
+        (self.alpha.len(), self.beta.len())
+    }
+
     /// Prepare the contraction form of one ordered parent pair `QP`, when `contractible` holds and
     /// every near-zero occupied overlap can be extrapolated.
     /// # Arguments:
@@ -125,6 +182,25 @@ impl<T: NOCIScalar> ContractedPair<T> {
         data: &NOCIData<'_, T>,
         fock: Option<&FockData<'_, T>>,
     ) -> Option<Self> {
+        Self::build(parents, spin, data, fock, None)
+    }
+
+    /// Construct the same pair with optional sharing across local references.
+    /// # Arguments:
+    /// - `parents`: Target and source indices.
+    /// - `spin`: String slots of the references.
+    /// - `data`: Parent orbitals and AO overlap.
+    /// - `fock`: Fixed generalised Fock operator, when needed.
+    /// - `cache`: Per-operator spin transformations shared by the selected determinants.
+    /// # Returns:
+    /// - The pair, or `None` for an unsupported transformation.
+    pub(super) fn build(
+        parents: (usize, usize),
+        spin: &SpinFactorisation,
+        data: &NOCIData<'_, T>,
+        fock: Option<&FockData<'_, T>>,
+        cache: Option<&ContractionCache<'_, T>>,
+    ) -> Option<Self> {
         if !contractible(spin, parents) {
             return None;
         }
@@ -134,18 +210,32 @@ impl<T: NOCIScalar> ContractedPair<T> {
             &data.space.parents()[source_parent],
         );
 
-        let alpha = ContractionPoint::build(
-            (&bra.ca, bra.oa),
-            (&ket.ca, ket.oa),
-            (&data.ao.s, fock.map(|f| f.fa)),
-            data.tol,
-        )?;
-        let beta = ContractionPoint::build(
-            (&bra.cb, bra.ob),
-            (&ket.cb, ket.ob),
-            (&data.ao.s, fock.map(|f| f.fb)),
-            data.tol,
-        )?;
+        let points = |k: usize| {
+            let build = || {
+                let (x, w, f) = if k == 0 {
+                    (
+                        (bra.ca.as_ref(), bra.oa),
+                        (ket.ca.as_ref(), ket.oa),
+                        fock.map(|f| f.fa),
+                    )
+                } else {
+                    (
+                        (bra.cb.as_ref(), bra.ob),
+                        (ket.cb.as_ref(), ket.ob),
+                        fock.map(|f| f.fb),
+                    )
+                };
+                ContractionPoint::build(x, w, (&data.ao.s, f), data.tol).map(Arc::from)
+            };
+            if let Some(cache) = cache {
+                let key = [k, cache.ids[target_parent][k], cache.ids[source_parent][k]];
+                cache.points[&key].get_or_init(build).clone()
+            } else {
+                build()
+            }
+        };
+        let alpha = points(0)?;
+        let beta = points(1)?;
 
         // A same-parent pair of an orthonormal parent has the identity frame.
         let identity = target_parent == source_parent
@@ -168,8 +258,15 @@ impl<T: NOCIScalar> ContractedPair<T> {
 
             grouped
         };
-        let doubles_alpha = doubles(bra.oa, &target.aslots);
-        let doubles_beta = doubles(bra.ob, &target.bslots);
+        let target_doubles = |k: usize, occ, slots: &[StringSlot]| -> TargetDoubles {
+            let build = || Arc::from(doubles(occ, slots));
+            match cache {
+                Some(c) => c.doubles[target_parent][k].get_or_init(build).clone(),
+                None => build(),
+            }
+        };
+        let doubles_alpha = target_doubles(0, bra.oa, &target.aslots);
+        let doubles_beta = target_doubles(1, bra.ob, &target.bslots);
 
         // The factors of each reference string do not depend on the amplitudes, so they are
         // applied once here and kept at every target string.
@@ -177,13 +274,13 @@ impl<T: NOCIScalar> ContractedPair<T> {
                          slots: &[StringSlot],
                          grouped: &[Vec<(usize, usize, usize)>],
                          source_occ: Bits| {
-            // The ket reference string alone, `c_0 = 1`, through every point.
+            // The ket reference string alone, `C_0 = 1`, through every point.
             let nocc = source_occ.count_ones() as usize;
             let mut r = StringAmplitudes::zeros((nocc, n - nocc), 1, false);
             r.c0[0] = T::one();
             let (f, s) = ContractionPoint::apply(points, &r, true, grouped);
 
-            // `F c_0` and `S c_0` at every target string.
+            // `F C_0` and `S C_0` at every target string.
             let at = |amp: &StringAmplitudes<T>| {
                 slots
                     .iter()
