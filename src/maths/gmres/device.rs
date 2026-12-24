@@ -1,23 +1,26 @@
 // maths/gmres/device.rs
 //! `DeviceKrylov`, the GPU counterpart of `HostKrylov` in `gmres.rs`: GMRES vectors of the Krylov
 //! scalar `R` resident on a GPU, with their arithmetic in cuBLAS. The Arnoldi basis is one
-//! column-major `n x (restart + 1)` matrix, so both classical Gram-Schmidt passes and the solution
+//! column-major `n_{\text{local}} \times (m + 1)` matrix. Both Gram-Schmidt passes and the solution
 //! update are single matrix-vector products. Inner products and norms return their result to the
-//! host, so those calls wait for the stream.
+//! host, so those calls wait for the stream. With multiple GPUs, each rank owns a contiguous
+//! block of every column. Only the direction and the combined update are gathered.
 
 // Standard library imports.
+use std::any::TypeId;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 // External crate imports.
-use cudarc::driver::{CudaSlice, CudaStream};
+use cudarc::driver::{CudaSlice, CudaStream, CudaView};
+use mpi::collective::{CommunicatorCollectives, SystemOperation};
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::gpu::{Blas, Device, download, upload};
+use crate::gpu::{Blas, Device, DeviceComplex, download, upload};
 
 // Parent/sibling imports.
-use super::KrylovSpace;
+use super::{ArnoldiRows, KrylovSpace};
 
 /// GMRES vectors of scalar `R` on a GPU.
 pub(crate) struct DeviceKrylov<R: NOCIScalar> {
@@ -25,6 +28,8 @@ pub(crate) struct DeviceKrylov<R: NOCIScalar> {
     stream: Arc<CudaStream>,
     /// cuBLAS handle bound to `stream`.
     blas: Blas,
+    /// Row ownership agreed by all ranks, absent for a replicated basis.
+    rows: Option<ArnoldiRows>,
     /// Scalar of the vectors.
     scalar: PhantomData<R>,
 }
@@ -33,7 +38,7 @@ pub(crate) struct DeviceKrylov<R: NOCIScalar> {
 pub(crate) struct DeviceBasis<R: NOCIScalar> {
     /// Basis vectors as the columns of a column-major `n x capacity` matrix.
     q: CudaSlice<R::Device>,
-    /// Vector length.
+    /// Number of rows on this GPU.
     n: usize,
     /// Number of basis vectors held.
     count: usize,
@@ -43,12 +48,17 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
     /// Bind a cuBLAS handle to a GPU's stream.
     /// # Arguments:
     /// - `device`: GPU whose stream also carries the operator GMRES applies.
+    /// - `rows`: Local rows and communicator of a distributed solve, if any.
     /// # Returns:
     /// - `DeviceKrylov<R>`: The vector space.
-    pub(crate) fn new(device: &Device) -> Self {
+    pub(crate) fn new(
+        device: &Device,
+        rows: Option<ArnoldiRows>,
+    ) -> Self {
         Self {
             stream: device.stream.clone(),
             blas: Blas::new(&device.stream),
+            rows,
             scalar: PhantomData,
         }
     }
@@ -81,6 +91,89 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
         v: &CudaSlice<R::Device>,
     ) -> Vec<R> {
         download(&self.stream, v).expect("failed to copy a vector from the GPU")
+    }
+
+    /// Stage a device vector directly in the real lanes used by MPI.
+    /// # Arguments:
+    /// - `self`: GPU vector space.
+    /// - `v`: Device vector or basis column.
+    /// # Returns:
+    /// - `Vec<f64>`: Contiguous real values or interleaved real and imaginary parts.
+    /// # Panics
+    /// - If the layout is unsupported or the device transfer fails.
+    fn read_lanes(
+        &self,
+        v: CudaView<'_, R::Device>,
+    ) -> Vec<f64> {
+        // SAFETY: the checked layouts contain exactly one or two aligned doubles with no padding.
+        let view = device_lanes::<R>(v.len())
+            .and_then(|len| unsafe { v.transmute::<f64>(len) })
+            .expect("invalid GPU layout");
+        self.stream
+            .clone_dtoh(&view)
+            .expect("failed to download MPI vector")
+    }
+
+    /// Copy a collective's result into the device vector without repacking it on the host.
+    /// # Arguments:
+    /// - `self`: GPU vector space.
+    /// - `values`: MPI result, in real lanes.
+    /// - `v`: Device vector to overwrite.
+    /// # Returns:
+    /// - `()`: Overwrites every entry of `v`.
+    /// # Panics
+    /// - If the lengths or layouts disagree or the device transfer fails.
+    fn write_lanes(
+        &self,
+        values: &[f64],
+        v: &mut CudaSlice<R::Device>,
+    ) {
+        // SAFETY: only a full vector of the checked real or complex layout is writable.
+        let mut view = device_lanes::<R>(v.len())
+            .filter(|&len| len == values.len())
+            .and_then(|len| unsafe { v.transmute_mut::<f64>(len) })
+            .expect("invalid GPU layout");
+        self.stream
+            .memcpy_htod(values, &mut view)
+            .expect("failed to upload MPI vector");
+    }
+
+    /// Reconstruct a full direction `q_k` or solution update `Q y` before preconditioning.
+    /// # Arguments:
+    /// - `self`: GPU vector space.
+    /// - `rows`: Ranks and row intervals sharing the basis.
+    /// - `part`: This rank's part of the vector.
+    /// # Returns:
+    /// - `CudaSlice<R::Device>`: Replicated vector on this GPU.
+    fn gather(
+        &self,
+        rows: &ArnoldiRows,
+        part: CudaView<'_, R::Device>,
+    ) -> CudaSlice<R::Device> {
+        let full = rows.gather(&self.read_lanes(part));
+        let mut v = self.zeros(full.len() / R::LANES);
+        self.write_lanes(&full, &mut v);
+        v
+    }
+
+    /// Sum partial products `y = \sum_p y_p` using the basis communicator if distributed.
+    /// # Arguments:
+    /// - `self`: GPU vector space.
+    /// - `v`: Partial product on this GPU.
+    /// # Returns:
+    /// - `Option<Vec<f64>>`: Host lanes of the sum written back to `v`, or `None` for a
+    ///   replicated basis, which leaves `v` unchanged.
+    pub(crate) fn sum_product(
+        &self,
+        v: &mut CudaSlice<R::Device>,
+    ) -> Option<Vec<f64>> {
+        let rows = self.rows.as_ref()?;
+        let send = self.read_lanes(v.as_view());
+        let mut recv = vec![0.0; send.len()];
+        rows.world
+            .all_reduce_into(&send[..], &mut recv[..], SystemOperation::sum());
+        self.write_lanes(&recv, v);
+        Some(recv)
     }
 
     /// Unconjugated product `x^T y`, the `dot` of the host's projections and preconditioner.
@@ -195,7 +288,17 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         &self,
         v: &CudaSlice<R::Device>,
     ) -> f64 {
-        self.blas.nrm2::<R>(v, v.len())
+        let norm = self.blas.nrm2::<R>(v, v.len());
+        // Only the orthogonalised direction has local length. True residuals are replicated.
+        if let Some(rows) = &self.rows
+            && v.len() == rows.local.len()
+        {
+            let mut total = 0.0f64;
+            rows.world
+                .all_reduce_into(&(norm * norm), &mut total, SystemOperation::sum());
+            return total.sqrt();
+        }
+        norm
     }
 
     /// Scale a vector in place, `v \leftarrow a v`.
@@ -246,7 +349,11 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         capacity: usize,
     ) -> DeviceBasis<R> {
         // Reserve every column of the cycle up front, an `n x capacity` matrix `Q`.
-        let n = r.len();
+        let local = self
+            .rows
+            .as_ref()
+            .map_or(0..r.len(), |rows| rows.local.clone());
+        let n = local.len();
         let mut q = DeviceBasis {
             q: self.zeros(n * capacity),
             n,
@@ -254,7 +361,11 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         };
 
         // `q_0 = r / \beta` is the first column.
-        self.extend(&mut q, self.copy(r), beta);
+        let first = self
+            .stream
+            .clone_dtod(&r.slice(local))
+            .expect("failed to copy initial residual");
+        self.extend(&mut q, first, beta);
 
         q
     }
@@ -307,10 +418,14 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
     where
         P: Fn(&CudaSlice<R::Device>) -> CudaSlice<R::Device>,
     {
-        let column = self
-            .stream
-            .clone_dtod(&q.q.slice(k * q.n..(k + 1) * q.n))
-            .expect("failed to copy a GPU basis vector");
+        let local = q.q.slice(k * q.n..(k + 1) * q.n);
+        let column = match &self.rows {
+            Some(rows) => self.gather(rows, local),
+            None => self
+                .stream
+                .clone_dtod(&local)
+                .expect("failed to copy a GPU basis vector"),
+        };
 
         precondition(&column)
     }
@@ -334,6 +449,14 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         let (n, m) = (q.n, k + 1);
         let (zero, one) = (R::from_real(0.0), R::from_real(1.0));
 
+        // The operator returns a replicated vector. Each GPU updates only its own rows.
+        if let Some(rows) = &self.rows {
+            *w = self
+                .stream
+                .clone_dtod(&w.slice(rows.local.clone()))
+                .expect("failed to copy Arnoldi rows");
+        }
+
         // The Hessenberg column summed over both passes, and one pass's projections.
         let mut h = vec![zero; m];
         let mut pass = self.zeros(m);
@@ -342,11 +465,21 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
             // `h = Q^\dagger w`, then `w \leftarrow w - Q h`.
             self.blas
                 .gemv(true, (n, m), (one, zero), &q.q, &*w, &mut pass);
+
+            // `h = \sum_p Q_p^\dagger w_p` must be global before each subtraction.
+            let projections = self.sum_product(&mut pass);
             self.blas.gemv(false, (n, m), (-one, one), &q.q, &pass, w);
 
-            // Accumulate this pass on the host, `h \leftarrow h + h^{\text{pass}}`.
-            for (hj, pj) in h.iter_mut().zip(self.download(&pass)) {
-                *hj += pj;
+            // Without MPI the two cuBLAS products run before the first host synchronisation.
+            if let Some(values) = projections {
+                for (hj, lanes) in h.iter_mut().zip(values.chunks_exact(R::LANES)) {
+                    *hj +=
+                        R::from_real(lanes[0]) + R::from_imag(lanes.get(1).copied().unwrap_or(0.0));
+                }
+            } else {
+                for (hj, pj) in h.iter_mut().zip(self.download(&pass)) {
+                    *hj += pj;
+                }
             }
         }
 
@@ -367,22 +500,39 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         &self,
         q: &DeviceBasis<R>,
         y: &[R],
-        n: usize,
+        _n: usize,
     ) -> CudaSlice<R::Device> {
         let coefficients = self.upload(y);
-        let mut u = self.zeros(n);
+        let mut u = self.zeros(q.n);
 
         // `u = Q y` over the leading `len(y)` columns of the basis.
         let (zero, one) = (R::from_real(0.0), R::from_real(1.0));
         self.blas.gemv(
             false,
-            (n, y.len()),
+            (q.n, y.len()),
             (one, zero),
             &q.q,
             &coefficients,
             &mut u,
         );
 
+        if let Some(rows) = &self.rows {
+            return self.gather(rows, u.as_view());
+        }
         u
+    }
+}
+
+/// Count the real lanes in a device vector before viewing its memory as doubles.
+/// # Arguments:
+/// - `n`: Number of device scalars.
+/// # Returns:
+/// - `Option<usize>`: Length in doubles, or `None` for an unsupported layout or overflow.
+fn device_lanes<R: NOCIScalar>(n: usize) -> Option<usize> {
+    let layout = TypeId::of::<R::Device>();
+    match R::LANES {
+        1 if layout == TypeId::of::<f64>() => Some(n),
+        2 if layout == TypeId::of::<DeviceComplex>() => n.checked_mul(2),
+        _ => None,
     }
 }

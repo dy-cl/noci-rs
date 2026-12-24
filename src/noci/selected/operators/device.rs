@@ -129,14 +129,17 @@ where
     // ranks on the host.
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
     let partition = (world.rank() as usize, world.size() as usize);
-    let partial = one_body
+    let mut y = one_body
         .apply_one_body(wicks, x, lambda, scratch, partition)
         .expect("GPU one-body product failed");
 
     // `y = \sum_{\text{ranks}} y_{\text{rank}}`, reduced on the host and copied back.
-    let partial = Array1::from_vec(space.download(&partial));
-    let y = all_reduce_array1(world, partial);
-    let mut y = space.upload(y.as_slice().expect("reduced vector is contiguous"));
+    if space.sum_product(&mut y).is_none() {
+        // A mixed CPU/GPU solve uses the existing two-lane host reduction on every rank.
+        let partial = Array1::from_vec(space.download(&y));
+        let full = all_reduce_array1(world, partial);
+        y = space.upload(full.as_slice().expect("reduced vector is contiguous"));
+    }
 
     // Projection terms with the contractions taken before the product.
     apply_projection_correction_device(space, &mut y, p, sx, fx, R::from_imag(imag_shift));

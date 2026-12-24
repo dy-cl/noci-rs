@@ -27,7 +27,7 @@ use crate::elements::{
 use crate::gpu::Device;
 use crate::input::{SNOCIPreconditioner, SNOCIStorage, StateType};
 #[cfg(feature = "gpu")]
-use crate::maths::gmres::{DeviceKrylov, KrylovSpace};
+use crate::maths::gmres::{ArnoldiRows, DeviceKrylov, KrylovSpace};
 use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, gmres};
 use crate::maths::{adjoint, general_evp};
 use crate::mpiutils::{broadcast, broadcast_array1};
@@ -385,7 +385,7 @@ where
         spaces.device.as_ref(),
     );
 
-    // Every rank runs the same GMRES on replicated vectors and decides its restarts and
+    // Every rank applies the same preconditioner and decides its restarts and
     // convergence itself, so its inputs must agree to the last bit. Threaded sums leave them
     // differing between ranks, and a rank stopping an iteration early would pair its reductions
     // with another rank's different products, so every rank takes rank 0's inputs.
@@ -511,18 +511,20 @@ where
         overlap.get_or_insert_with(|| projected_overlap(&op, &krylov_projection, world))(x)
     };
 
-    // GMRES runs on the GPU that holds the one-body operator, so no Krylov vector leaves it during
-    // the solve except to sum the ranks' partial products.
+    // Only the basis is distributed. The operator and preconditioner see replicated vectors.
     #[cfg(feature = "gpu")]
-    let device = one_body
-        .as_ref()
-        .and_then(|one_body| one_body.device.as_ref())
-        .map(|one_body| {
-            let space = DeviceKrylov::<R>::new(&one_body.device);
+    let device = {
+        let gpu = one_body
+            .as_ref()
+            .and_then(|one_body| one_body.device.as_ref());
+        let rows = ArnoldiRows::new(world, gpu.is_some(), rhs.len(), R::LANES);
+        gpu.map(|one_body| {
+            let space = DeviceKrylov::<R>::new(&one_body.device, rows);
             let projection = DevicePT2Projection::new(&space, &krylov_projection);
 
             (space, projection, one_body)
-        });
+        })
+    };
 
     // Evaluate NOCI-PT2 energies, scores and diagnostics for each imaginary shift.
     let mut pt2 = Vec::new();
