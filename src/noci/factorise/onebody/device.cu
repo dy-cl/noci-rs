@@ -161,15 +161,15 @@ extern "C" __global__ void apply_one_body_orthogonal(
         return;
     }
 
-    // Single-excitation couplings, `F_{ts} x_s`.
-    R value = 0.0;
-    for (unsigned long long j = single_offsets[k]; j < single_offsets[k + 1]; ++j) {
-        value += single_f[j] * x[single_source[j]];
-    }
-
     // Identical occupations, `(F_{ts} + \lambda S_{ts}) x_s`.
+    R value = 0.0;
     for (unsigned long long j = same_offsets[k]; j < same_offsets[k + 1]; ++j) {
         value += (same_f[j] + lambda * same_s[j]) * x[same_source[j]];
+    }
+
+    // Single-excitation couplings, `F_{ts} x_s`.
+    for (unsigned long long j = single_offsets[k]; j < single_offsets[k + 1]; ++j) {
+        value += single_f[j] * x[single_source[j]];
     }
 
     // Each target appears once per pair, so the addition is race-free.

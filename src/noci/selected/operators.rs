@@ -195,6 +195,9 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
                 .expect("GPU Hamiltonian rows failed");
             Some([f_i0, f_a0, v_a, s_a0])
         });
+
+        // All paths give the selected and candidate Fock rows, then the candidate
+        // Hamiltonian and overlap rows. Fall back to direct host evaluation for all four.
         let [f_i0, f_a0, v_a, s_a0] = rows.unwrap_or_else(host);
 
         // `E_0 = \sum_{ij} c_i^* F_{ij} c_j` and `F_{a0}` from the Fock rows.
