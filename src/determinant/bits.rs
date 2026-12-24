@@ -6,6 +6,8 @@
 //! Hashing and ordering match those of the `u128` the default width replaces: words are hashed from
 //! the lowest orbital up and compared from the highest orbital down.
 
+mod width;
+
 // Standard library imports.
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -14,11 +16,8 @@ use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, N
 // External crate imports.
 use serde::{Deserialize, Serialize};
 
-/// Number of 64-bit words in a bitstring.
-#[cfg(not(feature = "wide"))]
-const WORDS: usize = 2;
-#[cfg(feature = "wide")]
-const WORDS: usize = 4;
+// Parent/sibling imports.
+use self::width::WORDS;
 
 /// Set of spin orbitals of one spin, with orbital `p` at bit `p % 64` of word `p / 64`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -171,6 +170,16 @@ impl Bits {
             *word &= *word - 1;
         }
         Bits(words)
+    }
+
+    /// All words of a spin occupation, including the trailing zeros in a wide build.
+    /// # Arguments:
+    /// - `self`: Occupation bitstring.
+    /// # Returns
+    /// - `[u64; WORDS]`: Fixed-width occupation for a GPU record.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn device_words(self) -> [u64; WORDS] {
+        self.0
     }
 
     /// The 64-bit words from the lowest orbital up, without trailing zero words beyond the first

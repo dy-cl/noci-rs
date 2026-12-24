@@ -16,7 +16,9 @@ use serde::Deserialize;
 use serial_test::serial;
 
 // Parent/sibling imports.
-use self::common::{assert_close, assert_wicks_naive_agree, load_test, mpi_universe};
+use self::common::{
+    assert_close, assert_wicks_naive_agree, build_wicks_hs, load_test, mpi_universe,
+};
 
 /// Expected exact energies for a Wick matrix-element fixture.
 #[derive(Deserialize)]
@@ -154,7 +156,7 @@ fn run_wicks_naive_fixture(
     // Evaluate the cross block with Wick's theorem and with the naive rules.
     input.wicks.enabled = true;
     let data = NOCIData::new(&ao, &space, &input, 1e-12, Some(wicks.view())).withmocache(&mocache);
-    let (h_wicks, s_wicks, _) = build_noci_hs(&data, &left, &right, false);
+    let (h_wicks, s_wicks, _) = build_wicks_hs(&data, &wicks, &left, &right, false);
     input.wicks.enabled = false;
     let data = NOCIData::new(&ao, &space, &input, 1e-12, None).withmocache(&mocache);
     let (h_naive, s_naive, _) = build_noci_hs(&data, &left, &right, false);
@@ -170,8 +172,8 @@ fn run_wicks_naive_fixture(
 /// - If the SCF energy differs from the known good value outside tolerance.
 /// - If the cross block contains no singular overlap elements.
 /// - If any Wick H or S element differs from the naive element outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn wicks_beh2_sto_3g_1_3_ang_one_zero_overlap_pair_agree() {
     let (_input, _ao, expected): (_, _, ExpectedWicks) = load_test("WICKS_BeH2_STO-3G_1_3_C1");
     let (e_scf, blocks) =
@@ -191,6 +193,16 @@ fn wicks_beh2_sto_3g_1_3_ang_one_zero_overlap_pair_agree() {
     );
 }
 
+/// Run `wicks_beh2_sto_3g_1_3_ang_one_zero_overlap_pair_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn wicks_beh2_sto_3g_1_3_ang_one_zero_overlap_pair_agree_device() {
+    wicks_beh2_sto_3g_1_3_ang_one_zero_overlap_pair_agree();
+}
+
 /// Test that the BeH2 STO-3G 1.3 Angstrom fixture gives Wick matrix elements that agree with
 /// the naive elements for a reference pair with two zero-overlap alpha orbital pairs
 /// (`m_\alpha = 2`).
@@ -198,8 +210,8 @@ fn wicks_beh2_sto_3g_1_3_ang_one_zero_overlap_pair_agree() {
 /// - If the SCF energy differs from the known good value outside tolerance.
 /// - If the cross block contains no singular overlap elements.
 /// - If any Wick H or S element differs from the naive element outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn wicks_beh2_sto_3g_1_3_ang_two_zero_overlap_pairs_agree() {
     let (_input, _ao, expected): (_, _, ExpectedWicks) = load_test("WICKS_BeH2_STO-3G_1_3_C1");
     let (e_scf, blocks) =
@@ -219,6 +231,16 @@ fn wicks_beh2_sto_3g_1_3_ang_two_zero_overlap_pairs_agree() {
     );
 }
 
+/// Run `wicks_beh2_sto_3g_1_3_ang_two_zero_overlap_pairs_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn wicks_beh2_sto_3g_1_3_ang_two_zero_overlap_pairs_agree_device() {
+    wicks_beh2_sto_3g_1_3_ang_two_zero_overlap_pairs_agree();
+}
+
 /// Test that the BeH2 STO-3G 1.3 Angstrom fixture gives Wick matrix elements that agree with
 /// the naive elements for a reference pair with one near-zero alpha orbital pair,
 /// `\tilde S_k = 10^{-3}`. Alpha single to triple excitations give contraction determinants up
@@ -226,8 +248,8 @@ fn wicks_beh2_sto_3g_1_3_ang_two_zero_overlap_pairs_agree() {
 /// # Panics
 /// - If the SCF energy differs from the known good value outside tolerance.
 /// - If any Wick H or S element differs from the naive element outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn wicks_beh2_sto_3g_1_3_ang_one_near_zero_pair_agree() {
     let (_input, _ao, expected): (_, _, ExpectedWicks) = load_test("WICKS_BeH2_STO-3G_1_3_C1");
     let (e_scf, [h_wicks, s_wicks, h_naive, s_naive]) =
@@ -242,14 +264,24 @@ fn wicks_beh2_sto_3g_1_3_ang_one_near_zero_pair_agree() {
     );
 }
 
+/// Run `wicks_beh2_sto_3g_1_3_ang_one_near_zero_pair_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn wicks_beh2_sto_3g_1_3_ang_one_near_zero_pair_agree_device() {
+    wicks_beh2_sto_3g_1_3_ang_one_near_zero_pair_agree();
+}
+
 /// Test that the BeH2 STO-3G 1.3 Angstrom fixture gives Wick matrix elements that agree with
 /// the naive elements for a reference pair with two near-zero alpha orbital pairs, which give
 /// four alpha-spin branches.
 /// # Panics
 /// - If the SCF energy differs from the known good value outside tolerance.
 /// - If any Wick H or S element differs from the naive element outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn wicks_beh2_sto_3g_1_3_ang_two_near_zero_pairs_agree() {
     let (_input, _ao, expected): (_, _, ExpectedWicks) = load_test("WICKS_BeH2_STO-3G_1_3_C1");
     let (e_scf, [h_wicks, s_wicks, h_naive, s_naive]) =
@@ -264,14 +296,24 @@ fn wicks_beh2_sto_3g_1_3_ang_two_near_zero_pairs_agree() {
     );
 }
 
+/// Run `wicks_beh2_sto_3g_1_3_ang_two_near_zero_pairs_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn wicks_beh2_sto_3g_1_3_ang_two_near_zero_pairs_agree_device() {
+    wicks_beh2_sto_3g_1_3_ang_two_near_zero_pairs_agree();
+}
+
 /// Test that the BeH2 STO-3G 1.3 Angstrom fixture gives Wick matrix elements that agree with
 /// the naive elements for a reference pair with one zero-overlap and one near-zero alpha orbital
 /// pair.
 /// # Panics
 /// - If the SCF energy differs from the known good value outside tolerance.
 /// - If any Wick H or S element differs from the naive element outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn wicks_beh2_sto_3g_1_3_ang_zero_and_near_zero_pairs_agree() {
     let (_input, _ao, expected): (_, _, ExpectedWicks) = load_test("WICKS_BeH2_STO-3G_1_3_C1");
     let (e_scf, [h_wicks, s_wicks, h_naive, s_naive]) =
@@ -286,14 +328,24 @@ fn wicks_beh2_sto_3g_1_3_ang_zero_and_near_zero_pairs_agree() {
     );
 }
 
+/// Run `wicks_beh2_sto_3g_1_3_ang_zero_and_near_zero_pairs_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn wicks_beh2_sto_3g_1_3_ang_zero_and_near_zero_pairs_agree_device() {
+    wicks_beh2_sto_3g_1_3_ang_zero_and_near_zero_pairs_agree();
+}
+
 /// Test that the BeH2 STO-3G 1.3 Angstrom fixture gives Wick matrix elements that agree with
 /// the naive elements for a reference pair with one near-zero orbital pair in each spin, whose
 /// different-spin terms sum over all combinations of alpha- and beta-spin branches.
 /// # Panics
 /// - If the SCF energy differs from the known good value outside tolerance.
 /// - If any Wick H or S element differs from the naive element outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn wicks_beh2_sto_3g_1_3_ang_near_zero_pairs_both_spins_agree() {
     let (_input, _ao, expected): (_, _, ExpectedWicks) = load_test("WICKS_BeH2_STO-3G_1_3_C1");
     let (e_scf, [h_wicks, s_wicks, h_naive, s_naive]) =
@@ -308,6 +360,16 @@ fn wicks_beh2_sto_3g_1_3_ang_near_zero_pairs_both_spins_agree() {
     );
 }
 
+/// Run `wicks_beh2_sto_3g_1_3_ang_near_zero_pairs_both_spins_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn wicks_beh2_sto_3g_1_3_ang_near_zero_pairs_both_spins_agree_device() {
+    wicks_beh2_sto_3g_1_3_ang_near_zero_pairs_both_spins_agree();
+}
+
 /// Test that the BeH2 STO-3G 1.3 Angstrom fixture gives Wick matrix elements that agree with
 /// the naive elements between two complex references, both obtained by complex rotations of
 /// the RHF orbitals. Single and double excitations give same-spin contraction determinants with
@@ -315,8 +377,8 @@ fn wicks_beh2_sto_3g_1_3_ang_near_zero_pairs_both_spins_agree() {
 /// # Panics
 /// - If the SCF energy differs from the known good value outside tolerance.
 /// - If any Wick H or S element differs from the naive element outside tolerance.
-#[test]
-#[serial]
+#[cfg_attr(not(feature = "gpu"), test)]
+#[cfg_attr(not(feature = "gpu"), serial)]
 fn wicks_beh2_sto_3g_1_3_ang_complex_references_agree() {
     let (mut input, ao, expected): (_, _, ExpectedWicks) = load_test("WICKS_BeH2_STO-3G_1_3_C1");
     let basis = generate_reference_noci_basis(&ao, &mut input, None, None);
@@ -358,7 +420,7 @@ fn wicks_beh2_sto_3g_1_3_ang_complex_references_agree() {
     // Evaluate the cross block with Wick's theorem and with the naive rules.
     input.wicks.enabled = true;
     let data = NOCIData::new(&ao, &space, &input, 1e-12, Some(wicks.view())).withmocache(&mocache);
-    let (h_wicks, s_wicks, _) = build_noci_hs(&data, &left, &right, false);
+    let (h_wicks, s_wicks, _) = build_wicks_hs(&data, &wicks, &left, &right, false);
     input.wicks.enabled = false;
     let data = NOCIData::new(&ao, &space, &input, 1e-12, None).withmocache(&mocache);
     let (h_naive, s_naive, _) = build_noci_hs(&data, &left, &right, false);
@@ -369,4 +431,14 @@ fn wicks_beh2_sto_3g_1_3_ang_complex_references_agree() {
         1e-10,
         "BeH2 complex references Wicks agreement",
     );
+}
+
+/// Run `wicks_beh2_sto_3g_1_3_ang_complex_references_agree` with the GPU Wick evaluator.
+/// # Panics
+/// - If device evaluation fails or the fixture checks fail.
+#[cfg(feature = "gpu")]
+#[test]
+#[serial]
+fn wicks_beh2_sto_3g_1_3_ang_complex_references_agree_device() {
+    wicks_beh2_sto_3g_1_3_ang_complex_references_agree();
 }
