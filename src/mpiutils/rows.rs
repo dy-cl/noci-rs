@@ -1,24 +1,28 @@
-// maths/gmres/distributed.rs
-//! Consecutive row blocks of a column-major Arnoldi basis on multiple GPUs.
-//! The operator and the preconditioner still act on full vectors.
+// mpiutils/rows.rs
+//! Consecutive row blocks shared across MPI ranks, in determinant order.
 
 // Standard library imports.
 use std::ops::Range;
 
 // External crate imports.
-use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::collective::CommunicatorCollectives;
 use mpi::datatype::PartitionMut;
 use mpi::topology::{Communicator, SimpleCommunicator};
+use ndarray::Array1;
+use num_complex::Complex64;
+
+// Crate-root imports.
+use crate::NOCIScalar;
 
 // Parent/sibling imports.
-use super::interval;
+use super::unanimous;
 
-/// MPI layout shared by every column and every restart of one linear system.
-pub(crate) struct ArnoldiRows {
+/// MPI layout shared by all products in one solve.
+pub(crate) struct DistributedRows {
     /// Ranks taking part in the distributed basis operations.
-    pub(super) world: SimpleCommunicator,
-    /// Rows held by this GPU, in determinant order.
-    pub(super) local: Range<usize>,
+    pub(crate) world: SimpleCommunicator,
+    /// Rows held by this rank, in determinant order.
+    pub(crate) local: Range<usize>,
     /// Number of doubles in the full vector.
     len: usize,
     /// Number of doubles owned by each rank.
@@ -27,18 +31,18 @@ pub(crate) struct ArnoldiRows {
     offsets: Vec<i32>,
 }
 
-impl ArnoldiRows {
-    /// Split `n` rows evenly when every rank can run GMRES on a GPU.
+impl DistributedRows {
+    /// Split `n` rows evenly when all ranks can participate.
     /// # Arguments:
     /// - `world`: Ranks applying the operator.
-    /// - `device`: Whether this rank can use the GPU operator.
+    /// - `enabled`: Whether this rank can participate.
     /// - `n`: Full length of one basis column.
     /// - `lanes`: Number of doubles per entry, one for real or two for complex.
     /// # Returns:
-    /// - `Option<Range<usize>>`: Local rows, or `None` for a replicated basis on every rank.
+    /// - `Option<Range<usize>>`: Local rows, or `None` for replicated storage.
     pub(crate) fn local_rows(
         world: &impl Communicator,
-        device: bool,
+        enabled: bool,
         n: usize,
         lanes: usize,
     ) -> Option<Range<usize>> {
@@ -50,30 +54,28 @@ impl ArnoldiRows {
 
         // A rank may have fallen back to the CPU when building its operator.
         // All ranks must agree before any of them enters the extra collectives.
-        let mut all = 0;
-        world.all_reduce_into(&i32::from(device), &mut all, SystemOperation::min());
-        if all == 0 {
+        if !unanimous(world, enabled) {
             return None;
         }
 
         Some(interval(n, world.rank() as usize, size))
     }
 
-    /// Prepare the collective operations for a distributed Arnoldi basis.
+    /// Prepare the collective operations for a distributed matrix or basis.
     /// # Arguments:
     /// - `world`: Ranks applying the operator.
-    /// - `device`: Whether this rank can use the GPU operator.
+    /// - `enabled`: Whether this rank can participate.
     /// - `n`: Full length of one basis column.
     /// - `lanes`: Number of doubles per entry, one for real or two for complex.
     /// # Returns:
-    /// - `Option<Self>`: Row layout, or `None` for a replicated basis on every rank.
+    /// - `Option<Self>`: Row layout, or `None` for replicated storage.
     pub(crate) fn new(
         world: &impl Communicator,
-        device: bool,
+        enabled: bool,
         n: usize,
         lanes: usize,
     ) -> Option<Self> {
-        let local = Self::local_rows(world, device, n, lanes)?;
+        let local = Self::local_rows(world, enabled, n, lanes)?;
         let size = world.size() as usize;
         let (counts, offsets) = (0..size)
             .map(|rank| {
@@ -91,13 +93,35 @@ impl ArnoldiRows {
         })
     }
 
-    /// Gather one direction or combined correction in determinant order.
+    /// Gather disjoint segments of a real or complex host vector.
+    /// # Arguments:
+    /// - `self`: Row layout.
+    /// - `part`: Entries owned by this rank.
+    /// # Returns:
+    /// - `Array1<T>`: All entries in determinant order.
+    pub(crate) fn gather_array1<T: NOCIScalar + Into<Complex64>>(
+        &self,
+        part: &Array1<T>,
+    ) -> Array1<T> {
+        let mut lanes = Vec::with_capacity(part.len() * T::LANES);
+        for &x in part {
+            let z: Complex64 = x.into();
+            lanes.extend_from_slice(&[z.re, z.im][..T::LANES]);
+        }
+        let full = self.gather(&lanes);
+        Array1::from_iter(
+            full.chunks_exact(T::LANES)
+                .map(|z| T::from_real(z[0]) + T::from_imag(z.get(1).copied().unwrap_or(0.0))),
+        )
+    }
+
+    /// Gather one vector in determinant order.
     /// # Arguments:
     /// - `self`: Row layout.
     /// - `part`: This rank's entries, with adjacent real and imaginary parts.
     /// # Returns:
     /// - `Vec<f64>`: The full vector on each rank.
-    pub(super) fn gather(
+    pub(crate) fn gather(
         &self,
         part: &[f64],
     ) -> Vec<f64> {
@@ -106,4 +130,20 @@ impl ArnoldiRows {
         self.world.all_gather_varcount_into(part, &mut parts);
         full
     }
+}
+
+/// Distribute the remainder over the first ranks, one extra row each.
+/// # Arguments:
+/// - `n`: Number of rows.
+/// - `rank`: Zero-based rank.
+/// - `size`: Number of ranks.
+/// # Returns:
+/// - `Range<usize>`: Consecutive rows owned by `rank`.
+pub(crate) fn interval(
+    n: usize,
+    rank: usize,
+    size: usize,
+) -> Range<usize> {
+    let start = rank * (n / size) + rank.min(n % size);
+    start..start + n / size + usize::from(rank < n % size)
 }

@@ -35,6 +35,8 @@ use crate::elements::{DetPair, Fock, FockData, FockMOCache, NOCIData, Overlap, c
 use crate::gpu::{download, upload};
 use crate::hash::FastMap;
 use crate::input::SNOCIStorage;
+#[cfg(feature = "gpu")]
+use crate::mpiutils::unanimous;
 
 // Parent/sibling imports.
 use self::generators::GeneratorContractions;
@@ -406,7 +408,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                 None => None,
             };
 
-            let ready = memory::unanimous(world, device.is_some());
+            let ready = unanimous(world, device.is_some());
             Self {
                 device: device.filter(|_| ready),
                 ..one_body

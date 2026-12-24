@@ -303,11 +303,6 @@ $\mathcal A_N^{(k)}$ consists of the single and double excitations of the refere
 
 ## Selected NOCI
 
-:::{warning}
-SNOCI has not been worked on for a long time and is not well developed. Its cost currently blows up
-as the selected space grows. Work on it is planned.
-:::
-
 SNOCI repeats the NOCI-PT2 step, with $(k)$ labelling the selected space at iteration $k$, and
 scores every candidate by its perturbative contribution,
 
@@ -337,3 +332,37 @@ $\langle S^2\rangle = \sum_{wx} c_w^* c_x \langle{}^w\Psi|\hat S^2|{}^x\Psi\rang
 of different spin cross, listing both follows each surface through the crossing.
 
 NOCI-PT2 and SNOCI support holomorphic SCF states.
+
+### Ground-state diagonalisation
+
+For `roots = {0}` with `follow = false`, SNOCI uses restarted Davidson from 4096
+selected determinants when a previous state is available. Each promotion appends zeros
+to the previous coefficients. A restart uses the saved coefficients in the current
+determinant order. Other roots and state following use the dense solver.
+
+The columns of $V$ are Euclidean orthonormal. Each new direction $v$ requires one
+pair of products $H v$ and $S v$. Retaining $W = H V$ and $U = S V$ gives the
+projected problem and residual
+
+$$
+(V^\dagger W)y = E(V^\dagger U)y,\qquad
+c = V y,\qquad r = W y - E U y.
+$$
+
+The diagonal correction $-r_i/(H_{ii}-E S_{ii})$ uses a lower bound on the magnitude
+of the denominator. At 32 columns the solver retains the lowest Ritz vector and its
+two images. It checks the final residual directly against
+$\lVert Hc-E S c\rVert_2 \leq 10^{-10}$.
+
+A small eigenvalue of $S$ can be absent from $V^\dagger S V$. Before the solve,
+rank zero checks whether the entire overlap lies above the Löwdin cutoff $\tau$.
+It first tries a diagonal dominance bound, then a Cholesky factorisation of
+$S-(\tau+\delta)I$ with a small roundoff margin $\delta$. The factorisation has
+cubic cost and needs one temporary matrix. If the check fails, the usual dense
+solver projects out the small overlap eigenvalues. Breakdown or failure to
+converge within 256 iterations also returns to the dense solver.
+
+MPI ranks apply disjoint rows of $H$ and $S$ and gather both products. With GPU
+support, the local rows remain resident for the eigensolve when every rank has
+enough device memory. Otherwise all ranks use the CPU. Rank zero solves the small
+projected problem in both cases.
