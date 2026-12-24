@@ -27,7 +27,7 @@ use crate::NOCIScalar;
 use crate::determinant::{DeviceNOCISpace, NOCIIndex, SpinStringData};
 use crate::elements::nonorthogonalwicks::DeviceWicks;
 use crate::elements::{DeviceOrthogonal, FockData, NOCIData};
-use crate::gpu::{Device, Fatbins, download, fatbins, threads, upload};
+use crate::gpu::{BLOCKS, Device, Fatbins, THREADS, WARP, download, fatbins, threads, upload};
 
 // Parent/sibling imports.
 use super::super::contracted::{DeviceContractedKernels, DeviceContractedPair};
@@ -36,15 +36,6 @@ use super::{OneBodyBlock, OneBodyContraction, OneBodyFactorisation};
 
 /// Kernels of `device.cu`, compiled by `build/build.rs`.
 const KERNELS: Fatbins = fatbins!("noci/factorise/onebody/device");
-
-/// Threads per warp, matching `WARP` in `device.cu`.
-const WARP: u64 = 32;
-
-/// Threads per block of the factor-row kernel.
-const THREADS: u32 = 128;
-
-/// Resident blocks per streaming multiprocessor the factor-row grid aims for.
-const BLOCKS: usize = 4;
 
 /// Combined storage budget for a batch of overlap and Fock rows. A single wider row still fits.
 const FACTORBATCHBYTES: usize = 16 * 1024 * 1024;
@@ -592,7 +583,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             }
         }
 
-        // The factor-row grid aims for `BLOCKS` resident blocks per multiprocessor, and the
+        // The factor-row grid launches up to `BLOCKS` blocks per multiprocessor, and the
         // diagonal pairs of orthonormal parents read their Slater-Condon integrals.
         let grid = (BLOCKS * device.sms).max(1) as u32;
         let orthogonal = DeviceOrthogonal::build_fock_mo_cache_device(stream, fock.fock_mocache)?;
@@ -671,7 +662,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     ///   GPU.
     /// # Errors:
     /// - A device operation fails during the contraction.
-    pub(crate) fn apply_one_body<R: NOCIScalar>(
+    pub(crate) fn apply_one_body<R: NOCIScalar + From<T>>(
         &self,
         wicks: Option<&DeviceWicks<T>>,
         x: &CudaSlice<R::Device>,
@@ -925,7 +916,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
             .arg(&row_start)
             .arg(&count);
         launch.arg(&worker).arg(&nworker).arg(&lambda).arg(y);
-        unsafe { launch.launch(threads((WARP * count) as usize)) }?;
+        unsafe { launch.launch(threads((u64::from(WARP) * count) as usize)) }?;
         Ok(())
     }
 

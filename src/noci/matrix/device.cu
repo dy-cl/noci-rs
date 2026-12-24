@@ -19,33 +19,6 @@
 #include "elements/orthogonal/eval/device.cuh"
 #include "elements/pairs/device.cuh"
 
-/// Threads per block, matching `THREADS` in `device.rs`.
-#define THREADS 128
-
-/// Threads per warp.
-#define WARP 32
-
-/// @brief Sum one value per thread of the block in a fixed tree, `\sum_{i < THREADS} v_i`.
-///
-/// @param value This thread's value.
-/// @param shared Block-shared buffer of `THREADS` entries.
-/// @return The block sum, in thread zero.
-template <typename Scalar>
-__device__ Scalar reduce(Scalar value, Scalar *shared) {
-    shared[threadIdx.x] = value;
-    __syncthreads();
-
-    // Halve the active threads each step, every thread waiting for the step to finish.
-    for (int stride = THREADS / 2; stride > 0; stride /= 2) {
-        if (threadIdx.x < stride) {
-            shared[threadIdx.x] += shared[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-
-    return shared[0];
-}
-
 /// @brief Evaluate shifted Fock rows by reusing factors over distinct ket spin strings, as
 /// `calculate_fs_pairs_wicks` does. Each bra row either contributes to a contraction or writes
 /// its upper-triangular elements into a packed band.
@@ -96,7 +69,7 @@ __device__ __forceinline__ void fock_rows(
     T *y
 ) {
     // Shared memory holds no type with a constructor, so the buffer is raw storage for `T`.
-    __shared__ alignas(T) unsigned char storage[THREADS * sizeof(T)];
+    __shared__ alignas(T) unsigned char storage[THREADS / WARP * sizeof(T)];
     T *shared = reinterpret_cast<T *>(storage);
 
     // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
@@ -171,7 +144,7 @@ __device__ __forceinline__ void fock_rows(
 
         // `y_l` as the block sum of the threads' shares, written by thread zero.
         if constexpr (!Packed) {
-            T total = reduce(sum, shared);
+            T total = block_sum(sum, shared);
             if (threadIdx.x == 0) {
                 y[l] = total;
             }
@@ -249,7 +222,7 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
     const DeviceSpinString *strings, unsigned long long nalpha, unsigned long long nstring,
     const unsigned long long *slots, T *factors, const R *x, R *partial
 ) {
-    __shared__ alignas(R) unsigned char storage[THREADS * sizeof(R)];
+    __shared__ alignas(R) unsigned char storage[THREADS / WARP * sizeof(R)];
     R *shared = reinterpret_cast<R *>(storage);
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
     WickScratch w = wick_scratch(scratch, thread, (unsigned long long)gridDim.x * THREADS, lmax);
@@ -303,7 +276,7 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
                 y[b] = multiply_add(conjugate(element), xa, y[b]);
             }
         }
-        const R total = reduce(sum, shared);
+        const R total = block_sum(sum, shared);
         if (threadIdx.x == 0) {
             y[a] += total;
         }

@@ -7,6 +7,7 @@
 
 /// @brief One determinant: its occupations in its parent frame, the parent, and the phases of its
 /// alpha and beta excitations from that parent.
+/// Identical in memory to `DeviceDeterminant` in `state/device.rs`.
 struct DeviceDeterminant {
     /// Alpha and beta occupation bitstrings, orbital `p` at bit `p % 64` of word `p / 64`.
     unsigned long long occupation[2][WORDS];
@@ -18,6 +19,7 @@ struct DeviceDeterminant {
 
 /// @brief One spin string: its occupation in its parent frame, the parent, and the phase of its
 /// excitation from the parent's spin string.
+/// Identical in memory to `DeviceSpinString` in `state/device.rs`.
 struct DeviceSpinString {
     /// Occupation bitstring, orbital `p` at bit `p % 64` of word `p / 64`.
     unsigned long long occupation[WORDS];
@@ -51,7 +53,7 @@ __device__ DeviceSpinString spin_string(const DeviceDeterminant &determinant, in
 /// @param p Orbital.
 /// @return The number of set orbitals `q < p`.
 __device__ int count_below(const unsigned long long *bits, int p) {
-    // Count every set bit of the words wholly below `p`.
+    // `__popcll` counts the set bits of one 64-bit word. Sum the complete words below `p`.
     int full = p >> 6;
     int count = 0;
     for (int k = 0; k < full; ++k) {
@@ -66,24 +68,37 @@ __device__ int count_below(const unsigned long long *bits, int p) {
     return count;
 }
 
+/// @brief Apply `f` to every orbital an occupation holds, in ascending order, reading the bits
+/// directly as `Bits::ones` does on the host.
+/// @tparam F Callable taking an orbital index.
+/// @param occupation Occupation bitstring.
+/// @param f Callable applied to each occupied orbital.
+template <typename F>
+__device__ void for_each_orbital(const unsigned long long *occupation, F f) {
+    for (int k = 0; k < WORDS; ++k) {
+        unsigned long long word = occupation[k];
+        while (word != 0) {
+            // `__ffsll` returns the one-based index of the lowest set bit of this word.
+            f(64 * k + __ffsll(word) - 1);
+            word &= word - 1;
+        }
+    }
+}
+
 /// @brief Set orbitals in increasing order, the counterpart of `Bits::ones`.
 /// @param bits Bitstring of `WORDS` words.
 /// @param out Orbitals to write, at most `max`.
 /// @param max Largest number of orbitals to write.
 /// @return The number of set orbitals, which may exceed `max`.
 __device__ int ones(const unsigned long long *bits, int *out, int max) {
-    // Peel the lowest set bit of each word in turn; keep counting past `max`.
+    // Limit writes while counting all orbitals, including those beyond `max`.
     int count = 0;
-    for (int k = 0; k < WORDS; ++k) {
-        unsigned long long word = bits[k];
-        while (word != 0) {
-            if (count < max) {
-                out[count] = 64 * k + __ffsll(word) - 1;
-            }
-            ++count;
-            word &= word - 1;
+    for_each_orbital(bits, [&](int p) {
+        if (count < max) {
+            out[count] = p;
         }
-    }
+        ++count;
+    });
 
     return count;
 }

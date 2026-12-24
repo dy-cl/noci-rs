@@ -21,11 +21,11 @@ use std::sync::Arc;
 
 // External crate imports.
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError, PushKernelArg};
-use ndarray::{Array2, Array3, s};
+use ndarray::{Array2, s};
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::gpu::{Blas, Device, Fatbins, fatbins, threads, upload};
+use crate::gpu::{Blas, Device, Fatbins, THREADS, fatbins, threads, upload};
 
 // Parent/sibling imports.
 use super::super::{SpinFactorisation, StringSlot};
@@ -62,19 +62,19 @@ pub(crate) struct DeviceContractedKernels {
     expand: CudaFunction,
     /// Kernel `pack_occupied_doubles`.
     pack: CudaFunction,
-    /// Kernel `contraction_traced`.
+    /// Kernel `traced`.
     traced: CudaFunction,
-    /// Kernel `contraction_fold`.
+    /// Kernel `fold_doubles`.
     fold: CudaFunction,
-    /// Kernel `contraction_sigma`.
+    /// Kernel `bar_sigma`.
     sigma: CudaFunction,
-    /// Kernel `contraction_raise`.
+    /// Kernel `raise_amplitudes`.
     raise: CudaFunction,
-    /// Kernel `contraction_doubles`.
+    /// Kernel `raise_doubles`.
     doubles: CudaFunction,
-    /// Kernel `contraction_lowered`.
-    lowered: CudaFunction,
-    /// Kernel `weighted_string_amplitudes`.
+    /// Kernel `contracted`.
+    contracted: CudaFunction,
+    /// Kernel `weighted`.
     weighted: CudaFunction,
     /// Kernel `scatter_reference_row`.
     reference: CudaFunction,
@@ -108,8 +108,8 @@ struct DeviceContractionPoint<T: NOCIScalar> {
     f_vv: CudaSlice<T::Device>,
     /// `\bar e_0 = \mathrm{tr} \bar f_{oo}`.
     e0: T::Device,
-    /// Rows `E_p x_b` with `x = \alpha` then `x = \bar f_{ov} Q`, `npair x v x 2o`.
-    e: CudaSlice<T::Device>,
+    /// Second lowering matrix `\bar f_{ov} Q`, row-major `o x v`.
+    f_ov_q: CudaSlice<T::Device>,
 }
 
 /// The device data of one spin of a contracted pair: its points, orbital counts and the target
@@ -231,13 +231,13 @@ impl DeviceContractedKernels {
             gather: module.load_function("gather_string_amplitudes")?,
             expand: module.load_function("expand_occupied_doubles")?,
             pack: module.load_function("pack_occupied_doubles")?,
-            traced: module.load_function("contraction_traced")?,
-            fold: module.load_function("contraction_fold")?,
-            sigma: module.load_function("contraction_sigma")?,
-            raise: module.load_function("contraction_raise")?,
-            doubles: module.load_function("contraction_doubles")?,
-            lowered: module.load_function("contraction_lowered")?,
-            weighted: module.load_function("weighted_string_amplitudes")?,
+            traced: module.load_function("traced")?,
+            fold: module.load_function("fold_doubles")?,
+            sigma: module.load_function("bar_sigma")?,
+            raise: module.load_function("raise_amplitudes")?,
+            doubles: module.load_function("raise_doubles")?,
+            contracted: module.load_function("contracted")?,
+            weighted: module.load_function("weighted")?,
             reference: module.load_function("scatter_reference_row")?,
             read: module.load_function("read_string_amplitudes")?,
             singles: module.load_function("read_single_rows")?,
@@ -259,7 +259,6 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
         stream: &Arc<CudaStream>,
         point: &ContractionPoint<T>,
     ) -> Result<Self, DriverError> {
-        let zero = T::from_real(0.0);
         let (g, alpha, beta, q) = (&point.g, &point.alpha, &point.beta, &point.q);
         let f = point
             .bar_f
@@ -267,7 +266,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             .expect("one-body points carry their operator");
 
         // Occupied-virtual blocks `\bar f_{oo}`, `\bar f_{ov}`, `\bar f_{vo}` and `\bar f_{vv}` of the operator.
-        let (o, v) = alpha.dim();
+        let o = alpha.nrows();
         let f_oo = f.slice(s![..o, ..o]).to_owned();
         let f_ov = f.slice(s![..o, o..]).to_owned();
         let f_vo = f.slice(s![o.., ..o]).to_owned();
@@ -276,25 +275,9 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
         // Reference energy `\bar e_0 = \mathrm{tr} \bar f_{oo}`.
         let e0 = f_oo.diag().sum();
 
-        // Occupied pairs `k < l` in packed order `p = l(l-1)/2 + k`.
-        let pairs = (0..o)
-            .flat_map(|l| (0..l).map(move |k| (k, l)))
-            .collect::<Vec<_>>();
-        let npair = pairs.len();
-
-        // For `p = (k,l)` the row `E_p x_b` holds `x_{lb}` at `k` and `-x_{kb}` at `l`.
-        // Use `x = \alpha` in the first `o` columns and `x = \bar f_{ov} Q` in the next `o`.
-        let bar_f_ov_q = f_ov.dot(q);
-        let mut e = Array3::from_elem((npair, v, 2 * o), zero);
-
-        for (p, &(k, l)) in pairs.iter().enumerate() {
-            for b in 0..v {
-                e[(p, b, k)] = alpha[(l, b)];
-                e[(p, b, l)] = -alpha[(k, b)];
-                e[(p, b, o + k)] = bar_f_ov_q[(l, b)];
-                e[(p, b, o + l)] = -bar_f_ov_q[(k, b)];
-            }
-        }
+        // `E_p` has two nonzero entries per pair. The kernel derives their positions
+        // and signs from the occupied indices, so only the two dense inputs are needed.
+        let f_ov_q = f_ov.dot(q);
 
         // Copy the matrices, operator blocks and lowering rows in row-major order.
         let copy = |a: &Array2<T>| {
@@ -313,7 +296,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             f_vo: copy(&f_vo)?,
             f_vv: copy(&f_vv)?,
             e0: e0.to_device(),
-            e: upload(stream, e.as_slice().expect("standard layout"))?,
+            f_ov_q: copy(&f_ov_q)?,
         })
     }
 
@@ -367,8 +350,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             // flatten the other axes. All transposes are ordinary, including for complex `G`.
             kernels.blas.gemm(
                 (true, false),
-                (o, cols, o),
-                (o, cols, cols),
+                ((o, cols, o), (o, cols, cols)),
                 (&self.g, &c),
                 scalars,
                 single,
@@ -376,8 +358,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             );
             kernels.blas.gemm(
                 (false, false),
-                (cols, o, o),
-                (o, o, o),
+                ((cols, o, o), (o, o, o)),
                 (&work, &self.g),
                 scalars,
                 single,
@@ -389,8 +370,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             if m2.is_some() {
                 kernels.blas.gemm(
                     (true, false),
-                    (o, cols, o),
-                    (o, cols, cols),
+                    ((o, cols, o), (o, cols, cols)),
                     (&self.f_oo, &c),
                     scalars,
                     single,
@@ -470,8 +450,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             let mut t1 = scratch(o * nb * v)?;
             blas.gemm(
                 (true, false),
-                (o, nb * v, o),
-                (o, nb * v, nb * v),
+                ((o, nb * v, o), (o, nb * v, nb * v)),
                 (&point.g, &c.c1),
                 (one, zero),
                 single,
@@ -500,14 +479,14 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
 
                 // Lower `(C')_{ij}^{ab}` with `\alpha` and `\bar f_{ov} Q`.
                 let mut z = scratch(v * 2 * o)?;
-                let (np, vv, width) = (npair as u64, v as u64, 2 * o as u64);
-                let mut launch = stream.launch_builder(&kernels.lowered);
+                let (ou, vu) = (o as u64, v as u64);
+                let mut launch = stream.launch_builder(&kernels.contracted);
                 launch
                     .arg(&prime)
-                    .arg(&point.e)
-                    .arg(&np)
-                    .arg(&vv)
-                    .arg(&width)
+                    .arg(&point.alpha)
+                    .arg(&point.f_ov_q)
+                    .arg(&ou)
+                    .arg(&vu)
                     .arg(&mut z);
                 unsafe { launch.launch(threads(v * 2 * o)) }?;
 
@@ -533,15 +512,14 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 let mut launch = stream.launch_builder(&kernels.fold);
                 launch.arg(z).arg(&width).arg(&point.alpha);
                 launch.arg(&ou).arg(&nbu).arg(&vu).arg(&mut r0).arg(&mut t1);
-                unsafe { launch.launch(threads(1)) }?;
+                unsafe { launch.launch(threads(THREADS as usize)) }?;
             }
 
             // `r_{knc} = \sum_b t_{knb} Q_{cb}`.
             let mut r1 = scratch(o * nb * v)?;
             blas.gemm(
                 (false, true),
-                (o * nb, v, v),
-                (v, v, v),
+                ((o * nb, v, v), (v, v, v)),
                 (&t1, &point.q),
                 (one, zero),
                 single,
@@ -563,8 +541,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 let mut vv = scratch(o * nb * v)?;
                 blas.gemm(
                     (false, true),
-                    (o * nb, v, v),
-                    (v, v, v),
+                    ((o * nb, v, v), (v, v, v)),
                     (&r1, &point.f_vv),
                     (one, zero),
                     single,
@@ -575,8 +552,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 let mut oo = scratch(o * nb * v)?;
                 blas.gemm(
                     (true, false),
-                    (o, nb * v, o),
-                    (o, nb * v, nb * v),
+                    ((o, nb * v, o), (o, nb * v, nb * v)),
                     (&point.f_oo, &r1),
                     (one, zero),
                     single,
@@ -591,8 +567,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                         let fy = z.slice(o..);
                         blas.gemm(
                             (true, true),
-                            (o, v, v),
-                            (2 * o, v, v),
+                            ((o, v, v), (2 * o, v, v)),
                             (&fy, &point.q),
                             (one, zero),
                             single,
@@ -663,8 +638,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 let mut half = scratch(npair * v * v)?;
                 blas.gemm(
                     (false, false),
-                    (v, v, v),
-                    (v, v, v),
+                    ((v, v, v), (v, v, v)),
                     (&point.q, x),
                     (one, zero),
                     fixed,
@@ -674,8 +648,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                 let mut out = scratch(npair * v * v)?;
                 blas.gemm(
                     (false, true),
-                    (v, v, v),
-                    (v, v, v),
+                    ((v, v, v), (v, v, v)),
                     (&half, &point.q),
                     (one, zero),
                     after,
@@ -694,8 +667,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
                     let mut vvt = scratch(npair * v * v)?;
                     blas.gemm(
                         (false, true),
-                        (v, v, v),
-                        (v, v, v),
+                        ((v, v, v), (v, v, v)),
                         (r, &point.f_vv),
                         (one, zero),
                         after,
@@ -1326,8 +1298,7 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
             // `Y^F = X^F (S^\beta)^T`.
             blas.gemm(
                 (true, false),
-                (nsa, nsb, ncol),
-                (nsa, nsb, nsb),
+                ((nsa, nsb, ncol), (nsa, nsb, nsb)),
                 (&xf, &bs),
                 (one, zero),
                 single,
@@ -1337,8 +1308,7 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
             // `Y^F += X^S (F^\beta)^T`.
             blas.gemm(
                 (true, false),
-                (nsa, nsb, ncol),
-                (nsa, nsb, nsb),
+                ((nsa, nsb, ncol), (nsa, nsb, nsb)),
                 (&xs, &bf),
                 (one, one),
                 single,
@@ -1348,8 +1318,7 @@ impl<T: NOCIScalar> DeviceContractedPair<T> {
             // `Y^S = X^S (S^\beta)^T`.
             blas.gemm(
                 (true, false),
-                (nsa, nsb, ncol),
-                (nsa, nsb, nsb),
+                ((nsa, nsb, ncol), (nsa, nsb, nsb)),
                 (&xs, &bs),
                 (one, zero),
                 single,
