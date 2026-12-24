@@ -9,18 +9,20 @@
 // Standard library imports.
 use std::any::TypeId;
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::sync::Arc;
 
 // External crate imports.
 use cudarc::driver::{CudaSlice, CudaStream, CudaView};
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use ndarray::Array2;
 
 // Crate-root imports.
 use crate::NOCIScalar;
 use crate::gpu::{Blas, Device, DeviceComplex, download, upload};
 
 // Parent/sibling imports.
-use super::{ArnoldiRows, KrylovSpace};
+use super::{ArnoldiRows, CHUNK, KrylovSpace, RestartSpace};
 
 /// GMRES vectors of scalar `R` on a GPU.
 pub(crate) struct DeviceKrylov<R: NOCIScalar> {
@@ -209,6 +211,109 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
         self.blas.dgmm::<R>(d, v, &mut y, n);
 
         y
+    }
+}
+
+impl<R: NOCIScalar> RestartSpace<R> for DeviceKrylov<R> {
+    /// Rotate the local basis in place by `Q P` and retain the leading columns.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to rotate.
+    /// - `change`: Columns of `P` in the old basis.
+    /// # Returns:
+    /// - `()`: The new basis replaces the first columns of `q`.
+    fn rotate(
+        &self,
+        q: &mut Self::Basis,
+        change: &Array2<R>,
+    ) {
+        // cuBLAS sees the local column-major Q as row-major Q^T. Rotate each strip
+        // into a small temporary before replacing its leading columns in place.
+        let (m, k) = change.dim();
+        let p = self.upload(&change.t().iter().copied().collect::<Vec<_>>());
+        let tile = (16 * CHUNK).min(q.n);
+        let mut block = self.zeros(tile * k);
+        for start in (0..q.n).step_by(tile) {
+            let size = tile.min(q.n - start);
+            self.blas.gemm(
+                (false, false),
+                ((k, size, m), (m, q.n, tile)),
+                (&p, &q.q.slice(start..)),
+                (R::from_real(1.), R::from_real(0.)),
+                (1, [0; 3]),
+                &mut block,
+            );
+            for i in 0..k {
+                let pos = i * q.n + start;
+                self.stream
+                    .memcpy_dtod(
+                        &block.slice(i * tile..i * tile + size),
+                        &mut q.q.slice_mut(pos..pos + size),
+                    )
+                    .expect("failed to rotate an Arnoldi column");
+            }
+        }
+        q.count = k;
+    }
+
+    /// Identify the global rows of a basis vector resident on this rank.
+    /// # Arguments:
+    /// - `self`: Vector space with the current row distribution.
+    /// - `n`: Global length of the vector.
+    /// # Returns:
+    /// - `Range<usize>`: Rows of the local part of a column.
+    fn rows(
+        &self,
+        n: usize,
+    ) -> Range<usize> {
+        self.rows.as_ref().map_or(0..n, |r| r.local.clone())
+    }
+
+    /// Copy the assigned part of column `k` to the host for a restart.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to read.
+    /// - `k`: Zero-based column index.
+    /// - `rows`: Global rows assigned to this rank.
+    /// # Returns:
+    /// - Coefficients in global row order.
+    fn column(
+        &self,
+        q: &Self::Basis,
+        k: usize,
+        rows: Range<usize>,
+    ) -> Vec<R> {
+        let local = self.rows.as_ref().map_or(rows, |r| 0..r.local.len());
+        let offset = k * q.n;
+        let column = q.q.slice(offset + local.start..offset + local.end);
+        self.stream
+            .clone_dtoh(&column)
+            .expect("failed to download an Arnoldi column")
+            .into_iter()
+            .map(R::from_device)
+            .collect()
+    }
+
+    /// Restore the local part of column `k` from a checkpoint.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to restore.
+    /// - `k`: Zero-based column index.
+    /// - `entries`: Local coefficients in global row order.
+    /// # Returns:
+    /// - `()`: The basis now contains columns zero through `k`.
+    fn restore(
+        &self,
+        q: &mut Self::Basis,
+        k: usize,
+        entries: Vec<R>,
+    ) {
+        let mut column = q.q.slice_mut(k * q.n..(k + 1) * q.n);
+        let data = entries.into_iter().map(R::to_device).collect::<Vec<_>>();
+        self.stream
+            .memcpy_htod(&data, &mut column)
+            .expect("failed to restore an Arnoldi column");
+        q.count = k + 1;
     }
 }
 
