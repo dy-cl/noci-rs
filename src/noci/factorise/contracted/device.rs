@@ -161,7 +161,7 @@ struct DeviceStringAmplitudes<S> {
 
 /// Kernels and strided matrix products of one scalar pairing.
 pub(in crate::noci::factorise) struct DeviceContractedKernels {
-    blas: Blas,
+    pub(in crate::noci::factorise) blas: Blas,
     gather: CudaFunction,
     prepare: CudaFunction,
     expand: CudaFunction,

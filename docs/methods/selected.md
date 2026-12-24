@@ -183,33 +183,40 @@ recovers the value at $\epsilon=0$.
 
 ### Selected determinants as local references
 
-After a promotion, a single or double excitation of a selected determinant can be a
-higher excitation of the original reference. For cross-frame blocks that exceed the
-original singles and doubles space, SNOCI groups each surviving candidate with the first
-selected determinant that generated it. Its occupation defines the local reference in
-the same orbital frame. The candidate vector keeps its original indices, with the
-fermionic signs accounted for in the local spin strings. Neither the candidate pool nor
-the selection rule changes.
+An excitation of a selected determinant can exceed doubles relative to its original
+reference. Blocks whose two sides remain within singles and doubles of their
+original references retain the biorthogonal contractions above. For same-frame
+Slater–Condon products, each MPI rank builds and stores only the target rows
+assigned to it by the $\alpha$ spin string. Each row can still couple to any
+source in that frame. The CPU and GPU use the same assignment. GPU uploads
+use a bounded host buffer for one field at a time.
 
-Both CPU and GPU products use the same groups. MPI distributes ordered pairs of
-groups across ranks. Each pair contributes at the original target indices before
-the usual reduction. Same-frame products and blocks already covered by the original
-contractions keep their existing treatment.
+For the other blocks, SNOCI first tries the [grouped spin products](#grouped-spin-products)
+in the original orbital frames. This lets many selected determinants share one pair
+of spin factors.
 
-Each rank keeps the pairs it can store and transform. Ranks share which pairs were
-successfully biorthogonalised. For each target group, this leaves a list of source
-groups to evaluate in the original orbital frames. Targets with the same list share
-a spin-factorised product restricted to those sources. Each ordered pair therefore
-contributes once, even when only part of a target row fits.
+If the requested tables exceed the memory budget, the planner first tries
+regenerating them one group pair at a time. It limits the size of each dense
+array and then checks the actual space needed for the tables, products and
+spin layouts. A large number of distinct spin strings can still make a single
+pair too large. The planner limits further splitting to avoid an excessive
+number of small products.
 
-The contraction avoids storing dense same-spin factors for covered blocks. The number
-of ordered group pairs can grow quadratically with the number of selected determinants.
-Before building these pairs, each rank estimates its local storage for the orbital
-transformations, reference products, spin strings and work arrays. Each spin needs one
-set of transformations for a nonsingular overlap and one more for each near-zero
-occupied overlap. When the upper bound exceeds available memory, each rank counts
-the near-zero singular values in batches of target references. It stops at the first
-pair that exceeds either memory budget.
+When Wick intermediates are unavailable or no worker can fit even the temporary
+grouped product, SNOCI can use selected determinants as local references.
+The transformations for a few local references can take less space than the
+padded spin products in the original frames. Each candidate belongs to
+the first selected determinant that generated it. Its occupation defines a local
+reference in the same orbital frame. The local spin strings account for fermionic
+signs and the candidate vector keeps its original indices.
+
+MPI distributes ordered pairs of local references across ranks. Each rank estimates
+storage for the orbital transformations, spin strings and work arrays. Each spin
+needs one set of transformations for a nonsingular overlap and one more for each
+near-zero occupied overlap. If the upper bound exceeds the budget, each rank counts
+the near-zero singular values in batches of target references. The ranks then share
+their coverage. Any uncovered terms still require Wick factors. If neither
+representation can cover every term, the operator uses direct matrix elements.
 
 The host operator remains resident during GPU solves, so GPU ranks check both RAM and
 device memory. Ranks share the available RAM on their node and the free memory of
@@ -225,14 +232,66 @@ local references, each ordered pair of local references counts once. Same-frame
 products are excluded. The numerator counts the pairs actually biorthogonalised
 across all ranks.
 
-The remaining spin products are distributed among ranks with room for their work
-arrays. If necessary, SNOCI releases pairs from the end of the local lists to make
-room. Ranks able to store the requested tables share the work. Otherwise, Wick rows
-are regenerated in batches. If even the original first contraction buffers exceed
-the budget, the operator falls back to direct matrix elements. The printed
-`factor_tables` estimate covers the raw tables for the uncovered products, even
-when rows are regenerated. These choices preserve the candidate space, selection
-rule and GMRES parameters.
+### Grouped spin products
+
+For the remaining pairs, group determinants by how often each of their two spin
+strings occurs. If $d_\alpha$ and $d_\beta$ are these counts, two cuts on
+$1/d_\alpha - 1/d_\beta$ separate the determinants with a frequently reused
+$\alpha$ or $\beta$ string from the central group. The planner compares several
+cuts with keeping the group intact. It estimates the work from the dimensions
+of the padded products in both spin orders. Each determinant belongs to exactly
+one group within its source or target list.
+
+For example, let $C$ contain the source amplitudes of one group, with zeros for
+absent combinations of spin strings. Write $A$ and $B$ for the $\alpha$ and
+$\beta$ overlaps. Contracting $\alpha$ first gives
+
+$$
+\Theta = A C, \qquad \Theta^F = F^\alpha C, \qquad
+Y = (\Theta^F + \lambda \Theta) B^T + \Theta (F^\beta)^T.
+$$
+
+The first matrix product forms both intermediates together. The second combines
+the shifted and unshifted intermediates with $B$ and $F^\beta$. Only the original
+target determinants receive contributions.
+
+A reciprocal pair of groups can share both spin tables. For the forward product
+$P\to Q$ with $\alpha$ first, store the $\alpha$ tables with $P$ as bra and the
+$\beta$ tables with $Q$ as bra. The reverse product starts with $\beta$ and
+exchanges the two tables. Hermiticity gives $A^{PQ}=(A^{QP})^\dagger$ and the
+same relation for the other spin factors. For example, with coefficients packed as
+$C^T$, the first product uses
+
+$$
+\left[(C^T)^* A^{PQ}\right]^* = C^T (A^{QP})^T.
+$$
+
+The conjugation applies to the factors before introducing $\lambda$. Both
+directions use the same imaginary shift and their own source amplitudes. A
+diagonal group or a group with only one uncovered direction contributes once.
+
+CPU and GPU use the same group boundaries and contraction order. Large groups
+are split to bound the work arrays. MPI assigns a complete group pair to one
+worker, starting with the largest tables and balancing the number of spin factors.
+The planner checks each worker's share of the tables against its own memory budget.
+With `factor_tables = "none"` the worker generates both tables for one pair, uses
+them in both directions and reuses the buffer for the next pair. With RAM or disk
+storage it builds the same tables once per solve. The printed `factor_tables`
+estimate counts the raw tables across workers, including any repeated strings
+across groups. It is distinct from the peak temporary storage. These choices
+preserve the candidate space, selection rule and GMRES parameters.
+
+To generate a spin table, the CPU sorts source strings by excitation rank, holes
+and particles. The GPU uses the same ordering on both sides of the table. This
+places strings with common holes next to each other. The CPU evaluates a packet
+of sources for one target using SIMD. The GPU assigns one thread to each pair of
+strings and writes the factors to their original row and column in the BLAS layout.
+
+For a single Wick branch with no zero-overlap orbital pairs, the GPU selects
+a kernel by the bra and ket excitation ranks $(R_x,R_w)$. The fixed kernels
+cover the same nonzero rank pairs as the CPU. The general GPU kernel handles
+higher ranks, the unexcited pair and sums over zero-overlap assignments or
+near-zero branches.
 
 ### Deflated restarting
 

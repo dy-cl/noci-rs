@@ -10,6 +10,7 @@ bincode = {version = "1"}
 serde = {version = "1", features = ["derive", "rc"]}
 
 [dependencies]
+cblas-sys = "0.1.4"
 cudarc = {version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cusparse", "cuda-version-from-build-system", "dynamic-loading"]}
 rlua = {version = "0.20.1"}
 rand = {version = "0.8", default-features = false}
