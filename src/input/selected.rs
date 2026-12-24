@@ -59,6 +59,8 @@ pub enum SNOCIPreconditioner {
     Diag,
     /// Apply the diagonal plus rank-2 Woodbury projection correction.
     Woodbury,
+    /// Apply the Woodbury correction with a diagonal scaled by the Fock variance.
+    FockScaled,
 }
 
 impl SNOCIPreconditioner {
@@ -72,6 +74,7 @@ impl SNOCIPreconditioner {
             Self::None => "none",
             Self::Diag => "diag",
             Self::Woodbury => "woodbury",
+            Self::FockScaled => "fock-scaled",
         }
     }
 }
@@ -91,6 +94,7 @@ impl FromStr for SNOCIPreconditioner {
             "none" => Ok(Self::None),
             "diag" => Ok(Self::Diag),
             "woodbury" => Ok(Self::Woodbury),
+            "fock-scaled" => Ok(Self::FockScaled),
             _ => Err(format!("invalid SNOCI preconditioner: {s}")),
         }
     }

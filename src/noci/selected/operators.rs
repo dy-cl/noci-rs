@@ -20,7 +20,7 @@ use std::path::Path;
 use cudarc::driver::CudaSlice;
 use memmap2::{MmapMut, MmapOptions};
 use mpi::topology::Communicator;
-use ndarray::Array1;
+use ndarray::{Array1, Array2};
 use num_complex::Complex64;
 use rayon::prelude::*;
 
@@ -28,7 +28,7 @@ use rayon::prelude::*;
 use crate::NOCIScalar;
 #[cfg(feature = "gpu")]
 use crate::determinant::DeviceNOCISpace;
-use crate::determinant::NOCIIndex;
+use crate::determinant::{NOCIIndex, SpinStringState};
 use crate::elements::calculate_pairs;
 use crate::elements::nonorthogonalwicks::WickScratchSpin;
 use crate::elements::{
@@ -839,10 +839,55 @@ fn apply_projection_correction<R: NOCIScalar>(
     }
 }
 
+/// Fock variance `v_d = \sum_{\sigma i a} |f^\sigma_{ai}|^2` in each candidate's own frame.
+/// A spin string contributes once for every occupied-to-virtual substitution, including
+/// substitutions outside the candidate set. Reuse it wherever that spin string occurs.
+/// # Arguments:
+/// - `op`: Candidate space and generalised Fock matrices in the original parent frames.
+/// # Returns:
+/// - `Array1<f64>`: Variances in candidate order, independent of the imaginary shift.
+pub(in crate::noci::selected) fn fock_variance<T: NOCIScalar>(
+    op: &PT2ProjectedOperator<'_, '_, '_, T>
+) -> Array1<f64> {
+    let variance = |strings: &[SpinStringState], f: &Array2<T>| {
+        strings
+            .par_iter()
+            .map(|string| {
+                let mut v = 0.;
+                for &a in &string.virtuals {
+                    for &i in &string.occupied {
+                        v += f[(a as usize, i as usize)].abs().powi(2);
+                    }
+                }
+                v
+            })
+            .collect::<Vec<_>>()
+    };
+    let frames = op
+        .fock
+        .fock_mocache
+        .iter()
+        .enumerate()
+        .map(|(parent, f)| {
+            let strings = op.data.space.parent_spin_strings(parent);
+            (
+                variance(&strings.alpha, &f.fa),
+                variance(&strings.beta, &f.fb),
+            )
+        })
+        .collect::<Vec<_>>();
+    Array1::from_iter(op.candidates.iter().map(|&index| {
+        let d = op.data.space.spin_string_pair(index);
+        let (alpha, beta) = &frames[d.parent];
+        alpha[d.aid.0] + beta[d.bid.0]
+    }))
+}
+
 /// Build a preconditioner for the projected NOCI-PT2 shifted Fock matrix.
 /// # Arguments:
 /// - `m_diag`: Diagonal of the unprojected candidate-candidate matrix `M`.
 /// - `s_diag`: Optional diagonal of the unprojected candidate-candidate overlap matrix `S`.
+/// - `variance`: Candidate Fock variances for the Fock-scaled Woodbury diagonal, if requested.
 /// - `p`: Projection contractions used to form `M^Omega`.
 /// - `kind`: Requested SNOCI preconditioner type.
 /// - `imag_shift`: Imaginary shift strength `epsilon`.
@@ -851,6 +896,7 @@ fn apply_projection_correction<R: NOCIScalar>(
 pub(in crate::noci::selected) fn build_preconditioner<T, R>(
     m_diag: &Array1<T>,
     s_diag: Option<&Array1<T>>,
+    variance: Option<&Array1<f64>>,
     p: &PT2Projection<R>,
     kind: crate::input::SNOCIPreconditioner,
     imag_shift: f64,
@@ -859,31 +905,35 @@ where
     T: NOCIScalar,
     R: NOCIScalar + From<T>,
 {
-    if imag_shift != 0.0 {
-        // `diag[M^Omega(epsilon)] = diag[M^Omega] + i epsilon diag[Q]`.
-        let s_diag = s_diag.expect("shifted preconditioner requires S diagonal");
-        let iq = R::from_imag(imag_shift);
-        let diag = if matches!(kind, crate::input::SNOCIPreconditioner::Diag) {
-            let q_diag = build_omega_s_diag(s_diag, p);
-            build_omega_m_diag(m_diag, p) + q_diag.mapv(|q| iq * q)
-        } else {
-            Array1::from_iter(
-                m_diag
-                    .iter()
-                    .zip(s_diag.iter())
-                    .map(|(&m, &s)| <R as From<T>>::from(m) + iq * <R as From<T>>::from(s)),
-            )
-        };
-        return Preconditioner::new(&diag, p, kind, imag_shift);
-    }
-
-    let diag = if matches!(kind, crate::input::SNOCIPreconditioner::Diag) {
+    let projected = matches!(kind, crate::input::SNOCIPreconditioner::Diag);
+    let mut diag = if projected {
         build_omega_m_diag(m_diag, p)
     } else {
         m_diag.mapv(<R as From<T>>::from)
     };
-
-    Preconditioner::new(&diag, p, kind, 0.0)
+    if imag_shift != 0.0 {
+        let s_diag = s_diag.expect("shifted preconditioner requires S diagonal");
+        let iq = R::from_imag(imag_shift);
+        if projected {
+            diag.zip_mut_with(&build_omega_s_diag(s_diag, p), |d, &q| *d += iq * q);
+        } else {
+            diag.zip_mut_with(s_diag, |d, &s| *d += iq * <R as From<T>>::from(s));
+        }
+    }
+    if let Some(variance) = variance {
+        // Replace only `|D_d|` by `\sqrt{|D_d|^2 + v_d}`. The phase of a zero denominator
+        // is undefined, so choose the positive real axis. Keep the rank-two update intact.
+        diag.zip_mut_with(variance, |d, &v| {
+            let magnitude = d.abs();
+            let phase = if magnitude == 0. {
+                R::from_real(1.)
+            } else {
+                *d / R::from_real(magnitude)
+            };
+            *d = phase * R::from_real(magnitude.hypot(v.sqrt()));
+        });
+    }
+    Preconditioner::new(&diag, p, kind, imag_shift)
 }
 
 /// Build the diagonal of the projected candidate-candidate shifted Fock matrix `M^Omega`.

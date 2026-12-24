@@ -121,6 +121,10 @@ An eigenvalue at round-off level means an exact null direction, and `unshifted` 
 - **If the energy diverges along a scan**, an intruder candidate is nearly degenerate with the
   reference. Add a small imaginary shift to `snoci.imag_shift` and check how the energy depends on
   it.
+- **If GMRES converges slowly**, try `snoci.preconditioner = "fock-scaled"` with
+  internally orthonormal orbital frames. Start both runs from the same
+  [cycle boundary](../input/write.md#snoci-and-noci-pt2-restarts) and compare the
+  elapsed time to the same true residual tolerance.
 - **For large candidate spaces**, keep `full_m = "none"` so products are formed on demand, and move
   the factor tables and Wick cache to disk.
 - **Use one MPI rank per GPU** to split the [GMRES basis](../methods/selected.md)
