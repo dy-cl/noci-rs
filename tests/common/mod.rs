@@ -3,9 +3,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 // External crate imports.
-use ndarray::Array2;
+use ndarray::{Array1, Array2};
+use noci_rs::determinant::{NOCIIndex, NOCISpace};
+use noci_rs::elements::nonorthogonalwicks::WicksShared;
+use noci_rs::elements::{MOCache, NOCIData};
 use noci_rs::input::{Input, load_input};
 use noci_rs::integrals::generate_ao_data;
 use noci_rs::{AoData, NOCIScalar};
@@ -105,4 +109,75 @@ pub fn assert_wicks_naive_agree<T: NOCIScalar>(
             "{label} S[{i}, {j}]: expected {sn}, got {s}, |Δ|: {ds}, tol: {tol}"
         );
     }
+}
+
+/// Evaluate a Wick block on the backend under test. GPU tests must propagate driver errors.
+/// # Arguments:
+/// - `data`: NOCI matrix-element data.
+/// - `wicks`: Shared Wick intermediates for these parents.
+/// - `left`: Bra determinants.
+/// - `right`: Ket determinants.
+/// - `symmetric`: Whether to mirror the upper triangle.
+/// # Returns
+/// - `(Array2<T>, Array2<T>, Duration)`: Hamiltonian, overlap and evaluation time.
+/// # Panics
+/// - If the requested GPU calculation fails.
+// Only Wick matrix and energy fixtures need this helper.
+#[allow(dead_code)]
+pub fn build_wicks_hs<T: NOCIScalar>(
+    data: &NOCIData<'_, T>,
+    wicks: &WicksShared<T>,
+    left: &[NOCIIndex],
+    right: &[NOCIIndex],
+    symmetric: bool,
+) -> (Array2<T>, Array2<T>, Duration) {
+    #[cfg(feature = "gpu")]
+    {
+        noci_rs::noci::build_noci_hs_device(data, wicks, left, right, symmetric)
+            .expect("GPU Wick matrix evaluation failed")
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = wicks;
+        noci_rs::noci::build_noci_hs(data, left, right, symmetric)
+    }
+}
+
+/// Run the reference solve with the same Wick block as the matrix fixtures.
+/// # Arguments:
+/// - `ao`: AO integrals.
+/// - `input`: Fixture input.
+/// - `space`: Reference determinant space.
+/// - `tol`: Linear dependence threshold.
+/// - `mocache`: MO integrals.
+/// - `wicks`: Shared Wick intermediates, absent for the naive solve.
+/// # Returns
+/// - `(f64, Array1<T>, Duration)`: Ground-state energy, coefficients and matrix-build time.
+// Only the NOCI, NOCI-PT2 and SNOCI fixtures solve a reference problem.
+#[allow(dead_code)]
+pub fn calculate_noci_energy<T: NOCIScalar>(
+    ao: &AoData,
+    input: &Input,
+    space: &NOCISpace<T>,
+    tol: f64,
+    mocache: &[MOCache<T>],
+    wicks: Option<&WicksShared<T>>,
+) -> (f64, Array1<T>, Duration) {
+    #[cfg(feature = "gpu")]
+    if let Some(wicks) = wicks {
+        let data = NOCIData::new(ao, space, input, tol, Some(wicks.view())).withmocache(mocache);
+        let indices = (0..space.len()).map(NOCIIndex).collect::<Vec<_>>();
+        let (h, s, elapsed) = build_wicks_hs(&data, wicks, &indices, &indices, true);
+        let (energies, c) = noci_rs::maths::general_evp(&h, &s, true, tol);
+        return (energies[0], c.column(0).to_owned(), elapsed);
+    }
+
+    noci_rs::noci::calculate_noci_energy(
+        ao,
+        input,
+        space,
+        tol,
+        mocache,
+        wicks.map(WicksShared::view),
+    )
 }

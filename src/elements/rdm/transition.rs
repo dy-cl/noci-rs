@@ -35,6 +35,7 @@ impl<T: NOCIScalar> SpinTransition<T> {
     /// spin's overlap is non-zero, unless `cross` asks for both.
     /// # Arguments:
     /// - `data`: Shared NOCI matrix-element data.
+    /// - `lowered`: Lowered spin orbitals of every parent.
     /// - `pair`: Bra and ket determinants.
     /// - `requests`: Every AO index pair `([\mu], [\nu])` in row-major order.
     /// - `scratch`: Scratch space for Wick's calculations.
@@ -43,13 +44,18 @@ impl<T: NOCIScalar> SpinTransition<T> {
     /// - `SpinTransition<T>`: Spin overlaps and covariant transition densities.
     pub(crate) fn new(
         data: &NOCIData<'_, T>,
+        lowered: &[[Array2<T>; 2]],
         pair: DetPair,
         requests: &[([usize; 1], [usize; 1])],
         scratch: &mut WickScratchSpin<T>,
         cross: bool,
     ) -> Self {
         if pair.bra.parent == pair.ket.parent {
-            return calculate_spin_transition_pair_orthogonal(data, pair, cross);
+            return calculate_spin_transition_pair_orthogonal(
+                &lowered[pair.bra.parent],
+                pair,
+                cross,
+            );
         }
 
         if data.wicks.is_some() {

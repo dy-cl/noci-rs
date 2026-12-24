@@ -143,8 +143,7 @@ impl<T: NOCIScalar> DeviceERIs<T> {
             let eri = self.eri.slice(mu * block..(mu + 1) * block);
             blas.gemm(
                 (false, false),
-                (nbas * nbas, nmos, nbas),
-                (nbas, nmos, nmos),
+                ((nbas * nbas, nmos, nbas), (nbas, nmos, nmos)),
                 (&eri, c_sig_s),
                 (one, zero),
                 single,
@@ -156,8 +155,7 @@ impl<T: NOCIScalar> DeviceERIs<T> {
             let mut dst = worka.slice_mut(mu * nbas * nrs..(mu + 1) * nbas * nrs);
             blas.gemm(
                 (false, false),
-                (nmor, nmos, nbas),
-                (nbas, nmos, nmos),
+                ((nmor, nmos, nbas), (nbas, nmos, nmos)),
                 (c_lam_t, &*quarter),
                 (one, zero),
                 (nbas, [0, nbas * nmos, nrs]),
@@ -169,8 +167,7 @@ impl<T: NOCIScalar> DeviceERIs<T> {
         // stored as `[\mu, q, r, s]`.
         blas.gemm(
             (false, false),
-            (nmoq, nrs, nbas),
-            (nbas, nrs, nrs),
+            ((nmoq, nrs, nbas), (nbas, nrs, nrs)),
             (c_nu_t, &*worka),
             (one, zero),
             (nbas, [0, nbas * nrs, nqrs]),
@@ -181,8 +178,7 @@ impl<T: NOCIScalar> DeviceERIs<T> {
         // `[p, (q, r, s)]`.
         blas.gemm(
             (false, false),
-            (nmop, nqrs, nbas),
-            (nbas, nqrs, nqrs),
+            ((nmop, nqrs, nbas), (nbas, nqrs, nqrs)),
             (c_mu_t, &*workb),
             (one, zero),
             single,
@@ -239,8 +235,7 @@ impl<T: NOCIScalar> DeviceERIs<T> {
         // row times the integrals `(s\cdot|\cdot t)` read as an `n^2 x n` matrix.
         self.scratch.blas.gemm(
             (false, false),
-            (1, n, n * n),
-            (n * n, n, n),
+            ((1, n, n * n), (n * n, n, n)),
             (m, &self.eri),
             (T::one(), T::zero()),
             (n, [0, n * n * n, n]),
