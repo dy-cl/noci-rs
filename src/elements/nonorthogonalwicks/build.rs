@@ -15,6 +15,14 @@ use super::types::{
     DiffSpinMeta, DiffSpinOffset, PairBranches, PairMeta, PairOffset, SameSpinMeta, SameSpinOffset,
 };
 
+/// Same-spin contributions still needed by the mixed-spin build.
+pub(super) struct SameSpinBuild<F, M> {
+    /// Static factors shared with the Fock update in assignment order.
+    pub(super) factors: Vec<F>,
+    /// Coulomb matrices retained before subtracting exchange.
+    pub(super) coulomb: Vec<M>,
+}
+
 /// Construct the Wick intermediates at the offsets assigned to each spin branch.
 /// Both backends write the large tensors directly into their evaluator storage.
 pub(super) trait WicksBuild<T: NOCIScalar> {

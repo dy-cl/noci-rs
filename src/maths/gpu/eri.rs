@@ -102,7 +102,7 @@ impl<T: NOCIScalar> DeviceERIs<T> {
     /// in one product whose rows follow the `[p, q, r, s]` output order.
     /// # Arguments:
     /// - `self`: Integrals on the GPU.
-    /// - `coefficients`: `C_p^\dagger,C_q^T,C_r^\dagger,C_s` in row-major order.
+    /// - `coefficients`: `C_p^\dagger,C_q^T,C_r^\dagger,C_s^T` in row-major order.
     /// - `transformed`: Device destination, either scratch or a final slab slice.
     /// # Returns
     /// - `()`: Writes `(pq|rs)` in the same order as `eri_ao2mo_hermitian_into`.
@@ -113,7 +113,7 @@ impl<T: NOCIScalar> DeviceERIs<T> {
         coefficients: [&CudaSlice<T::Device>; 4],
         transformed: &mut impl DevicePtrMut<T::Device>,
     ) -> Result<(), DriverError> {
-        let [c_mu_t, c_nu_t, c_lam_t, c_sig_s] = coefficients;
+        let [c_mu_t, c_nu_t, c_lam_t, c_sig_t] = coefficients;
         let nbas = self.nbas;
         let [nmop, nmoq, nmor, nmos] = [self.nmo; 4];
         let nrs = nmor * nmos;
@@ -139,12 +139,13 @@ impl<T: NOCIScalar> DeviceERIs<T> {
         let block = nbas * nbas * nbas;
         for mu in 0..nbas {
             // `(\mu\nu\lambda|s) = \sum_\sigma (\mu\nu|\lambda\sigma) C_{\sigma s}`, every
-            // `(\nu\lambda)` row in one product.
+            // `(\nu\lambda)` row in one product. A plain transpose lets both ket indices
+            // use the same coefficients without conjugating them or storing a second copy.
             let eri = self.eri.slice(mu * block..(mu + 1) * block);
             blas.gemm(
-                (false, false),
-                ((nbas * nbas, nmos, nbas), (nbas, nmos, nmos)),
-                (&eri, c_sig_s),
+                (false, true),
+                ((nbas * nbas, nmos, nbas), (nbas, nbas, nmos)),
+                (&eri, c_sig_t),
                 (one, zero),
                 single,
                 quarter,
