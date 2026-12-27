@@ -84,7 +84,7 @@ pub(crate) fn general_evp_davidson<T: NOCIScalar + Into<Complex64>>(
     }
 
     let n = h.nrows();
-    let rows = DistributedRows::new(world, true, n, T::LANES);
+    let rows = DistributedRows::new(world, n, T::LANES);
     let local = rows.as_ref().map_or(0..n, |r| r.local.clone());
     let op = DavidsonOperator {
         h: h.slice(s![local.clone(), ..]),
@@ -99,7 +99,7 @@ pub(crate) fn general_evp_davidson<T: NOCIScalar + Into<Complex64>>(
     }
 
     davidson(
-        &HostKrylov,
+        &HostKrylov::default(),
         &diagonal,
         guess,
         tol,
