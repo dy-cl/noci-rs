@@ -1,23 +1,23 @@
 // maths/gpu/gmres.rs
-//! `DeviceKrylov`, the GPU counterpart of `HostKrylov` in `gmres.rs`: GMRES vectors of the Krylov
-//! scalar `R` resident on a GPU, with their arithmetic in cuBLAS. The Arnoldi basis is one
-//! column-major `n x (restart + 1)` matrix, so both classical Gram-Schmidt passes and the solution
-//! update are single matrix-vector products. Inner products and norms return their result to the
-//! host, so those calls wait for the stream.
+//! GPU counterpart of `HostKrylov` in `cpu/gmres.rs`. cuBLAS acts on a column-major
+//! `n_{\text{local}} \times (m + 1)` Arnoldi basis. Each Gram-Schmidt pass uses two
+//! matrix-vector products, one for the coefficients and one for the subtraction.
+//! Norms and inner products wait for the stream to return a scalar to the host.
+//! Each rank holds contiguous rows and gathers only the active direction and the correction.
 
 // Standard library imports.
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 // External crate imports.
-use cudarc::driver::{CudaSlice, CudaStream};
+use cudarc::driver::{CudaSlice, CudaStream, CudaView};
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::gpu::{Blas, Device, download, upload};
+use crate::gpu::{Blas, Device, download, read_lanes, upload, write_lanes};
 
 // Parent/sibling imports.
-use super::KrylovSpace;
+use super::{ArnoldiRows, KrylovSpace, from_lanes};
 
 /// GMRES vectors of scalar `R` on a GPU.
 pub(crate) struct DeviceKrylov<R: NOCIScalar> {
@@ -25,6 +25,8 @@ pub(crate) struct DeviceKrylov<R: NOCIScalar> {
     stream: Arc<CudaStream>,
     /// cuBLAS handle bound to `stream`.
     blas: Blas,
+    /// Row ownership agreed by all ranks, absent for a replicated basis.
+    rows: Option<ArnoldiRows>,
     /// Scalar of the vectors.
     scalar: PhantomData<R>,
 }
@@ -33,7 +35,7 @@ pub(crate) struct DeviceKrylov<R: NOCIScalar> {
 pub(crate) struct DeviceBasis<R: NOCIScalar> {
     /// Basis vectors as the columns of a column-major `n x capacity` matrix.
     q: CudaSlice<R::Device>,
-    /// Vector length.
+    /// Number of rows on this GPU.
     n: usize,
     /// Number of basis vectors held.
     count: usize,
@@ -43,12 +45,17 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
     /// Bind a cuBLAS handle to a GPU's stream.
     /// # Arguments:
     /// - `device`: GPU whose stream also carries the operator GMRES applies.
+    /// - `rows`: Local rows and communicator of a distributed solve, if any.
     /// # Returns:
     /// - `DeviceKrylov<R>`: The vector space.
-    pub(crate) fn new(device: &Device) -> Self {
+    pub(crate) fn new(
+        device: &Device,
+        rows: Option<ArnoldiRows>,
+    ) -> Self {
         Self {
             stream: device.stream.clone(),
             blas: Blas::new(&device.stream),
+            rows,
             scalar: PhantomData,
         }
     }
@@ -81,6 +88,64 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
         v: &CudaSlice<R::Device>,
     ) -> Vec<R> {
         download(&self.stream, v).expect("failed to copy a vector from the GPU")
+    }
+
+    /// Reconstruct a full direction `q_k` or solution update `Q y` before preconditioning.
+    /// # Arguments:
+    /// - `self`: GPU vector space.
+    /// - `rows`: Ranks and row intervals sharing the basis.
+    /// - `part`: This rank's part of the vector.
+    /// # Returns:
+    /// - `CudaSlice<R::Device>`: Replicated vector on this GPU.
+    /// # Panics
+    /// - If the device allocation or either transfer fails.
+    fn gather(
+        &self,
+        rows: &ArnoldiRows,
+        part: CudaView<'_, R::Device>,
+    ) -> CudaSlice<R::Device> {
+        // Transfer only the owned rows to the send buffer. The gathered vector is already
+        // in device order and can be uploaded without repacking.
+        rows.gather(
+            |send| read_lanes::<R>(part, send),
+            |full| {
+                // SAFETY: the transfer fills every entry before any device operation reads it.
+                let mut v = unsafe { self.stream.alloc(full.len() / R::LANES) }
+                    .expect("failed to allocate a GPU vector");
+                write_lanes::<R>(&mut v, full);
+
+                v
+            },
+        )
+    }
+
+    /// Sum partial products `y = \sum_p y_p` using the basis communicator if distributed.
+    /// # Arguments:
+    /// - `self`: GPU vector space.
+    /// - `v`: Partial product on this GPU.
+    /// # Returns:
+    /// - `bool`: Whether the sum replaced `v`. A replicated basis leaves `v` unchanged.
+    /// # Panics
+    /// - If either device transfer fails.
+    pub(crate) fn sum_product(
+        &self,
+        v: &mut CudaSlice<R::Device>,
+    ) -> bool {
+        // A replicated basis uses the operator's own MPI reduction.
+        let Some(rows) = &self.rows else {
+            return false;
+        };
+
+        // Reuse the basis buffers for the partial product and the global sum.
+        let len = v.len() * R::LANES;
+        rows.sum_product(
+            v,
+            len,
+            |v, send| read_lanes::<R>(v.as_view(), send),
+            write_lanes::<R>,
+        );
+
+        true
     }
 
     /// Unconjugated product `x^T y`, the `dot` of the host's projections and preconditioner.
@@ -198,6 +263,37 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         self.blas.nrm2::<R>(v, v.len())
     }
 
+    /// Combine the local norms of the orthogonalised direction,
+    /// `\lVert w\rVert = (\sum_p \lVert w_p\rVert^2)^{1/2}`.
+    /// # Arguments:
+    /// - `self`: Vector space.
+    /// - `v`: Rows of the direction held on this GPU.
+    /// # Returns:
+    /// - `f64`: Norm of the full direction.
+    fn direction_norm(
+        &self,
+        v: &CudaSlice<R::Device>,
+    ) -> f64 {
+        let norm = self.vector_norm(v);
+        self.rows.as_ref().map_or(norm, |rows| rows.norm(norm))
+    }
+
+    /// Agree on the true residual norm before testing convergence or starting a cycle.
+    /// # Arguments:
+    /// - `self`: Vector space.
+    /// - `v`: Replicated residual on this GPU.
+    /// # Returns:
+    /// - `f64`: The same norm for every rank of a distributed solve.
+    fn residual_norm(
+        &self,
+        v: &CudaSlice<R::Device>,
+    ) -> f64 {
+        let norm = self.vector_norm(v);
+        self.rows
+            .as_ref()
+            .map_or(norm, |rows| rows.residual_norm(norm))
+    }
+
     /// Scale a vector in place, `v \leftarrow a v`.
     /// # Arguments:
     /// - `self`: Vector space.
@@ -246,7 +342,11 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         capacity: usize,
     ) -> DeviceBasis<R> {
         // Reserve every column of the cycle up front, an `n x capacity` matrix `Q`.
-        let n = r.len();
+        let local = self
+            .rows
+            .as_ref()
+            .map_or(0..r.len(), |rows| rows.local.clone());
+        let n = local.len();
         let mut q = DeviceBasis {
             q: self.zeros(n * capacity),
             n,
@@ -254,7 +354,11 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         };
 
         // `q_0 = r / \beta` is the first column.
-        self.extend(&mut q, self.copy(r), beta);
+        let first = self
+            .stream
+            .clone_dtod(&r.slice(local))
+            .expect("failed to copy initial residual");
+        self.extend(&mut q, first, beta);
 
         q
     }
@@ -307,24 +411,30 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
     where
         P: Fn(&CudaSlice<R::Device>) -> CudaSlice<R::Device>,
     {
-        let column = self
-            .stream
-            .clone_dtod(&q.q.slice(k * q.n..(k + 1) * q.n))
-            .expect("failed to copy a GPU basis vector");
+        let local = q.q.slice(k * q.n..(k + 1) * q.n);
+        let column = match &self.rows {
+            Some(rows) => self.gather(rows, local),
+            None => self
+                .stream
+                .clone_dtod(&local)
+                .expect("failed to copy a GPU basis vector"),
+        };
 
         precondition(&column)
     }
 
     /// Orthogonalise an Arnoldi vector against the first `k + 1` basis vectors by classical
-    /// Gram-Schmidt applied twice, `h = Q^\dagger w`, `w \leftarrow w - Q h`; each pass is two
+    /// Gram-Schmidt applied twice, `h = Q^\dagger w`, `w \leftarrow w - Q h`. Each pass is two
     /// matrix-vector products over the leading basis columns.
     /// # Arguments:
     /// - `self`: Vector space.
     /// - `q`: Arnoldi basis.
-    /// - `w`: Arnoldi vector to orthogonalise in place.
+    /// - `w`: Full operator product on entry, local rows of the orthogonalised vector on return.
     /// - `k`: Current Arnoldi iteration in the restart cycle.
     /// # Returns:
     /// - `Vec<R>`: Hessenberg column `h_{jk}`, `j \le k`, the sum of both passes.
+    /// # Panics
+    /// - If a GPU allocation, transfer or matrix-vector product fails.
     fn orthogonalise(
         &self,
         q: &DeviceBasis<R>,
@@ -334,6 +444,14 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         let (n, m) = (q.n, k + 1);
         let (zero, one) = (R::from_real(0.0), R::from_real(1.0));
 
+        // The operator returns a replicated vector. Each GPU updates only its own rows.
+        if let Some(rows) = &self.rows {
+            *w = self
+                .stream
+                .clone_dtod(&w.slice(rows.local.clone()))
+                .expect("failed to copy Arnoldi rows");
+        }
+
         // The Hessenberg column summed over both passes, and one pass's projections.
         let mut h = vec![zero; m];
         let mut pass = self.zeros(m);
@@ -342,11 +460,30 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
             // `h = Q^\dagger w`, then `w \leftarrow w - Q h`.
             self.blas
                 .gemv(true, (n, m), (one, zero), &q.q, &*w, &mut pass);
-            self.blas.gemv(false, (n, m), (-one, one), &q.q, &pass, w);
 
-            // Accumulate this pass on the host, `h \leftarrow h + h^{\text{pass}}`.
-            for (hj, pj) in h.iter_mut().zip(self.download(&pass)) {
-                *hj += pj;
+            // Sum `h = \sum_p Q_p^\dagger w_p` before the subtraction. Accumulate the
+            // Hessenberg column from the same host lanes used to update the device.
+            if let Some(rows) = &self.rows {
+                rows.sum_product(
+                    &mut pass,
+                    m * R::LANES,
+                    |v, send| read_lanes::<R>(v.as_view(), send),
+                    |v, recv| {
+                        write_lanes::<R>(v, recv);
+
+                        for (hj, lanes) in h.iter_mut().zip(recv.chunks_exact(R::LANES)) {
+                            *hj += from_lanes::<R>(lanes);
+                        }
+                    },
+                );
+            }
+
+            // Without MPI both cuBLAS products run before the first host synchronisation.
+            self.blas.gemv(false, (n, m), (-one, one), &q.q, &pass, w);
+            if self.rows.is_none() {
+                for (hj, pj) in h.iter_mut().zip(self.download(&pass)) {
+                    *hj += pj;
+                }
             }
         }
 
@@ -358,7 +495,7 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
     /// - `self`: Vector space.
     /// - `q`: Arnoldi basis.
     /// - `y`: Expansion coefficients, one per leading basis vector.
-    /// - `n`: Vector length.
+    /// - `_n`: Full vector length. The local product uses the row count stored in `q`.
     /// # Returns:
     /// - `CudaSlice<R::Device>`: Combination `u`.
     /// # Panics
@@ -367,22 +504,25 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
         &self,
         q: &DeviceBasis<R>,
         y: &[R],
-        n: usize,
+        _n: usize,
     ) -> CudaSlice<R::Device> {
         let coefficients = self.upload(y);
-        let mut u = self.zeros(n);
+        let mut u = self.zeros(q.n);
 
         // `u = Q y` over the leading `len(y)` columns of the basis.
         let (zero, one) = (R::from_real(0.0), R::from_real(1.0));
         self.blas.gemv(
             false,
-            (n, y.len()),
+            (q.n, y.len()),
             (one, zero),
             &q.q,
             &coefficients,
             &mut u,
         );
 
+        if let Some(rows) = &self.rows {
+            return self.gather(rows, u.as_view());
+        }
         u
     }
 }

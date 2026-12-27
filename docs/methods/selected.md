@@ -74,6 +74,23 @@ available:
   {cite}`woodbury1950`, capturing the projection against $|\Psi^{(k)}\rangle$ that the diagonal
   misses.
 
+On both CPUs and GPUs, GMRES divides the $N$ candidate rows of each Arnoldi vector
+into contiguous blocks across $P$ MPI ranks. Each rank holds $\lfloor N/P\rfloor$
+rows, with one extra row on each of the first $N\bmod P$ ranks. GMRES keeps a full
+basis on each rank if $P=1$, $N<P$ or a vector exceeds the MPI limit of $2^{31}-1$
+doubles. Each complex entry counts as two doubles.
+
+With restart dimension $m$, the distributed basis needs at most
+$16(m+1)\lceil N/P\rceil$ bytes per rank in complex double precision and half
+that in real double precision. GMRES runs on GPUs when every rank holds its
+one-body operator on a GPU. Otherwise all ranks run GMRES on CPUs, though
+individual ranks can still apply the operator on a GPU.
+
+With a distributed basis, both Gram–Schmidt passes sum the projection coefficients
+across ranks. MPI gathers each direction before preconditioning and the combined
+correction once per restart. These transfers use host memory and work without
+CUDA-aware MPI.
+
 In a geometry scan, GMRES starts from the converged amplitudes of the previous geometry. The
 candidates are matched by parent reference and occupation, which the orbital alignment after the
 SCF ([SCF](scf.md)) keeps comparable, and candidates new to this geometry start from zero. The NOCI

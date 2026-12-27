@@ -26,10 +26,12 @@ use crate::elements::{
 #[cfg(feature = "gpu")]
 use crate::gpu::Device;
 use crate::input::{SNOCIPreconditioner, SNOCIStorage, StateType};
+use crate::maths::gmres::{ArnoldiRows, GMRESPrint, GMRESResult, HostKrylov, gmres};
 #[cfg(feature = "gpu")]
 use crate::maths::gmres::{DeviceKrylov, KrylovSpace};
-use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, gmres};
 use crate::maths::{adjoint, general_evp};
+#[cfg(feature = "gpu")]
+use crate::mpiutils::unanimous;
 use crate::mpiutils::{broadcast, broadcast_array1};
 use crate::noci::{OneBodyFactorisation, OneBodyScratch, build_noci_hs};
 use crate::scf::fock;
@@ -393,7 +395,7 @@ where
         spaces.device.as_ref(),
     );
 
-    // Every rank runs the same GMRES on replicated vectors and decides its restarts and
+    // Every rank applies the same preconditioner and decides its restarts and
     // convergence itself, so its inputs must agree to the last bit. Threaded sums leave them
     // differing between ranks, and a rank stopping an iteration early would pair its reductions
     // with another rank's different products, so every rank takes rank 0's inputs.
@@ -532,18 +534,29 @@ where
         overlap.get_or_insert_with(|| projected_overlap(&op, &krylov_projection, world))(x)
     };
 
-    // GMRES runs on the GPU that holds the one-body operator, so no Krylov vector leaves it during
-    // the solve except to sum the ranks' partial products.
+    // The operator and preconditioner act on full vectors. Only the basis is distributed.
+    let rows = ArnoldiRows::new(world, rhs.len(), R::LANES);
+
+    // All ranks must enter the same collectives, including ranks without a GPU operator.
     #[cfg(feature = "gpu")]
-    let device = one_body
-        .as_ref()
-        .and_then(|one_body| one_body.device.as_ref())
-        .map(|one_body| {
-            let space = DeviceKrylov::<R>::new(&one_body.device);
+    let (device, rows) = {
+        let gpu = one_body
+            .as_ref()
+            .and_then(|one_body| one_body.device.as_ref());
+
+        // Keep the basis and projection on the device only if every rank can do so.
+        if let (true, Some(one_body)) = (unanimous(world, gpu.is_some()), gpu) {
+            let space = DeviceKrylov::<R>::new(&one_body.device, rows);
             let projection = DevicePT2Projection::new(&space, &krylov_projection);
 
-            (space, projection, one_body)
-        });
+            (Some((space, projection, one_body)), None)
+        } else {
+            (None, rows)
+        }
+    };
+
+    // Mixed runs share the host basis and can still offload individual one-body products.
+    let host = HostKrylov::new(rows);
 
     // Evaluate NOCI-PT2 energies, scores and diagnostics for each imaginary shift.
     let mut pt2 = Vec::new();
@@ -567,7 +580,7 @@ where
             GMRESPrint::Silent
         };
 
-        // The GPU solves the amplitude equation whenever it holds the operator.
+        // Solve the amplitude equation on the GPUs when every rank holds its operator there.
         #[cfg(feature = "gpu")]
         let solved = device.as_ref().map(|(space, projection, one_body)| {
             // The right-hand side, the initial guess and the preconditioner on the GPU.
@@ -664,7 +677,7 @@ where
                                 one_body,
                                 scratch,
                                 x,
-                                world,
+                                (&host, world),
                                 imag_shift,
                             )
                         } else {
@@ -687,7 +700,7 @@ where
                 time_call!(crate::timers::selected::add_gmres, {
                     if let Some(prec) = prec.as_ref() {
                         gmres(
-                            &HostKrylov,
+                            &host,
                             &mut apply,
                             |x| prec.apply(x),
                             (&rhs, x0.as_ref()),
@@ -698,7 +711,7 @@ where
                         )
                     } else {
                         gmres(
-                            &HostKrylov,
+                            &host,
                             &mut apply,
                             |x| x.clone(),
                             (&rhs, x0.as_ref()),
@@ -724,7 +737,7 @@ where
                     one_body,
                     scratch,
                     &a.x,
-                    world,
+                    (&host, world),
                     imag_shift,
                 )
             } else {
