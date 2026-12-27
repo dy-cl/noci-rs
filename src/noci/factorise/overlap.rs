@@ -9,6 +9,7 @@ use std::path::Path;
 use rayon::prelude::*;
 
 // Crate-root imports.
+use crate::NOCIScalar;
 use crate::determinant::{
     AuxiliaryIndex, AuxiliarySpace, AuxiliarySpinStringIndex, NOCIIndex, SpinStringData,
     SpinStringPair,
@@ -2439,13 +2440,13 @@ impl SpinFactorisation {
 /// - `out`: Mutable row-major overlap factor table.
 /// # Returns:
 /// - `()`: Fills `out` overlap factor rows.
-fn build_spin_overlap_factors(
-    pair: &WicksPairView<'_, f64>,
+pub(super) fn build_spin_overlap_factors<T: NOCIScalar>(
+    pair: &WicksPairView<'_, T>,
     reps: (&[SpinStringData], &SpinStringSources),
     rows: Range<usize>,
     target_left: bool,
     alpha: bool,
-    out: &mut [f64],
+    out: &mut [T],
 ) {
     let (target_reps, source_reps) = reps;
     let nsource = source_reps.len();
@@ -2480,13 +2481,13 @@ fn build_spin_overlap_factors(
 /// - `out`: Output same-spin overlap factor row.
 /// # Returns:
 /// - `()`: Fills `out` for the target spin string.
-fn build_spin_overlap_factor_row(
-    pair: &WicksPairView<'_, f64>,
+fn build_spin_overlap_factor_row<T: NOCIScalar>(
+    pair: &WicksPairView<'_, T>,
     reps: (SpinStringData, &SpinStringSources),
     target_left: bool,
     alpha: bool,
-    scratch: &mut WickScratchSpin<f64>,
-    out: &mut [f64],
+    scratch: &mut WickScratchSpin<T>,
+    out: &mut [T],
 ) {
     let (target, sources) = reps;
     let (w, scratch) = if alpha {
@@ -2506,6 +2507,13 @@ fn build_spin_overlap_factor_row(
         },
         scratch,
     );
+
+    // Restore the target bra when the ordered pair supplied the reverse matrix element.
+    if !target_left && T::LANES == 2 {
+        for value in out {
+            *value = value.conj();
+        }
+    }
 }
 
 impl ParentUpdates {
