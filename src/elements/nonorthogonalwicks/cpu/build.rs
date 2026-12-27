@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 
 // External crate imports.
-use ndarray::{Array2, Array4, ArrayViewMut4, Axis, Zip, s};
+use ndarray::{Array2, Array4, ArrayViewMut4, Axis, s};
 use rayon::prelude::*;
 
 // Crate-root imports.
@@ -418,12 +418,7 @@ impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
                         exch.view_mut(),
                         scratch,
                     );
-                    // Antisymmetrise the transformed integrals to give the same-spin
-                    // direct-minus-exchange intermediate, `blk_{pqrs} -= exch_{prqs}`.
-                    Zip::from(&mut blk)
-                        .and(&exch.view().permuted_axes([0, 2, 1, 3]))
-                        .par_for_each(|b, &e| *b -= e);
-                    write4ijrc(dst, &blk);
+                    write4ijrc(dst, &blk, &exch);
                 },
             );
 
@@ -620,32 +615,42 @@ fn write2t<T: NOCIScalar>(
     }
 }
 
-/// Permute a rank-four tensor from constructed `[r,c,i,j]` order to stored `[i,j,r,c]` order.
-/// `This places the fixed \mathcal J replacement pair before the varying minor entry.`
-/// Each stored `(i,j)` block of `[r,c]` entries is contiguous, so the blocks are written in
-/// parallel, each gathered from the strided source.
+/// Antisymmetrise `J_{rcij} = D_{rcij} - K_{ricj}` while writing the evaluator's
+/// `[i,j,r,c]` order. Both transforms are read once, as in the tiled CUDA store.
 /// # Arguments:
 /// - `dst`: One complete tensor in the slab.
-/// - `a`: Tensor to permute into the slab.
+/// - `direct`: Direct transformation in `[r,c,i,j]` order.
+/// - `exchange`: Exchange transformation in `[r,i,c,j]` order.
 /// # Returns
-/// - `()`: Writes the permuted tensor into the tensor slab.
+/// - `()`: Writes one contiguous replacement matrix for each `(i,j)`.
 fn write4ijrc<T: NOCIScalar>(
     dst: &mut [T],
-    a: &Array4<T>,
+    direct: &Array4<T>,
+    exchange: &Array4<T>,
 ) {
-    let sh = a.shape();
-    let nr = sh[0];
-    let nc = sh[1];
-    let nij = sh[2] * sh[3];
+    let n = direct.shape()[0];
+    let nn = n * n;
+    let direct = direct.as_slice().expect("Contiguous direct transform");
+    let exchange = exchange.as_slice().expect("Contiguous exchange transform");
 
-    let src = a.as_slice().expect("Array4 must be contiguous");
-
-    // `dst[(ij, r, c)] = src[(r, c, ij)]`, with `ij` the flattened `(i, j)` index.
-    dst.par_chunks_mut(nr * nc)
+    // Consecutive j values share cache lines in both inputs. Limit the number
+    // of output rows being written at once while advancing along (r,c).
+    const TILE: usize = 8;
+    dst.par_chunks_mut(n * nn)
         .enumerate()
-        .for_each(|(ij, block)| {
-            for (rc, d) in block.iter_mut().enumerate() {
-                *d = src[rc * nij + ij];
+        .for_each(|(i, plane)| {
+            for (tile, rows) in plane.chunks_mut(TILE * nn).enumerate() {
+                let j = tile * TILE;
+                for r in 0..n {
+                    for c in 0..n {
+                        let rc = r * n + c;
+                        let d = rc * nn + i * n + j;
+                        let k = (r * n + i) * nn + c * n + j;
+                        for (dj, row) in rows.chunks_exact_mut(nn).enumerate() {
+                            row[rc] = direct[d + dj] - exchange[k + dj];
+                        }
+                    }
+                }
             }
         });
 }
