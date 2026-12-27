@@ -46,11 +46,11 @@ impl AuxiliarySpace {
             let mut auxiliary = ParentSpinStrings::new();
 
             for string in &retained.alpha {
-                auxiliary.intern_alpha(string.clone());
+                auxiliary.intern_alpha(string.occupation, || string.clone());
             }
 
             for string in &retained.beta {
-                auxiliary.intern_beta(string.clone());
+                auxiliary.intern_beta(string.occupation, || string.clone());
             }
 
             // Each one-spin H connection changes one or two electrons. Pairing the independent
@@ -72,19 +72,15 @@ impl AuxiliarySpace {
             extra_beta.dedup();
 
             for occupation in extra_alpha {
-                auxiliary.intern_alpha(SpinStringState::new(
-                    reference.oa,
-                    occupation,
-                    reference.ca.ncols(),
-                ));
+                auxiliary.intern_alpha(occupation, || {
+                    SpinStringState::new(reference.oa, occupation, reference.ca.ncols())
+                });
             }
 
             for occupation in extra_beta {
-                auxiliary.intern_beta(SpinStringState::new(
-                    reference.ob,
-                    occupation,
-                    reference.cb.ncols(),
-                ));
+                auxiliary.intern_beta(occupation, || {
+                    SpinStringState::new(reference.ob, occupation, reference.cb.ncols())
+                });
             }
 
             let next = offsets[parent] + auxiliary.na() * auxiliary.nb();
