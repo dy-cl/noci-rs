@@ -21,11 +21,11 @@ use std::sync::Arc;
 
 // External crate imports.
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError, PushKernelArg};
-use ndarray::{Array2, s};
+use ndarray::s;
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::gpu::{Blas, Device, Fatbins, THREADS, fatbins, threads, upload};
+use crate::gpu::{Blas, Device, Fatbins, THREADS, fatbins, threads, upload, upload_matrix};
 
 // Parent/sibling imports.
 use super::super::{SpinFactorisation, StringSlot};
@@ -280,23 +280,18 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
         let f_ov_q = f_ov.dot(q);
 
         // Copy the matrices, operator blocks and lowering rows in row-major order.
-        let copy = |a: &Array2<T>| {
-            let a = a.as_standard_layout();
-            upload(stream, a.as_slice().expect("standard layout"))
-        };
-
         Ok(Self {
             scale: point.scale.to_device(),
-            g: copy(g)?,
-            alpha: copy(alpha)?,
-            beta: copy(beta)?,
-            q: copy(q)?,
-            f_oo: copy(&f_oo)?,
-            f_ov: copy(&f_ov)?,
-            f_vo: copy(&f_vo)?,
-            f_vv: copy(&f_vv)?,
+            g: upload_matrix(stream, g)?,
+            alpha: upload_matrix(stream, alpha)?,
+            beta: upload_matrix(stream, beta)?,
+            q: upload_matrix(stream, q)?,
+            f_oo: upload_matrix(stream, &f_oo)?,
+            f_ov: upload_matrix(stream, &f_ov)?,
+            f_vo: upload_matrix(stream, &f_vo)?,
+            f_vv: upload_matrix(stream, &f_vv)?,
             e0: e0.to_device(),
-            f_ov_q: copy(&f_ov_q)?,
+            f_ov_q: upload_matrix(stream, &f_ov_q)?,
         })
     }
 
