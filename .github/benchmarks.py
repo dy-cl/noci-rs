@@ -190,18 +190,6 @@ def readHistory():
     return []
 
 
-def previousOnMachine(runs, current):
-    """Find the latest run before `current` on the same machine type."""
-    earlier = [
-        run
-        for run in runs
-        if machine(run) == machine(current)
-        and run.get("commit") != current.get("commit")
-        and (run.get("recorded_at") or "") <= (current.get("recorded_at") or "")
-    ]
-    return earlier[-1] if earlier else {}
-
-
 def compareTimes(current, previous):
     """Compare matching workloads on the same CPU, showing changes within 10% in yellow."""
     currentTime = current.get("time_seconds") if current.get("status") == "ok" else None
@@ -225,34 +213,42 @@ def compareTimes(current, previous):
 
 
 def renderMachineTable(runs):
-    """Render one row per machine type with its latest times against its previous run."""
+    """Compare the last two successful measurements of each workload on each CPU."""
     names = [label.split(" · ")[-1] for label, _ in BENCHMARKS.values()]
 
-    # Keep older workloads in runs.json, but only show CPUs that have run the current suite.
-    latest = {}
-    for run in runs:
+    # Newest first, so a changed QMC input only resets its own comparisons.
+    machines = {}
+    for run in reversed(runs):
         results = run.get("benchmarks", {})
-        if all(
-            results.get(key, {}).get("label") == label
-            for key, (label, _) in BENCHMARKS.items()
-        ):
-            latest[machine(run)] = run
-    if not latest:
+        for key, (label, _) in BENCHMARKS.items():
+            result = results.get(key, {})
+            if result.get("label") != label:
+                continue
+
+            samples = machines.setdefault(machine(run), {}).setdefault(key, [])
+            if (
+                len(samples) < 2
+                and result.get("status") == "ok"
+                and result.get("time_seconds") is not None
+            ):
+                samples.append(result)
+    if not machines:
         raise ValueError("No results for the current benchmark inputs")
 
     rows = []
-    for run in sorted(
-        latest.values(), key=lambda run: run.get("recorded_at") or "", reverse=True
-    ):
-        previous = previousOnMachine(runs, run)
+    for (cpu, vcpus), results in machines.items():
         cells = []
         for key in BENCHMARKS:
+            # Distinguish an input never run on this CPU from one that only failed.
+            if key not in results:
+                cells.append(("—", "#6e7781"))
+                continue
+            samples = results[key]
             time, previousTime, color = compareTimes(
-                run.get("benchmarks", {}).get(key, {}),
-                previous.get("benchmarks", {}).get(key, {}),
+                samples[0] if samples else {},
+                samples[1] if len(samples) == 2 else {},
             )
             cells.append((f"{time} ({previousTime})" if previousTime else time, color))
-        cpu, vcpus = machine(run)
         rows.append((f"{cpu} · {vcpus} vCPU" if vcpus else cpu, cells))
 
     # Column widths from an average glyph width of the 12 px font.
@@ -290,7 +286,10 @@ def renderMachineTable(runs):
             x += widths[k]
         return parts
 
-    details = "Benchmark times by runner CPU. Yellow indicates a change of at most 10%."
+    details = (
+        "Latest successful benchmark times by runner CPU. A dash means this input "
+        "has not run on that CPU. Yellow indicates a change of at most 10%."
+    )
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{details}">',
         f"  <title>{details}</title>",
@@ -310,8 +309,13 @@ def publish(resultPath, repo, siteDir):
         current = {"commit": sha, "system": systemSpecs(), "benchmarks": {}}
     current["commit"] = sha
 
-    # One run per commit, a rerun replacing the earlier one, in recording order.
-    runs = [run for run in readHistory() if run.get("commit") != sha] + [current]
+    # A rerun can land on a different CPU. Only replace the same commit on the same machine.
+    runs = [
+        run
+        for run in readHistory()
+        if run.get("commit") != sha or machine(run) != machine(current)
+    ]
+    runs.append(current)
     runs.sort(key=lambda run: run.get("recorded_at") or "")
 
     # A superseded workflow must not replace a newer table.
