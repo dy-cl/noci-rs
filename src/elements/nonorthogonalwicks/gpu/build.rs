@@ -9,27 +9,23 @@ use std::sync::Arc;
 
 // External crate imports.
 use cudarc::driver::{
-    CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DriverError, LaunchConfig,
-    PushKernelArg,
+    CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
 };
 use ndarray::Array2;
 
 // Crate-root imports.
 use crate::determinant::ParentDeterminant;
-use crate::gpu::{Blas, Device, Fatbins, WARP, fatbins, upload};
-use crate::input::Spin;
+use crate::gpu::{Blas, Device, Fatbins, WARP, download_into, fatbins, upload_matrix};
 use crate::maths::{adjoint, eri::DeviceERIs, real2_as};
 use crate::{AoData, NOCIScalar};
 
 // Parent/sibling imports.
 use super::super::{
     WicksShared,
-    pairing::{SAMESPINJBRANCHES, SpinBranch, SpinPair},
+    build::WicksBuild,
+    pairing::{SpinBranch, SpinPair},
     shared::update_fock_branches,
-    types::{
-        DiffSpinMeta, DiffSpinOffset, PairBranches, PairMeta, PairOffset, SameSpinMeta,
-        SameSpinOffset,
-    },
+    types::{DiffSpinMeta, DiffSpinOffset, PairOffset, SameSpinMeta, SameSpinOffset},
 };
 
 /// CUDA module shared by initial construction and subsequent Fock updates.
@@ -37,13 +33,6 @@ const KERNELS: Fatbins = fatbins!("elements/nonorthogonalwicks/gpu/build");
 
 /// Root-independent factors indexed by the first Fock column of each branch.
 type DeviceCache<T> = HashMap<usize, Vec<DeviceFockFactors<T>>>;
-
-/// Completed tensor slab, scalar metadata and optional factors in the common pair layout.
-type DeviceWicksSlab<T> = (
-    CudaSlice<<T as NOCIScalar>::Device>,
-    Vec<PairMeta<T>>,
-    DeviceCache<T>,
-);
 
 /// One- and two-electron integrals, work arrays and final evaluator storage.
 pub(in crate::elements::nonorthogonalwicks) struct DeviceWicksBuild<T: NOCIScalar> {
@@ -58,9 +47,9 @@ pub(in crate::elements::nonorthogonalwicks) struct DeviceWicksBuild<T: NOCIScala
     /// Exchange term in `[r,i,c,j]` order.
     exchange: CudaSlice<T::Device>,
     /// Final scalar-independent matrices and tensors at their evaluator offsets.
-    slab: CudaSlice<T::Device>,
+    pub(in crate::elements::nonorthogonalwicks) slab: CudaSlice<T::Device>,
     /// Selected NOCI retains factors for subsequent roots and iterations.
-    cache: Option<DeviceCache<T>>,
+    pub(in crate::elements::nonorthogonalwicks) cache: Option<DeviceCache<T>>,
 }
 
 /// Matrix products common to core, Coulomb, exchange and generalised Fock columns.
@@ -114,23 +103,13 @@ struct DeviceFundamentals<T: NOCIScalar> {
 }
 
 /// Same-spin contributions still needed by the mixed-spin build.
-struct DeviceSameSpinBuild<T: NOCIScalar> {
-    /// Reduced overlap, phase, orbital counts and reference contractions.
-    meta: SameSpinMeta<T>,
+pub(in crate::elements::nonorthogonalwicks) struct DeviceSameSpinBuild<T: NOCIScalar> {
     /// Coefficients of the fourth integral index.
     xc: Vec<CudaSlice<T::Device>>,
     /// Static factors shared with the Fock update.
     factors: Vec<DeviceFockFactors<T>>,
     /// Coulomb matrices retained before subtracting exchange.
     coulomb: Vec<CudaSlice<T::Device>>,
-}
-
-/// Two spin corners of a single reference-pair combination.
-struct DeviceDiffSpinBuild<'a, T: NOCIScalar> {
-    /// Alpha contractions for this corner.
-    aa: &'a DeviceSameSpinBuild<T>,
-    /// Beta contractions for this corner.
-    bb: &'a DeviceSameSpinBuild<T>,
 }
 
 impl<T: NOCIScalar> DeviceColumns<T> {
@@ -158,32 +137,26 @@ impl<T: NOCIScalar> DeviceColumns<T> {
     /// Form `(C_X^\dagger O X_C)^T` directly in the evaluator layout.
     /// # Arguments:
     /// - `self`: Shared partial transformation and BLAS handle.
-    /// - `u`: Active left and right assignments of this spin branch.
+    /// - `factors`: Active left and right assignments of this spin branch.
     /// - `op`: AO operator, `J-K` or the opposite-spin `J`.
     /// - `offset`: Slab address for each left and right assignment.
     /// - `slab`: Final Wick storage.
     /// # Returns
     /// - `()`: Writes the active column matrices in `[z,r]` order.
-    fn contract_columns_device(
+    fn contract_columns(
         &mut self,
-        u: &[DeviceFockFactors<T>],
+        factors: &[DeviceFockFactors<T>],
         op: &CudaSlice<T::Device>,
         offset: impl Fn(usize, usize) -> usize,
         slab: &mut CudaSlice<T::Device>,
     ) {
         let (v, n) = (self.nmo, self.nao);
-        for (i, left) in u.iter().enumerate() {
+        for (i, left) in factors.iter().enumerate() {
             // Reuse the left transformation for every right assignment.
-            self.blas.gemm(
-                (false, false),
-                ((v, n, n), (n, n, n)),
-                (&left.cx_adj, op),
-                (T::one(), T::zero()),
-                (1, [0; 3]),
-                &mut self.partial,
-            );
+            self.blas
+                .product::<T>(&left.cx_adj, op, (v, n, n), &mut self.partial);
 
-            for (j, right) in u.iter().enumerate() {
+            for (j, right) in factors.iter().enumerate() {
                 let at = offset(i, j);
                 self.blas.gemm(
                     (false, true),
@@ -201,22 +174,22 @@ impl<T: NOCIScalar> DeviceColumns<T> {
     /// # Arguments:
     /// - `self`: Workspace for the column products.
     /// - `f`: AO core Hamiltonian or generalised Fock operator.
-    /// - `u`: Active factors of the current spin branch.
+    /// - `factors`: Active factors of the current spin branch.
     /// - `off`: Destination offsets by assignment.
     /// - `slab`: Device Wick storage.
     /// # Returns
     /// - `[T; 2]`: Scalar terms in assignment order.
-    fn construct_f_scalar_device(
+    fn construct_f_scalar(
         &mut self,
         f: &CudaSlice<T::Device>,
-        u: &[DeviceFockFactors<T>],
+        factors: &[DeviceFockFactors<T>],
         off: [[usize; 2]; 2],
         slab: &mut CudaSlice<T::Device>,
     ) -> [T; 2] {
-        self.contract_columns_device(u, f, |i, j| off[i][j], slab);
+        self.contract_columns(factors, f, |i, j| off[i][j], slab);
 
         let mut scalar = [T::zero(); 2];
-        for (i, left) in u.iter().enumerate() {
+        for (i, left) in factors.iter().enumerate() {
             scalar[i] = self.blas.dot(&left.mt, f, f.len(), false);
         }
         scalar
@@ -245,59 +218,13 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         // Products sharing the stream can reuse these two buffers across all pairs.
         Ok(Self {
             columns: DeviceColumns::new(&stream, n, nmo)?,
-            s: Self::upload_matrix(&stream, &real2_as::<T>(s))?,
+            s: upload_matrix(&stream, &real2_as::<T>(s))?,
             work: [stream.alloc_zeros(n * n)?, stream.alloc_zeros(n * n)?],
             stream,
             store_factors: module.load_function("store_factors_device")?,
             write4ijrc: module.load_function("write4ijrc_device")?,
             write_hcol0: module.load_function("write_hcol0_device")?,
         })
-    }
-
-    /// Copy a matrix to the device in row-major order.
-    /// # Arguments:
-    /// - `stream`: Stream of the Wick build.
-    /// - `a`: Host matrix.
-    /// # Returns
-    /// - `CudaSlice`: Row-major device matrix.
-    /// # Errors
-    /// - If the upload fails.
-    fn upload_matrix(
-        stream: &Arc<CudaStream>,
-        a: &Array2<T>,
-    ) -> Result<CudaSlice<T::Device>, DriverError> {
-        upload(
-            stream,
-            a.as_standard_layout()
-                .as_slice()
-                .expect("Standard matrix layout"),
-        )
-    }
-
-    /// Multiply two row-major matrices into a caller-owned buffer.
-    /// # Arguments:
-    /// - `blas`: Handle on the build stream.
-    /// - `a`, `b`: Matrices with shapes `m \times k` and `k \times n`.
-    /// - `shape`: Product dimensions `(m,n,k)`.
-    /// - `out`: Reusable workspace or final destination.
-    /// # Returns
-    /// - `()`: Overwrites the product without conjugating either factor.
-    fn product(
-        blas: &Blas,
-        a: &impl DevicePtr<T::Device>,
-        b: &impl DevicePtr<T::Device>,
-        shape: (usize, usize, usize),
-        out: &mut impl DevicePtrMut<T::Device>,
-    ) {
-        let (_, n, k) = shape;
-        blas.gemm(
-            (false, false),
-            (shape, (k, n, n)),
-            (a, b),
-            (T::one(), T::zero()),
-            (1, [0; 3]),
-            out,
-        );
     }
 
     /// Construct `W` and any exact-zero projectors with the same products as the CPU.
@@ -309,7 +236,7 @@ impl<T: NOCIScalar> DeviceContractions<T> {
     /// - `Vec<CudaSlice>`: Active AO contractions in assignment order.
     /// # Errors
     /// - If uploading orbitals or allocating an AO contraction fails.
-    fn construct_m_device(
+    fn construct_m(
         &self,
         pair: &SpinPair<T>,
         branch: &SpinBranch<T>,
@@ -322,9 +249,9 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         // Scale before upload. The ordinary contraction is a single GEMM, including
         // for complex orbitals where the bra must be conjugated.
         if o != 0 {
-            let scaled = Self::upload_matrix(&self.stream, &branch.scaled)?;
-            let bra = Self::upload_matrix(&self.stream, &adjoint(&pair.l_tilde_c_occ))?;
-            Self::product(blas, &scaled, &bra, (n, n, o), &mut m0);
+            let scaled = upload_matrix(&self.stream, &branch.scaled)?;
+            let bra = upload_matrix(&self.stream, &adjoint(&pair.l_tilde_c_occ))?;
+            blas.product::<T>(&scaled, &bra, (n, n, o), &mut m0);
         }
 
         let Some((ket, bra)) = &branch.projectors else {
@@ -332,13 +259,13 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         };
 
         // Accumulate the ket projector into W and retain the transition projector as M1.
-        let ket_adj = Self::upload_matrix(&self.stream, &adjoint(ket))?;
-        let bra_adj = Self::upload_matrix(&self.stream, &adjoint(bra))?;
-        let ket = Self::upload_matrix(&self.stream, ket)?;
+        let ket_adj = upload_matrix(&self.stream, &adjoint(ket))?;
+        let bra_adj = upload_matrix(&self.stream, &adjoint(bra))?;
+        let ket = upload_matrix(&self.stream, ket)?;
         let mut m1 = self.stream.alloc_zeros(n * n)?;
         let k = branch.m;
 
-        Self::product(blas, &ket, &bra_adj, (n, n, k), &mut m1);
+        blas.product::<T>(&ket, &bra_adj, (n, n, k), &mut m1);
         blas.gemm(
             (false, false),
             ((n, n, k), (k, n, n)),
@@ -363,7 +290,7 @@ impl<T: NOCIScalar> DeviceContractions<T> {
     /// - `()`: Stores the AO and MO contractions.
     /// # Errors
     /// - If a device copy fails.
-    fn construct_xy_device(
+    fn construct_xy(
         &mut self,
         m: &CudaSlice<T::Device>,
         orbitals: (&CudaSlice<T::Device>, &CudaSlice<T::Device>),
@@ -377,8 +304,8 @@ impl<T: NOCIScalar> DeviceContractions<T> {
 
         // Apply both AO overlaps once. The first work buffer then becomes
         // the partial transformation into the contraction row basis.
-        Self::product(blas, &self.s, m, (n, n, n), partial);
-        Self::product(blas, partial, &self.s, (n, n, n), x);
+        blas.product::<T>(&self.s, m, (n, n, n), partial);
+        blas.product::<T>(partial, &self.s, (n, n, n), x);
 
         for (ao, mo) in [(off.xrdm[mi], off.x[mi]), (off.yrdm[mi], off.y[mi])] {
             if ao == off.yrdm[mi] {
@@ -398,9 +325,8 @@ impl<T: NOCIScalar> DeviceContractions<T> {
 
             self.stream
                 .memcpy_dtod(x, &mut slab.slice_mut(ao..ao + n * n))?;
-            Self::product(blas, orbitals.0, x, (v, n, n), partial);
-            Self::product(
-                blas,
+            blas.product::<T>(orbitals.0, x, (v, n, n), partial);
+            blas.product::<T>(
                 partial,
                 orbitals.1,
                 (v, v, n),
@@ -420,7 +346,7 @@ impl<T: NOCIScalar> DeviceContractions<T> {
     /// - `DeviceFundamentals`: Active AO contractions and transformed coefficients.
     /// # Errors
     /// - If a device allocation, transfer or kernel launch fails.
-    fn build_cx_xc_device(
+    fn build_cx_xc(
         &mut self,
         pair: &SpinPair<T>,
         branch: &SpinBranch<T>,
@@ -428,18 +354,18 @@ impl<T: NOCIScalar> DeviceContractions<T> {
     ) -> Result<DeviceFundamentals<T>, DriverError> {
         let (n, v) = (self.columns.nao, self.columns.nmo);
         let nocc = branch.scaled.ncols();
-        let m = self.construct_m_device(pair, branch)?;
+        let m = self.construct_m(pair, branch)?;
 
         // The bra is conjugated once before upload. Multiplying on the left
         // produces the adjoint of the CPU's C_X without an extra transpose.
-        let row = Self::upload_matrix(&self.stream, &adjoint(&pair.rowc))?;
-        let col = Self::upload_matrix(&self.stream, &pair.colc)?;
+        let row = upload_matrix(&self.stream, &adjoint(&pair.rowc))?;
+        let col = upload_matrix(&self.stream, &pair.colc)?;
         let mut xc = Vec::with_capacity(m.len());
         let mut factors = Vec::with_capacity(m.len());
 
         for (mi, density) in m.iter().enumerate() {
             if let Some((off, slab)) = &mut output {
-                self.construct_xy_device(density, (&row, &col), mi, off, slab)?;
+                self.construct_xy(density, (&row, &col), mi, off, slab)?;
             }
 
             // S is Hermitian. Both products select just the orbital columns
@@ -449,10 +375,10 @@ impl<T: NOCIScalar> DeviceContractions<T> {
             let mut cx_adj = self.stream.alloc_zeros(n * v)?;
             let mut right = self.stream.alloc_zeros(n * v)?;
 
-            Self::product(blas, &row, &self.s, (v, n, n), tmp);
-            Self::product(blas, tmp, density, (v, n, n), &mut cx_adj);
-            Self::product(blas, density, &self.s, (n, n, n), tmp);
-            Self::product(blas, tmp, &col, (n, v, n), &mut right);
+            blas.product::<T>(&row, &self.s, (v, n, n), tmp);
+            blas.product::<T>(tmp, density, (v, n, n), &mut cx_adj);
+            blas.product::<T>(density, &self.s, (n, n, n), tmp);
+            blas.product::<T>(tmp, &col, (n, v, n), &mut right);
 
             // The bra virtuals occupy contiguous rows after conjugate transpose.
             // The ket virtuals are strided and are corrected during the tiled store.
@@ -495,34 +421,27 @@ impl<T: NOCIScalar> DeviceContractions<T> {
 }
 
 impl<T: NOCIScalar> DeviceWicksBuild<T> {
-    /// Allocate the build workspace and form every ordered pair.
+    /// Reserve the integral transforms and evaluator storage once for all reference pairs.
     /// # Arguments:
     /// - `ao`: AO integrals.
-    /// - `parents`: Parent orbital frames.
-    /// - `tol`: Zero-overlap tolerance.
-    /// - `layout`: Shared offsets and near-zero branches.
+    /// - `nmo`: Number of molecular orbitals.
     /// - `len`: Number of chemistry scalars in the slab.
-    /// - `rank`: MPI world rank.
-    /// - `keep_factors`: Retain the root-independent factors for selected NOCI.
+    /// - `keep_factors`: Retain root-independent factors for selected NOCI.
     /// # Returns
-    /// - Completed slab, host scalar metadata and retained factors.
+    /// - `Self`: Device integrals and storage for the ordered pairs.
     /// # Errors
-    /// - If allocation, copying or a CUDA launch fails, the caller can build on the CPU.
-    pub(in crate::elements::nonorthogonalwicks) fn build_wicks_pairs_device(
+    /// - If a device allocation, module load or transfer fails.
+    pub(in crate::elements::nonorthogonalwicks) fn new(
         ao: &AoData,
-        parents: &[ParentDeterminant<T>],
-        tol: f64,
-        layout: (&[PairOffset], &[PairBranches]),
+        nmo: usize,
         len: usize,
-        rank: i32,
         keep_factors: bool,
-    ) -> Result<DeviceWicksSlab<T>, DriverError> {
-        let nmo = parents[0].ca.ncols();
+    ) -> Result<Self, DriverError> {
         let eri = DeviceERIs::new(&ao.eri_coul, nmo)?;
         let contractions = DeviceContractions::<T>::new(&eri.device, &ao.s, nmo)?;
         let stream = &contractions.stream;
-        let mut build = Self {
-            h: DeviceContractions::<T>::upload_matrix(stream, &real2_as::<T>(&ao.h))?,
+        Ok(Self {
+            h: upload_matrix(stream, &real2_as::<T>(&ao.h))?,
             // SAFETY: each transform overwrites the complete output before use.
             direct: unsafe { stream.alloc(nmo.pow(4))? },
             exchange: unsafe { stream.alloc(nmo.pow(4))? },
@@ -530,107 +449,7 @@ impl<T: NOCIScalar> DeviceWicksBuild<T> {
             cache: keep_factors.then(HashMap::new),
             contractions,
             eri,
-        };
-
-        // Publish the slab only after all ordered pairs have completed.
-        let mut meta = vec![PairMeta::default(); layout.0.len()];
-        for (i, bra) in parents.iter().enumerate() {
-            for (j, ket) in parents.iter().enumerate() {
-                println!(
-                    "Building intermediates for reference pair: {}, {} on world rank {}",
-                    i, j, rank
-                );
-                build.build_wicks_pair_into_device(
-                    layout,
-                    i * parents.len() + j,
-                    &ao.s,
-                    (ket, bra),
-                    tol,
-                    &mut meta,
-                )?;
-            }
-        }
-        Ok((build.slab, meta, build.cache.unwrap_or_default()))
-    }
-
-    /// Build each spin branch once and then every different-spin combination.
-    /// # Arguments:
-    /// - `self`: Build workspace and output slab.
-    /// - `layout`: Shared offsets and near-zero branches.
-    /// - `idx`: Ordered reference pair.
-    /// - `s`: AO overlap.
-    /// - `parents`: Ket and bra parents.
-    /// - `tol`: Zero-overlap tolerance.
-    /// - `meta`: Scalar fields of each branch.
-    /// # Returns
-    /// - `()`: Writes the matrices, tensors and scalar fields of this pair.
-    /// # Errors
-    /// - If a device operation fails.
-    fn build_wicks_pair_into_device(
-        &mut self,
-        layout: (&[PairOffset], &[PairBranches]),
-        idx: usize,
-        s: &Array2<f64>,
-        parents: (&ParentDeterminant<T>, &ParentDeterminant<T>),
-        tol: f64,
-        meta: &mut [PairMeta<T>],
-    ) -> Result<(), DriverError> {
-        let off = layout.0;
-        let branches = layout.1[idx];
-
-        // The paired orbitals are independent of the near-zero corner.
-        let alpha = SpinPair::new(s, parents.0, parents.1, Spin::Alpha, tol);
-        let beta = SpinPair::new(s, parents.0, parents.1, Spin::Beta, tol);
-        let mut aa = Vec::with_capacity(branches.na);
-        let mut bb = Vec::with_capacity(branches.nb);
-
-        for ia in 0..branches.na {
-            let at = &off[branches.index(idx, ia, 0)].aa;
-            aa.push(DeviceSameSpinBuild::write_same_spin_device(
-                self,
-                &alpha,
-                alpha.branch(ia),
-                at,
-            )?);
-        }
-        for ib in 0..branches.nb {
-            let at = &off[branches.index(idx, 0, ib)].bb;
-            bb.push(DeviceSameSpinBuild::write_same_spin_device(
-                self,
-                &beta,
-                beta.branch(ib),
-                at,
-            )?);
-        }
-
-        // Mixed-spin columns depend on both corners and cannot be shared.
-        for (ia, a) in aa.iter().enumerate() {
-            for (ib, b) in bb.iter().enumerate() {
-                let k = branches.index(idx, ia, ib);
-                let ab = DeviceDiffSpinBuild { aa: a, bb: b }
-                    .write_diff_spin_device(self, &off[k].ab)?;
-
-                self.write_hcol0_device(&off[k])?;
-                meta[k] = PairMeta {
-                    aa: a.meta.clone(),
-                    bb: b.meta.clone(),
-                    ab,
-                };
-            }
-        }
-
-        // Release the Coulomb and integral work arrays, retaining only the
-        // factors used by subsequent root-specific Fock contractions.
-        if let Some(cache) = &mut self.cache {
-            for (ia, a) in aa.into_iter().enumerate() {
-                cache.insert(off[branches.index(idx, ia, 0)].aa.ff[0][0], a.factors);
-            }
-            for (ib, b) in bb.into_iter().enumerate() {
-                cache.insert(off[branches.index(idx, 0, ib)].bb.ff[0][0], b.factors);
-            }
-        }
-
-        Ok(())
+        })
     }
 
     /// Antisymmetrise and permute `\mathcal J` in one tiled kernel.
@@ -641,7 +460,7 @@ impl<T: NOCIScalar> DeviceWicksBuild<T> {
     /// - `()`: Writes `D_{rcij}-K_{ricj}` in `[i,j,r,c]` order.
     /// # Errors
     /// - If the kernel launch fails.
-    fn write4ijrc_device(
+    fn write4ijrc(
         &mut self,
         offset: usize,
     ) -> Result<(), DriverError> {
@@ -671,6 +490,147 @@ impl<T: NOCIScalar> DeviceWicksBuild<T> {
         }
         Ok(())
     }
+}
+
+impl<T: NOCIScalar> WicksBuild<T> for DeviceWicksBuild<T> {
+    type Spin = DeviceSameSpinBuild<T>;
+    type Error = DriverError;
+
+    /// Form and store all same-spin intermediates for a branch.
+    /// # Arguments:
+    /// - `self`: AO integrals, scratch and destination.
+    /// - `pair`: Shared Löwdin pairing.
+    /// - `branch`: Weights and reduced overlap of this corner.
+    /// - `off`: Same-spin offsets.
+    /// # Returns
+    /// - Scalar metadata and the factors reused by the mixed-spin build.
+    /// # Errors
+    /// - If a device operation fails.
+    fn write_same_spin(
+        &mut self,
+        pair: &SpinPair<T>,
+        branch: &SpinBranch<T>,
+        off: &SameSpinOffset,
+    ) -> Result<(SameSpinMeta<T>, Self::Spin), DriverError> {
+        let DeviceFundamentals {
+            m: densities,
+            xc,
+            factors,
+        } = self
+            .contractions
+            .build_cx_xc(pair, branch, Some((off, &mut self.slab)))?;
+        let c = &mut self.contractions.columns;
+        let f0h = c.construct_f_scalar(&self.h, &factors, off.fh, &mut self.slab);
+
+        // Keep J for the opposite spin. Only the same-spin operator contains exchange.
+        let m = branch.m;
+        let mut coulomb = Vec::with_capacity(factors.len());
+        let mut v0 = [T::zero(); 3];
+        for (k, density) in densities.iter().enumerate() {
+            let j = self.eri.build_j_coulomb_device(density)?;
+            let mut jk = self.eri.build_k_exchange_device(density)?;
+            c.blas.scal(-T::one(), &mut jk, c.nao * c.nao);
+            c.blas.axpy(T::one(), &j, &mut jk, c.nao * c.nao);
+            coulomb.push(j);
+
+            // Interchanging the two pairs leaves the scalar unchanged.
+            for (i, left) in factors.iter().enumerate() {
+                if i >= k && i + k <= m {
+                    v0[i + k] = c.blas.dot(&left.mt, &jk, jk.len(), false);
+                }
+            }
+
+            c.contract_columns(&factors, &jk, |i, j| off.v[i][j][k], &mut self.slab);
+        }
+
+        // Transform exactly the rank-four tensors allocated in the common layout.
+        for (at, (i, j, k, l)) in off.j_blocks() {
+            // `C_X^\dagger` and `X_C^T` already contain exactly the conjugations
+            // required by the direct term and the exchanged second and third indices.
+            self.eri.eri_ao2mo_hermitian_into_device(
+                [
+                    &factors[i].cx_adj,
+                    &factors[j].xc_t,
+                    &factors[k].cx_adj,
+                    &xc[l],
+                ],
+                &mut self.direct,
+            )?;
+            self.eri.eri_ao2mo_hermitian_into_device(
+                [
+                    &factors[i].cx_adj,
+                    &factors[k].cx_adj,
+                    &factors[j].xc_t,
+                    &xc[l],
+                ],
+                &mut self.exchange,
+            )?;
+
+            self.write4ijrc(at)?;
+        }
+
+        let meta = SameSpinMeta::new(pair, branch, f0h, v0);
+        Ok((
+            meta,
+            DeviceSameSpinBuild {
+                xc,
+                factors,
+                coulomb,
+            },
+        ))
+    }
+
+    /// Form the different-spin scalar, one-column and two-column terms.
+    /// # Arguments:
+    /// - `self`: Device integrals and storage.
+    /// - `aa`, `bb`: Same-spin factors and Coulomb contractions of this combination.
+    /// - `off`: Mixed-spin offsets.
+    /// # Returns
+    /// - `DiffSpinMeta`: Reference contributions of both spin orders.
+    /// # Errors
+    /// - If a device operation fails.
+    fn write_diff_spin(
+        &mut self,
+        aa: &DeviceSameSpinBuild<T>,
+        bb: &DeviceSameSpinBuild<T>,
+        off: &DiffSpinOffset,
+    ) -> Result<DiffSpinMeta<T>, DriverError> {
+        let c = &mut self.contractions.columns;
+        let (a, b) = (&aa.factors, &bb.factors);
+
+        // Unconjugated traces of each spin density with the other Coulomb matrix.
+        let mut vab0 = [[T::zero(); 2]; 2];
+        let mut vba0 = [[T::zero(); 2]; 2];
+        for (i, ai) in a.iter().enumerate() {
+            for (j, bj) in b.iter().enumerate() {
+                vab0[i][j] = c.blas.dot(&bj.mt, &aa.coulomb[i], bj.mt.len(), false);
+                vba0[j][i] = c.blas.dot(&ai.mt, &bb.coulomb[j], ai.mt.len(), false);
+            }
+        }
+
+        // The active assignment counts of the two spins are independent.
+        for (j, op) in bb.coulomb.iter().enumerate() {
+            c.contract_columns(a, op, |i, k| off.vab[i][j][k], &mut self.slab);
+        }
+        for (i, op) in aa.coulomb.iter().enumerate() {
+            c.contract_columns(b, op, |j, k| off.vba[j][i][k], &mut self.slab);
+        }
+
+        // Different spins have no exchange. The last GEMM therefore writes the
+        // final [r,c,i,j] layout directly into the reachable two-column slots.
+        for (at, (i, k, j, l)) in off.iiab_blocks() {
+            self.eri.eri_ao2mo_hermitian_into_device(
+                [&a[i].cx_adj, &a[k].xc_t, &b[j].cx_adj, &bb.xc[l]],
+                &mut self.slab.slice_mut(at..at + c.nmo.pow(4)),
+            )?;
+        }
+
+        Ok(DiffSpinMeta {
+            nmo: c.nmo,
+            vab0,
+            vba0,
+        })
+    }
 
     /// Combine the three one-column contributions for pairs with `m_\alpha=m_\beta=0`.
     /// # Arguments:
@@ -680,14 +640,10 @@ impl<T: NOCIScalar> DeviceWicksBuild<T> {
     /// - `()`: Writes both combined columns when allocated.
     /// # Errors
     /// - If the kernel launch fails.
-    fn write_hcol0_device(
+    fn write_hcol0(
         &mut self,
         off: &PairOffset,
     ) -> Result<(), DriverError> {
-        if off.aa.hcol0 == usize::MAX {
-            return Ok(());
-        }
-
         // Both spin results are adjacent by construction in assign_offsets.
         let len = self.contractions.columns.nmo.pow(2) as u32;
         let ha = off.aa.fh[0][0] as u64;
@@ -718,157 +674,22 @@ impl<T: NOCIScalar> DeviceWicksBuild<T> {
         }
         Ok(())
     }
-}
 
-impl<T: NOCIScalar> DeviceSameSpinBuild<T> {
-    /// Form and store all same-spin intermediates for a branch.
+    /// Retain root-independent factors after the mixed-spin contractions.
     /// # Arguments:
-    /// - `build`: AO integrals, scratch and destination.
-    /// - `pair`: Shared Löwdin pairing.
-    /// - `branch`: Weights and reduced overlap of this corner.
-    /// - `off`: Same-spin offsets.
+    /// - `self`: Optional device cache.
+    /// - `at`: First Fock column of this branch.
+    /// - `spin`: Completed spin contractions.
     /// # Returns
-    /// - `Self`: Scalars and the terms reused by the mixed-spin build.
-    /// # Errors
-    /// - If a device operation fails.
-    fn write_same_spin_device(
-        build: &mut DeviceWicksBuild<T>,
-        pair: &SpinPair<T>,
-        branch: SpinBranch<T>,
-        off: &SameSpinOffset,
-    ) -> Result<Self, DriverError> {
-        let DeviceFundamentals {
-            m: densities,
-            xc,
-            factors: u,
-        } = build
-            .contractions
-            .build_cx_xc_device(pair, &branch, Some((off, &mut build.slab)))?;
-        let c = &mut build.contractions.columns;
-        let f0h = c.construct_f_scalar_device(&build.h, &u, off.fh, &mut build.slab);
-
-        // Keep J for the opposite spin. Only the same-spin operator contains exchange.
-        let m = branch.m;
-        let mut coulomb = Vec::with_capacity(u.len());
-        let mut v0 = [T::zero(); 3];
-        for (k, density) in densities.iter().enumerate() {
-            let j = build.eri.build_j_coulomb_device(density)?;
-            let mut jk = build.eri.build_k_exchange_device(density)?;
-            c.blas.scal(-T::one(), &mut jk, c.nao * c.nao);
-            c.blas.axpy(T::one(), &j, &mut jk, c.nao * c.nao);
-            coulomb.push(j);
-
-            // Interchanging the two pairs leaves the scalar unchanged.
-            for (i, left) in u.iter().enumerate() {
-                if i >= k && i + k <= m {
-                    v0[i + k] = c.blas.dot(&left.mt, &jk, jk.len(), false);
-                }
-            }
-
-            c.contract_columns_device(&u, &jk, |i, j| off.v[i][j][k], &mut build.slab);
+    /// - `()`: Stores only the factors used again.
+    fn cache_factors(
+        &mut self,
+        at: usize,
+        spin: Self::Spin,
+    ) {
+        if let Some(cache) = &mut self.cache {
+            cache.insert(at, spin.factors);
         }
-
-        let meta = SameSpinMeta {
-            tilde_s_prod: branch.tilde_s_prod,
-            phase: pair.phase,
-            m,
-            nmo: c.nmo,
-            nocc: branch.scaled.ncols(),
-            f0h,
-            f0f: [T::zero(); 2],
-            v0,
-        };
-
-        // Only symmetry-unique distributions with enough exact zeros own a slot.
-        for (slot, &(i, j, k, l)) in SAMESPINJBRANCHES.iter().enumerate() {
-            if off.j[slot] == usize::MAX {
-                continue;
-            }
-
-            // `C_X^\dagger` and `X_C^T` already contain exactly the conjugations
-            // required by the direct term and the exchanged second and third indices.
-            build.eri.eri_ao2mo_hermitian_into_device(
-                [&u[i].cx_adj, &u[j].xc_t, &u[k].cx_adj, &xc[l]],
-                &mut build.direct,
-            )?;
-            build.eri.eri_ao2mo_hermitian_into_device(
-                [&u[i].cx_adj, &u[k].cx_adj, &u[j].xc_t, &xc[l]],
-                &mut build.exchange,
-            )?;
-
-            build.write4ijrc_device(off.j[slot])?;
-        }
-
-        Ok(Self {
-            meta,
-            xc,
-            factors: u,
-            coulomb,
-        })
-    }
-}
-
-impl<T: NOCIScalar> DeviceDiffSpinBuild<'_, T> {
-    /// Form the different-spin scalar, one-column and two-column terms.
-    /// # Arguments:
-    /// - `self`: Same-spin contractions of this combination.
-    /// - `build`: Device integrals and storage.
-    /// - `off`: Mixed-spin offsets.
-    /// # Returns
-    /// - `DiffSpinMeta`: Reference contributions of both spin orders.
-    /// # Errors
-    /// - If a device operation fails.
-    fn write_diff_spin_device(
-        &self,
-        build: &mut DeviceWicksBuild<T>,
-        off: &DiffSpinOffset,
-    ) -> Result<DiffSpinMeta<T>, DriverError> {
-        let c = &mut build.contractions.columns;
-        let (a, b) = (&self.aa.factors, &self.bb.factors);
-
-        // Unconjugated traces of each spin density with the other Coulomb matrix.
-        let mut vab0 = [[T::zero(); 2]; 2];
-        let mut vba0 = [[T::zero(); 2]; 2];
-        for (i, ai) in a.iter().enumerate() {
-            for (j, bj) in b.iter().enumerate() {
-                vab0[i][j] = c.blas.dot(&bj.mt, &self.aa.coulomb[i], bj.mt.len(), false);
-                vba0[j][i] = c.blas.dot(&ai.mt, &self.bb.coulomb[j], ai.mt.len(), false);
-            }
-        }
-
-        // The active assignment counts of the two spins are independent.
-        for (j, op) in self.bb.coulomb.iter().enumerate() {
-            c.contract_columns_device(a, op, |i, k| off.vab[i][j][k], &mut build.slab);
-        }
-        for (i, op) in self.aa.coulomb.iter().enumerate() {
-            c.contract_columns_device(b, op, |j, k| off.vba[j][i][k], &mut build.slab);
-        }
-
-        // Different spins have no exchange. The last GEMM therefore writes the
-        // final [r,c,i,j] layout directly into the reachable two-column slots.
-        for (i, ai) in a.iter().enumerate() {
-            for (k, ak) in a.iter().enumerate() {
-                for (j, bj) in b.iter().enumerate() {
-                    for (l, bl) in self.bb.xc.iter().enumerate() {
-                        let at = off.iiab[i][k][j][l];
-                        if at == usize::MAX {
-                            continue;
-                        }
-
-                        build.eri.eri_ao2mo_hermitian_into_device(
-                            [&ai.cx_adj, &ak.xc_t, &bj.cx_adj, bl],
-                            &mut build.slab.slice_mut(at..at + c.nmo.pow(4)),
-                        )?;
-                    }
-                }
-            }
-        }
-
-        Ok(DiffSpinMeta {
-            nmo: c.nmo,
-            vab0,
-            vba0,
-        })
     }
 }
 
@@ -905,8 +726,8 @@ pub(in crate::elements::nonorthogonalwicks) fn update_wicks_fock_device<T: NOCIS
         let gpu = Device::new()?;
         let stream = &gpu.stream;
         let mut columns = DeviceColumns::<T>::new(stream, s.nrows(), nmo)?;
-        let fa = DeviceContractions::<T>::upload_matrix(stream, fa)?;
-        let fb = DeviceContractions::<T>::upload_matrix(stream, fb)?;
+        let fa = upload_matrix(stream, fa)?;
+        let fb = upload_matrix(stream, fb)?;
 
         // A rank with resident factors needs neither the AO overlap nor the build
         // kernels. A peer that inherited the host slab initialises these once.
@@ -922,19 +743,16 @@ pub(in crate::elements::nonorthogonalwicks) fn update_wicks_fock_device<T: NOCIS
                     peer = Some(DeviceContractions::<T>::new(&gpu, s, nmo)?);
                 }
                 let c = peer.as_mut().expect("Initialised the peer workspace");
-                Ok::<_, DriverError>(c.build_cx_xc_device(pair, branch, None)?.factors)
+                Ok::<_, DriverError>(c.build_cx_xc(pair, branch, None)?.factors)
             },
             |alpha, u, off, target| {
                 let op = if alpha { &fa } else { &fb };
-                let f0 = columns.construct_f_scalar_device(op, u, off.ff, &mut device.slab);
+                let f0 = columns.construct_f_scalar(op, u, off.ff, &mut device.slab);
 
                 // The four consecutive columns belong to this rank's root.
                 // Copy them into the private view, leaving the MPI window immutable.
                 let at = off.ff[0][0];
-                let values = stream.clone_dtoh(&device.slab.slice(at..at + target.len()))?;
-                for (x, value) in target.iter_mut().zip(values) {
-                    *x = T::from_device(value);
-                }
+                download_into(&device.slab, at, target)?;
                 Ok(f0)
             },
         )?;
