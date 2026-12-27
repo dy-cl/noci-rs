@@ -2,11 +2,10 @@
 //! Construction of Löwdin-paired nonorthogonal Wick intermediates.
 
 // Standard library imports.
-use std::collections::HashMap;
 use std::convert::Infallible;
 
 // External crate imports.
-use ndarray::{Array2, Array4, ArrayViewMut4, Axis, s};
+use ndarray::{Array2, Array4, ArrayViewMut2, ArrayViewMut4, Axis, linalg::general_mat_mul, s};
 use rayon::prelude::*;
 
 // Crate-root imports.
@@ -16,30 +15,15 @@ use crate::{AoData, NOCIScalar};
 
 // Parent/sibling imports.
 use super::super::WicksShared;
-use super::super::build::WicksBuild;
+use super::super::build::{SameSpinBuild, WicksBuild};
 use super::super::pairing::{SpinBranch, SpinPair};
-use super::super::shared::update_fock_branches;
+use super::super::shared::{BranchFactors, update_fock_branches};
 use super::super::types::{DiffSpinMeta, DiffSpinOffset, PairOffset, SameSpinMeta, SameSpinOffset};
-
-/// Root-independent contractions for one active assignment `m_i`.
-pub(in crate::elements::nonorthogonalwicks) struct FockFactors<T: NOCIScalar> {
-    /// Fundamental contraction `M^{(m_i)}` in the AO basis.
-    m: Array2<T>,
-    /// Left coefficients `C_X` before the bra conjugation in the integral transform.
-    cx: Array2<T>,
-    /// Right coefficients `X_C` in contraction-column order.
-    xc: Array2<T>,
-}
-
-/// Root-independent factors indexed by the first Fock column of a branch.
-type Cache<T> = HashMap<usize, Vec<FockFactors<T>>>;
 
 /// AO operators and the host slab shared by all ordered reference pairs.
 pub(in crate::elements::nonorthogonalwicks) struct CpuWicksBuild<'a, T: NOCIScalar> {
-    /// Number of orbitals in each contraction basis.
-    nmo: usize,
-    /// Overlap in the chemistry scalar type.
-    s: Array2<T>,
+    /// Orbital transformations and their reusable workspace.
+    contractions: CpuContractions<T>,
     /// Core Hamiltonian in the chemistry scalar type.
     h: Array2<T>,
     /// AO two-electron integrals.
@@ -53,26 +37,158 @@ pub(in crate::elements::nonorthogonalwicks) struct CpuWicksBuild<'a, T: NOCIScal
     /// Destination matrices and tensors in evaluator order.
     slab: &'a mut [T],
     /// Factors retained for subsequent selected NOCI roots.
-    cache: Option<&'a mut Cache<T>>,
+    cache: Option<&'a mut BranchFactors<CpuFockFactors<T>>>,
 }
 
-/// Same-spin contributions still needed by the mixed-spin build.
-pub(in crate::elements::nonorthogonalwicks) struct SameSpinBuild<T: NOCIScalar> {
-    /// Static factors shared with the Fock update.
-    factors: Vec<FockFactors<T>>,
-    /// Coulomb matrices retained before subtracting exchange.
-    coulomb: Vec<Array2<T>>,
+/// Matrix products common to core, Coulomb, exchange and generalised Fock columns.
+struct CpuColumns<T: NOCIScalar> {
+    /// Partial transformation `C_X^\dagger O` shared by both right assignments.
+    partial: Array2<T>,
 }
 
-impl<T: NOCIScalar> FockFactors<T> {
+/// Workspace for the initial spin contractions or a rank inheriting a host slab.
+struct CpuContractions<T: NOCIScalar> {
+    /// AO overlap matrix in the chemistry scalar type.
+    s: Array2<T>,
+    /// AO products for `X` and `Y`, reused for the coefficient transformations.
+    work: [Array2<T>; 2],
+    /// Column products shared by all operators and branches.
+    columns: CpuColumns<T>,
+}
+
+/// Root-independent contractions for one active assignment `m_i`.
+pub(in crate::elements::nonorthogonalwicks) struct CpuFockFactors<T: NOCIScalar> {
+    /// Fundamental contraction `M^{(m_i)}` in the AO basis.
+    m: Array2<T>,
+    /// Left coefficients `C_X` before the bra conjugation in the integral transform.
+    cx: Array2<T>,
+    /// Right coefficients `X_C` in contraction-column order.
+    xc: Array2<T>,
+}
+
+impl<T: NOCIScalar> CpuColumns<T> {
+    /// Reserve one partial transformation for every operator and branch.
+    /// # Arguments:
+    /// - `nao`, `nmo`: AO and MO dimensions.
+    /// # Returns
+    /// - `Self`: Column workspace.
+    fn new(
+        nao: usize,
+        nmo: usize,
+    ) -> Self {
+        Self {
+            partial: Array2::zeros((nmo, nao)),
+        }
+    }
+
+    /// Store `(C_X^\dagger O X_C)^T` in contiguous replacement-column order.
+    /// The last product writes directly to the slab with plain transposes on both factors.
+    /// # Arguments:
+    /// - `self`: Partial transformation.
+    /// - `slab`: Host Wick storage.
+    /// - `off`: Offset of the first matrix entry in units of `T`.
+    /// - `xc`: Right coefficients of this assignment.
+    /// # Returns
+    /// - `()`: Writes the matrix in `[z,r]` order.
+    fn write2t(
+        &self,
+        slab: &mut [T],
+        off: usize,
+        xc: &Array2<T>,
+    ) {
+        let v = self.partial.nrows();
+        let mut dst = ArrayViewMut2::from_shape((v, v), &mut slab[off..off + v * v])
+            .expect("One complete replacement matrix");
+        general_mat_mul(T::one(), &xc.t(), &self.partial.t(), T::zero(), &mut dst);
+    }
+
+    /// Form `(C_X^\dagger O X_C)^T` directly in the evaluator layout.
+    /// # Arguments:
+    /// - `self`: Shared partial transformation.
+    /// - `factors`: Active left and right assignments of this spin branch.
+    /// - `op`: AO operator, `J-K` or the opposite-spin `J`.
+    /// - `offset`: Slab address for each left and right assignment.
+    /// - `slab`: Final Wick storage.
+    /// # Returns
+    /// - `()`: Writes the active column matrices in `[z,r]` order.
+    fn contract_columns(
+        &mut self,
+        factors: &[CpuFockFactors<T>],
+        op: &Array2<T>,
+        offset: impl Fn(usize, usize) -> usize,
+        slab: &mut [T],
+    ) {
+        for (i, left) in factors.iter().enumerate() {
+            // Reuse the left transformation for every right assignment.
+            general_mat_mul(
+                T::one(),
+                &adjoint(&left.cx),
+                op,
+                T::zero(),
+                &mut self.partial,
+            );
+
+            for (j, right) in factors.iter().enumerate() {
+                self.write2t(slab, offset(i, j), &right.xc);
+            }
+        }
+    }
+
+    /// Form the traces `\operatorname{Tr}(M O)` and one-column contractions of `O`.
+    /// # Arguments:
+    /// - `self`: Workspace for the column products.
+    /// - `f`: AO core Hamiltonian or generalised Fock operator.
+    /// - `factors`: Active factors of the current spin branch.
+    /// - `off`: Destination offsets by assignment.
+    /// - `slab`: Host Wick storage.
+    /// # Returns
+    /// - `[T; 2]`: Scalar terms in assignment order.
+    fn construct_f_scalar(
+        &mut self,
+        f: &Array2<T>,
+        factors: &[CpuFockFactors<T>],
+        off: [[usize; 2]; 2],
+        slab: &mut [T],
+    ) -> [T; 2] {
+        self.contract_columns(factors, f, |i, j| off[i][j], slab);
+
+        let mut scalar = [T::zero(); 2];
+        for (i, left) in factors.iter().enumerate() {
+            scalar[i] = T::einsum_ba_ab(&left.m, f);
+        }
+        scalar
+    }
+}
+
+impl<T: NOCIScalar> CpuContractions<T> {
+    /// Convert the AO overlap once and reserve the products shared by all branches.
+    /// # Arguments:
+    /// - `s`: AO overlap.
+    /// - `nmo`: Number of molecular orbitals.
+    /// # Returns
+    /// - `Self`: Contractions in the chemistry scalar.
+    fn new(
+        s: &Array2<f64>,
+        nmo: usize,
+    ) -> Self {
+        let n = s.nrows();
+        Self {
+            columns: CpuColumns::new(n, nmo),
+            s: real2_as(s),
+            work: [Array2::zeros((n, n)), Array2::zeros((n, n))],
+        }
+    }
+
     /// Construct `W = C_w \operatorname{diag}(w) C_x^\dagger` and add the exact-zero
     /// projectors to obtain `M^{(0)}=W+{}^{ww}P+{}^{xw}P` and `M^{(1)}={} ^{xw}P`.
     /// # Arguments:
+    /// - `self`: AO product buffer for the zero-overlap projector.
     /// - `pair`: Paired occupied orbitals.
     /// - `branch`: Weights and zero count of this corner.
     /// # Returns
     /// - `Vec<Array2<T>>`: Only `M^{(0)}` when there are no exact zeros, otherwise both matrices.
     fn construct_m(
+        &mut self,
         pair: &SpinPair<T>,
         branch: &SpinBranch<T>,
     ) -> Vec<Array2<T>> {
@@ -84,87 +200,112 @@ impl<T: NOCIScalar> FockFactors<T> {
         // Both projectors contribute to `M^{(0)}`. Only the transition density
         // contributes to `M^{(1)}`.
         let m1 = ket.dot(&adjoint(bra));
-        m0 += &ket.dot(&adjoint(ket));
+        let projector = &mut self.work[0];
+        general_mat_mul(T::one(), ket, &adjoint(ket), T::zero(), projector);
+        m0 += &*projector;
         m0 += &m1;
         vec![m0, m1]
+    }
+
+    /// Construct the MO fundamental contractions `X^{(m_i)}` and `Y^{(m_i)}` from the AO
+    /// fundamental contraction `M^{(m_i)}`.
+    /// The AO fundamental contractions are:
+    /// `X_{\mathrm{AO}}^{(m_i)} = \mathbf S M^{(m_i)}\mathbf S,`
+    /// `Y_{\mathrm{AO}}^{(0)} = X_{\mathrm{AO}}^{(0)} - \mathbf S,`
+    /// `Y_{\mathrm{AO}}^{(1)} = X_{\mathrm{AO}}^{(1)}.`
+    /// These are transformed into the orbital spaces required by the contraction determinant as:
+    /// `X^{(m_i)} = \mathbf C_{\mathrm{row}}^\dagger X_{\mathrm{AO}}^{(m_i)}\mathbf C_{\mathrm{col}},`
+    /// `Y^{(m_i)} = \mathbf C_{\mathrm{row}}^\dagger Y_{\mathrm{AO}}^{(m_i)}\mathbf C_{\mathrm{col}}.`
+    /// The row orbitals are drawn from the x-reference virtual orbitals and w-reference occupied
+    /// orbitals, while the column orbitals are drawn from the x-reference occupied orbitals and
+    /// w-reference virtual orbitals. The stored matrices therefore contain the `{}^{xx}X`,
+    /// `{}^{xx}Y`, `{}^{xw}Y`, `{}^{wx}X` and `{}^{ww}X` contractions required by
+    /// the overlap contraction determinant.
+    /// # Arguments:
+    /// - `self`: Reusable AO product buffers.
+    /// - `m`: AO fundamental contraction.
+    /// - `orbitals`: Adjoint row and ordinary column coefficients.
+    /// - `mi`: Zero-overlap assignment.
+    /// - `off`: Contraction offsets.
+    /// - `slab`: Final host storage.
+    /// # Returns
+    /// - `()`: Stores the AO and MO contractions.
+    fn construct_xy(
+        &mut self,
+        m: &Array2<T>,
+        orbitals: (&Array2<T>, &Array2<T>),
+        mi: usize,
+        off: &SameSpinOffset,
+        slab: &mut [T],
+    ) {
+        let [partial, x] = &mut self.work;
+        let v = self.columns.partial.nrows();
+        general_mat_mul(T::one(), &self.s, m, T::zero(), partial);
+        general_mat_mul(T::one(), partial, &self.s, T::zero(), x);
+
+        for (ao, mo) in [(off.xrdm[mi], off.x[mi]), (off.yrdm[mi], off.y[mi])] {
+            if ao == off.yrdm[mi] {
+                if mi == 1 {
+                    // X and Y coincide in both bases for the projector.
+                    slab.copy_within(off.x[mi]..off.x[mi] + v * v, mo);
+                    write2(slab, ao, x);
+                    break;
+                }
+                x.scaled_add(-T::one(), &self.s);
+            }
+
+            write2(slab, ao, x);
+            let partial = &mut self.columns.partial;
+            general_mat_mul(T::one(), orbitals.0, x, T::zero(), partial);
+            let mut dst = ArrayViewMut2::from_shape((v, v), &mut slab[mo..mo + v * v])
+                .expect("One complete orbital contraction");
+            general_mat_mul(T::one(), partial, orbitals.1, T::zero(), &mut dst);
+        }
     }
 
     /// Form `C_X=M^\dagger S C_{\text{row}}` and `X_C=M S C_{\text{col}}`.
     /// Only virtual columns receive the subtraction for `Y^{(0)}`.
     /// # Arguments:
-    /// - `s`: AO overlap in the working scalar type.
-    /// - `pair`: Paired orbitals and contraction row and column bases.
-    /// - `branch`: One corner of the near-zero expansion.
+    /// - `self`: AO overlap and reusable products.
+    /// - `pair`: Orbitals of the ordered spin pair.
+    /// - `nocc`: Number of occupied orbitals.
+    /// - `densities`: AO contractions for the active assignments.
+    /// - `output`: Final contraction offsets and slab, absent on a peer's first Fock update.
     /// # Returns
-    /// - `Vec<Self>`: Factors in assignment order.
+    /// - `Vec<CpuFockFactors<T>>`: Factors in assignment order.
     fn build_cx_xc(
-        s: &Array2<T>,
+        &mut self,
         pair: &SpinPair<T>,
-        branch: &SpinBranch<T>,
-    ) -> Vec<Self> {
-        let nocc = branch.scaled.ncols();
+        nocc: usize,
+        densities: Vec<Array2<T>>,
+        output: Option<(&SameSpinOffset, &mut [T])>,
+    ) -> Vec<CpuFockFactors<T>> {
         let nvirt = pair.rowc.ncols() - nocc;
+        let mut output = output.map(|(off, slab)| (off, slab, adjoint(&pair.rowc)));
+        let mut factors = Vec::with_capacity(densities.len());
 
-        Self::construct_m(pair, branch)
-            .into_iter()
-            .enumerate()
-            .map(|(mi, m)| {
-                // The row and column bases already select the required half of each parent.
-                let mut cx = adjoint(&m).dot(s).dot(&pair.rowc);
-                let mut xc = m.dot(s).dot(&pair.colc);
-
-                if mi == 0 {
-                    cx.slice_mut(s![.., ..nvirt])
-                        .scaled_add(-T::one(), &pair.rowc.slice(s![.., ..nvirt]));
-                    xc.slice_mut(s![.., nocc..])
-                        .scaled_add(-T::one(), &pair.colc.slice(s![.., nocc..]));
-                }
-
-                Self { m, cx, xc }
-            })
-            .collect()
-    }
-
-    /// Contract `C_X^\dagger O X_C` for all active left and right assignments.
-    /// # Arguments:
-    /// - `factors`: Factors of a single spin corner.
-    /// - `op`: One-body operator, `J-K` or the opposite-spin `J`.
-    /// - `store`: Destination indexed by the left and right assignments.
-    /// # Returns
-    /// - `()`: Writes each active column matrix once.
-    fn contract_columns(
-        factors: &[Self],
-        op: &Array2<T>,
-        mut store: impl FnMut(usize, usize, Array2<T>),
-    ) {
-        for (i, left) in factors.iter().enumerate() {
-            // The partial transformation is independent of the right assignment.
-            let partial = adjoint(&left.cx).dot(op);
-            for (j, right) in factors.iter().enumerate() {
-                store(i, j, partial.dot(&right.xc));
+        for (mi, m) in densities.into_iter().enumerate() {
+            if let Some((off, slab, row)) = &mut output {
+                self.construct_xy(&m, (row, &pair.colc), mi, off, slab);
             }
-        }
-    }
 
-    /// Form the traces `\operatorname{Tr}(M O)` and one-column contractions of `O`.
-    /// # Arguments:
-    /// - `factors`: Factors for the active assignments.
-    /// - `op`: AO core Hamiltonian or generalised Fock matrix.
-    /// - `store`: Destination of each active column matrix.
-    /// # Returns
-    /// - `[T; 2]`: Scalar terms in assignment order, zero for an absent projector.
-    fn construct_f_scalar(
-        factors: &[Self],
-        op: &Array2<T>,
-        store: impl FnMut(usize, usize, Array2<T>),
-    ) -> [T; 2] {
-        let mut scalar = [T::zero(); 2];
-        for (i, u) in factors.iter().enumerate() {
-            scalar[i] = T::einsum_ba_ab(&u.m, op);
+            let tmp = &mut self.work[0];
+            general_mat_mul(T::one(), &adjoint(&m), &self.s, T::zero(), tmp);
+            let mut cx = tmp.dot(&pair.rowc);
+            general_mat_mul(T::one(), &m, &self.s, T::zero(), tmp);
+            let mut xc = tmp.dot(&pair.colc);
+
+            if mi == 0 && nvirt != 0 {
+                cx.slice_mut(s![.., ..nvirt])
+                    .scaled_add(-T::one(), &pair.rowc.slice(s![.., ..nvirt]));
+                xc.slice_mut(s![.., nocc..])
+                    .scaled_add(-T::one(), &pair.colc.slice(s![.., nocc..]));
+            }
+
+            factors.push(CpuFockFactors { m, cx, xc });
         }
 
-        Self::contract_columns(factors, op, store);
-        scalar
+        factors
     }
 }
 
@@ -181,11 +322,10 @@ impl<'a, T: NOCIScalar> CpuWicksBuild<'a, T> {
         ao: &'a AoData,
         nmo: usize,
         slab: &'a mut [T],
-        cache: Option<&'a mut Cache<T>>,
+        cache: Option<&'a mut BranchFactors<CpuFockFactors<T>>>,
     ) -> Self {
         Self {
-            nmo,
-            s: real2_as(&ao.s),
+            contractions: CpuContractions::new(&ao.s, nmo),
             h: real2_as(&ao.h),
             eri: &ao.eri_coul,
             scratch: ERIAO2MOScratch::new(&ao.eri_coul, nmo, nmo, nmo),
@@ -194,50 +334,6 @@ impl<'a, T: NOCIScalar> CpuWicksBuild<'a, T> {
             slab,
             cache,
         }
-    }
-
-    /// Construct the MO fundamental contractions `X^{(m_i)}` and `Y^{(m_i)}` from the AO
-    /// fundamental contraction `M^{(m_i)}`.
-    /// The AO fundamental contractions are:
-    /// `X_{\mathrm{AO}}^{(m_i)} = \mathbf S M^{(m_i)}\mathbf S,`
-    /// `Y_{\mathrm{AO}}^{(0)} = X_{\mathrm{AO}}^{(0)} - \mathbf S,`
-    /// `Y_{\mathrm{AO}}^{(1)} = X_{\mathrm{AO}}^{(1)}.`
-    /// These are transformed into the orbital spaces required by the contraction determinant as:
-    /// `X^{(m_i)} = \mathbf C_{\mathrm{row}}^\dagger X_{\mathrm{AO}}^{(m_i)}\mathbf C_{\mathrm{col}},`
-    /// `Y^{(m_i)} = \mathbf C_{\mathrm{row}}^\dagger Y_{\mathrm{AO}}^{(m_i)}\mathbf C_{\mathrm{col}}.`
-    /// The row orbitals are drawn from the x-reference virtual orbitals and w-reference occupied
-    /// orbitals, while the column orbitals are drawn from the x-reference occupied orbitals and
-    /// w-reference virtual orbitals. The returned matrices therefore contain the `{}^{xx}X`,
-    /// `{}^{xx}Y`, `{}^{xw}Y`, `{}^{wx}X` and `{}^{ww}X` contractions required by
-    /// the overlap contraction determinant.
-    /// # Arguments:
-    /// - `rowc`: Coefficients of the orbitals associated with the contraction determinant rows.
-    /// - `colc`: Coefficients of the orbitals associated with the contraction determinant columns.
-    /// - `s`: `AO overlap matrix \mathbf S.`
-    /// - `gl_m`: `AO fundamental contraction {}^{xw}M^{(m_i)}.`
-    /// - `subtract`: `Whether to construct Y^{(0)} by subtracting the AO overlap matrix.`
-    /// # Returns
-    /// - `(Array2<T>, Array2<T>, Array2<T>, Array2<T>)`: MO fundamental contractions
-    ///   `X^{(m_i)}` and `Y^{(m_i)}`, followed by their AO forms
-    ///   `X_{\mathrm{AO}}^{(m_i)}` and `Y_{\mathrm{AO}}^{(m_i)}`.
-    fn construct_xy(
-        rowc: &Array2<T>,
-        colc: &Array2<T>,
-        s: &Array2<T>,
-        gl_m: &Array2<T>,
-        subtract: bool,
-    ) -> (Array2<T>, Array2<T>, Array2<T>, Array2<T>) {
-        let xrdm = s.dot(gl_m).dot(s);
-        let yrdm = if subtract { &xrdm - s } else { xrdm.clone() };
-
-        let x = adjoint(rowc).dot(&xrdm).dot(colc);
-        let y = if subtract {
-            adjoint(rowc).dot(&yrdm).dot(colc)
-        } else {
-            x.clone()
-        };
-
-        (x, y, xrdm, yrdm)
     }
 
     /// Construct the Coulomb contraction required by the same-spin and different-spin two-body intermediates.
@@ -308,7 +404,7 @@ impl<'a, T: NOCIScalar> CpuWicksBuild<'a, T> {
 }
 
 impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
-    type Spin = SameSpinBuild<T>;
+    type Spin = SameSpinBuild<CpuFockFactors<T>, Array2<T>>;
     type Error = Infallible;
 
     /// Construct the same-spin intermediates required to evaluate matrix elements between
@@ -343,9 +439,8 @@ impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
         off: &SameSpinOffset,
     ) -> Result<(SameSpinMeta<T>, Self::Spin), Infallible> {
         let eri = self.eri;
-        let nmo = self.nmo;
+        let nmo = self.contractions.columns.partial.nrows();
         let m = branch.m;
-        let factors = FockFactors::build_cx_xc(&self.s, pair, branch);
         let slab = &mut *self.slab;
 
         // Each branch starts with its matrices and ends with the allocated rank-four
@@ -355,19 +450,15 @@ impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
         } else {
             slab[off.ff[0][0]..off.v[0][0][0]].fill(T::zero());
         }
-        for (mi, u) in factors.iter().enumerate() {
-            let (x, y, xrdm, yrdm) =
-                Self::construct_xy(&pair.rowc, &pair.colc, &self.s, &u.m, mi == 0);
-            write2(slab, off.x[mi], &x);
-            write2(slab, off.y[mi], &y);
-            write2(slab, off.xrdm[mi], &xrdm);
-            write2(slab, off.yrdm[mi], &yrdm);
-        }
-
-        // Store the replacement column at a fixed orbital label contiguously.
-        let f0h = FockFactors::construct_f_scalar(&factors, &self.h, |i, j, block| {
-            write2t(slab, off.fh[i][j], &block);
-        });
+        let densities = self.contractions.construct_m(pair, branch);
+        let factors = self.contractions.build_cx_xc(
+            pair,
+            branch.scaled.ncols(),
+            densities,
+            Some((off, slab)),
+        );
+        let c = &mut self.contractions.columns;
+        let f0h = c.construct_f_scalar(&self.h, &factors, off.fh, slab);
 
         // Keep `J` for the opposite spin. Only the same-spin terms require exchange.
         let mut coulomb = Vec::with_capacity(factors.len());
@@ -384,9 +475,7 @@ impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
                 }
             }
 
-            FockFactors::contract_columns(&factors, &jk, |i, j, block| {
-                write2t(slab, off.v[i][j][k], &block);
-            });
+            c.contract_columns(&factors, &jk, |i, j| off.v[i][j][k], slab);
         }
 
         // Construct the same-spin two-column intermediates
@@ -450,13 +539,14 @@ impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
     /// - The host implementation is infallible.
     fn write_diff_spin(
         &mut self,
-        aa: &SameSpinBuild<T>,
-        bb: &SameSpinBuild<T>,
+        aa: &Self::Spin,
+        bb: &Self::Spin,
         off: &DiffSpinOffset,
     ) -> Result<DiffSpinMeta<T>, Infallible> {
         let eri = self.eri;
-        let nmo = self.nmo;
+        let nmo = self.contractions.columns.partial.nrows();
         let slab = &mut *self.slab;
+        let c = &mut self.contractions.columns;
         let (a, b) = (&aa.factors, &bb.factors);
 
         // The scalar uses a density of one spin and the Coulomb matrix of the other.
@@ -476,14 +566,10 @@ impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
             slab[off.vab[0][0][0]..end].fill(T::zero());
         }
         for (j, op) in bb.coulomb.iter().enumerate() {
-            FockFactors::contract_columns(a, op, |i, k, block| {
-                write2t(slab, off.vab[i][j][k], &block);
-            });
+            c.contract_columns(a, op, |i, k| off.vab[i][j][k], slab);
         }
         for (i, op) in aa.coulomb.iter().enumerate() {
-            FockFactors::contract_columns(b, op, |j, k, block| {
-                write2t(slab, off.vba[j][i][k], &block);
-            });
+            c.contract_columns(b, op, |j, k| off.vba[j][i][k], slab);
         }
 
         // Construct the different-spin two-column intermediates:
@@ -526,7 +612,7 @@ impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
         off: &PairOffset,
     ) -> Result<(), Infallible> {
         let slab = &mut *self.slab;
-        let nn2 = self.nmo * self.nmo;
+        let nn2 = self.contractions.columns.partial.nrows().pow(2);
         for i in 0..nn2 {
             slab[off.aa.hcol0 + i] = slab[off.aa.fh[0][0] + i]
                 + slab[off.aa.v[0][0][0] + i]
@@ -570,31 +656,6 @@ fn write2<T: NOCIScalar>(
 ) {
     let src = a.as_slice().expect("Array2 must be contiguous");
     slab[off..off + src.len()].copy_from_slice(src);
-}
-
-/// Store a matrix constructed in `[r,z]` order in transposed `[z,r]` order. The entries of a
-/// replacement column with fixed z are then contiguous and may be read as `slice[z * n + r]`.
-/// # Arguments:
-/// - `slab`: Contiguous tensor storage.
-/// - `off`: Offset of the first stored matrix entry in units of `T`.
-/// - `a`: Matrix to transpose into the slab.
-/// # Returns
-/// - `()`: Writes the transposed matrix into the tensor slab.
-fn write2t<T: NOCIScalar>(
-    slab: &mut [T],
-    off: usize,
-    a: &Array2<T>,
-) {
-    let (nr, nc) = a.dim();
-    let src = a.as_slice().expect("Array2 must be contiguous");
-    let dst = &mut slab[off..off + nr * nc];
-
-    for r in 0..nr {
-        let src_row = &src[r * nc..(r + 1) * nc];
-        for c in 0..nc {
-            dst[c * nr + r] = src_row[c];
-        }
-    }
 }
 
 /// Antisymmetrise `J_{rcij} = D_{rcij} - K_{ricj}` while writing the evaluator's
@@ -655,20 +716,25 @@ pub(in crate::elements::nonorthogonalwicks) fn update_wicks_fock_cpu<T: NOCIScal
     wicks: &mut WicksShared<T>,
 ) {
     // Use the same branch ordering and cache keys as the device update.
-    let overlap = real2_as::<T>(s);
+    let nmo = parents[0].ca.ncols();
+    let mut columns = CpuColumns::new(s.nrows(), nmo);
+    let mut peer = None;
     let result: Result<(), Infallible> = update_fock_branches(
         &mut wicks.view,
         &mut wicks.factors.cpu,
         parents,
         s,
         tol,
-        |pair, branch| Ok(FockFactors::build_cx_xc(&overlap, pair, branch)),
-        |alpha, u, off, columns| {
+        |pair, branch| {
+            let c = peer.get_or_insert_with(|| CpuContractions::new(s, nmo));
+            let densities = c.construct_m(pair, branch);
+            Ok(c.build_cx_xc(pair, branch.scaled.ncols(), densities, None))
+        },
+        |alpha, u, off, target| {
             let op = if alpha { fa } else { fb };
-            let f0 = FockFactors::construct_f_scalar(u, op, |i, j, block| {
-                write2t(columns, off.ff[i][j] - off.ff[0][0], &block);
-            });
-            Ok(f0)
+            // Each rank writes its local block starting at the first Fock column.
+            let offsets = off.ff.map(|row| row.map(|at| at - off.ff[0][0]));
+            Ok(columns.construct_f_scalar(op, u, offsets, target))
         },
     );
     let Ok(()) = result;
