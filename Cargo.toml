@@ -10,11 +10,13 @@ bincode = {version = "1"}
 serde = {version = "1", features = ["derive", "rc"]}
 
 [dependencies]
+cudarc = {version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cusparse", "cuda-version-from-build-system", "dynamic-loading"]}
 rlua = {version = "0.20.1"}
 rand = {version = "0.8", default-features = false}
 rand_xoshiro = {version = "0.6"}
 mpi = {version = "0.7", features = ["derive"]}
 ndarray-linalg = {version = "0.15", features = ["openblas-system"], default-features = false}
+lapack = "0.18"
 ndarray = {version = "0.15",   features = ["rayon", "serde"], default-features = false}
 serde = {version = "1", features = ["derive", "rc"]}
 serde_json = {version = "1", features = ["std"], default-features = false}
@@ -27,6 +29,10 @@ memmap2 = {version = "0.9.10"}
 itertools = {version = "0.13"}
 thiserror = {version = "1"}
 libcint = {version = "=0.3.2", features = ["build_from_source", "static"]}
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+libloading = "0.8"
 
 [dev-dependencies]
 serial_test = {version = "3"}
@@ -52,6 +58,8 @@ timings = []
 # Orbital bitstrings of 256 rather than 128 orbitals.
 wide = []
 gnocc = ["dep:wick-build"]
+# CUDA kernels and cuBLAS/cuSPARSE products on an NVIDIA GPU.
+gpu = ["dep:cudarc"]
 
 [profile.release]
 opt-level = 3

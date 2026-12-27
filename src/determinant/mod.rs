@@ -11,7 +11,9 @@ pub(crate) mod auxiliary;
 pub(crate) mod bits;
 pub(crate) mod connection;
 pub(crate) mod parent;
+#[path = "cpu/space.rs"]
 pub(crate) mod space;
+#[path = "cpu/state.rs"]
 pub(crate) mod state;
 
 // Public type re-exports.
@@ -22,8 +24,12 @@ pub use space::{NOCIIndex, NOCISpace};
 // Crate-visible type re-exports.
 pub(crate) use auxiliary::{AuxiliaryIndex, AuxiliarySpace, AuxiliarySpinStringIndex};
 pub(crate) use connection::ConnectionState;
+#[cfg(feature = "gpu")]
+pub(crate) use space::DeviceNOCISpace;
 pub(crate) use space::NOCISpinStringIndex;
 pub(crate) use state::{
     DeterminantData, DeterminantState, ParentSpinStrings, SpinStringData, SpinStringIndex,
     SpinStringPair, SpinStringState,
 };
+#[cfg(feature = "gpu")]
+pub(crate) use state::{DeviceDeterminant, DeviceSpinString};

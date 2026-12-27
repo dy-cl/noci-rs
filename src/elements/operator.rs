@@ -332,7 +332,7 @@ impl<T: NOCIScalar> PairOperator<T> for Fock<'_, T> {
         out: &mut [T],
     ) {
         time_call!(crate::timers::noci::add_calculate_f_pair_wicks, {
-            let elements = calculate_fs_pairs_wicks(w, data.space, requests, data.tol, scratch);
+            let elements = calculate_fs_pairs_wicks(w, data.space, requests, scratch);
             for ((output, _), (f, s)) in requests.iter().zip(elements) {
                 out[*output] = f - T::from_real(self.shift) * s;
             }
@@ -467,14 +467,7 @@ impl<T: NOCIScalar> PairOperator<T> for HamiltonianOverlap {
                 .iter()
                 .map(|&(output, pair)| (output, pair.bra.data(parents), pair.ket.data(parents)))
                 .collect();
-            xw_hamiltonian_overlap_prepared_batched(
-                w,
-                &states,
-                data.ao.enuc,
-                scratch,
-                data.tol,
-                out,
-            );
+            xw_hamiltonian_overlap_prepared_batched(w, &states, data.ao.enuc, scratch, out);
         });
     }
 

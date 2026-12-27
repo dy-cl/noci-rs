@@ -4,11 +4,17 @@
 use ndarray::{Array2, Array4};
 
 // Crate-root imports.
+#[cfg(feature = "gpu")]
+use crate::determinant::DeviceNOCISpace;
 use crate::determinant::{DeterminantState, NOCIIndex, NOCISpace};
 use crate::input::Input;
 use crate::{AoData, NOCIScalar, StateScalar};
 
 // Parent/sibling imports.
+#[cfg(feature = "gpu")]
+use super::DeviceOrthogonal;
+#[cfg(feature = "gpu")]
+use super::nonorthogonalwicks::DeviceWicks;
 use super::nonorthogonalwicks::WicksView;
 
 /// Shared data required for NOCI matrix-element evaluation.
@@ -23,6 +29,15 @@ pub struct NOCIData<'a, T: NOCIScalar> {
     pub tol: f64,
     /// Optional precomputed Wick's intermediates for non-orthogonal evaluation.
     pub wicks: Option<&'a WicksView<T>>,
+    /// Optional copy of the Wick's intermediates on the GPU, for the device evaluators.
+    #[cfg(feature = "gpu")]
+    pub(crate) device: Option<&'a DeviceWicks<T>>,
+    /// Sorted subset when the entire determinant space is available on the GPU.
+    #[cfg(feature = "gpu")]
+    pub(crate) device_space: Option<&'a DeviceNOCISpace>,
+    /// Geometry-specific copy of `mocache` borrowed by Hamiltonian rows.
+    #[cfg(feature = "gpu")]
+    pub(crate) device_mocache: Option<&'a DeviceOrthogonal<T>>,
     /// MO-basis Hamiltonian caches for orthogonal-parent matrix elements.
     pub mocache: Option<&'a [MOCache<T>]>,
 }
@@ -50,6 +65,12 @@ impl<'a, T: NOCIScalar> NOCIData<'a, T> {
             input,
             tol,
             wicks,
+            #[cfg(feature = "gpu")]
+            device: None,
+            #[cfg(feature = "gpu")]
+            device_mocache: None,
+            #[cfg(feature = "gpu")]
+            device_space: None,
             mocache: None,
         }
     }
@@ -64,6 +85,23 @@ impl<'a, T: NOCIScalar> NOCIData<'a, T> {
         mocache: &'a [MOCache<T>],
     ) -> Self {
         self.mocache = Some(mocache);
+        self
+    }
+
+    /// Attach the GPU copy of the Wick's intermediates, which the device evaluators read.
+    /// # Arguments:
+    /// - `mocache`: Resident Slater-Condon integrals for Hamiltonian rows, if needed.
+    /// - `device`: Device copy of the intermediates in `wicks`, if one has been made.
+    /// # Returns:
+    /// - `NOCIData<'a, T>`: Shared data for device matrix-element evaluation.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn withdevice(
+        mut self,
+        device: Option<&'a DeviceWicks<T>>,
+        mocache: Option<&'a DeviceOrthogonal<T>>,
+    ) -> Self {
+        self.device = device;
+        self.device_mocache = mocache;
         self
     }
 }

@@ -1,13 +1,24 @@
 // maths/linalg.rs
 
+// Standard library imports.
+use std::any::Any;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use std::{any::TypeId, ffi::c_char, sync::OnceLock};
+
 // External crate imports.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use libloading::os::unix::Library;
 use ndarray::{Array1, Array2, ArrayBase, Axis, Data, Ix1, Ix2, ShapeBuilder};
-use ndarray_linalg::{Eig, Eigh, EighInto, Inverse, UPLO};
+use ndarray_linalg::{AllocatedArray, Eig, Eigh, EighInto, Inverse, UPLO};
 use num_complex::Complex64;
 use rayon::prelude::*;
 
 // Crate-root imports.
 use crate::StateScalar;
+
+/// ILP64 signature shared by LAPACKE_dsyevd and LAPACKE_zheevd.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type Evd64<T> = unsafe extern "C" fn(i32, c_char, c_char, i64, *mut T, i64, *mut f64) -> i64;
 
 /// Compute the dot product of two real contiguous vectors.
 /// This kernel uses multiple accumulators so LLVM can more easily vectorise
@@ -360,10 +371,280 @@ fn hermitian_eigh<T: StateScalar>(
     a: &Array2<T>,
     uplo: UPLO,
 ) -> (Array1<f64>, Array2<T>) {
-    let mut af = Array2::<T>::zeros((a.nrows(), a.ncols()).f());
+    let mut af = Array2::<T>::zeros(a.raw_dim().f());
     af.assign(a);
 
+    let n = a.nrows();
+    if n == 0 && a.is_square() {
+        return (Array1::zeros(0), af);
+    }
+
+    // Use QR directly for small matrices to reproduce fixtures.
+    if n <= 25 {
+        return af.eigh_into(uplo).unwrap();
+    }
+
+    // The divide-and-conquer workspace exceeds a signed 32-bit integer at n = 32767.
+    let divide = 1 + 6 * n + 2 * n * n <= i32::MAX as usize;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if !divide && a.is_square() {
+        const COLMAJOR: i32 = 102;
+        static LAPACK: OnceLock<Option<Library>> = OnceLock::new();
+
+        // SAFETY: a separate namespace isolates the LP64 symbols used by ndarray.
+        // Only a valid handle is transferred to Library, once for the whole process.
+        let lib = LAPACK.get_or_init(|| unsafe {
+            let path = c"liblapacke64.so.3";
+            let handle = libc::dlmopen(libc::LM_ID_NEWLM, path.as_ptr(), libc::RTLD_NOW);
+            (!handle.is_null()).then(|| Library::from_raw(handle))
+        });
+
+        let name = if TypeId::of::<T>() == TypeId::of::<f64>() {
+            Some(b"LAPACKE_dsyevd")
+        } else if TypeId::of::<T>() == TypeId::of::<Complex64>() {
+            Some(b"LAPACKE_zheevd")
+        } else {
+            None
+        };
+
+        // SAFETY: the symbol matches T and the library stays loaded for the process lifetime.
+        if let (Some(lib), Some(name)) = (lib, name)
+            && let Ok(evd) = unsafe { lib.get::<Evd64<T>>(name) }
+        {
+            let mut w = Array1::zeros(n);
+            let job = b'V' as c_char;
+            let tri = uplo as c_char;
+            let n = n as i64;
+
+            // SAFETY: af is square and column-major and w holds all n eigenvalues.
+            let info = unsafe { evd(COLMAJOR, job, tri, n, af.as_mut_ptr(), n, w.as_mut_ptr()) };
+            if info == 0 {
+                return (w, af);
+            }
+
+            // Restore the input before retrying with EVR.
+            af.assign(a);
+        }
+    }
+
+    let matrix = &mut af as &mut dyn Any;
+    let values = if let Some(real) = matrix.downcast_mut::<Array2<f64>>() {
+        symmetric_eigh_real(real, uplo, divide)
+    } else if let Some(complex) = matrix.downcast_mut::<Array2<Complex64>>() {
+        hermitian_eigh_complex(complex, uplo, divide)
+    } else {
+        None
+    };
+
+    if let Some(values) = values {
+        return (values, af);
+    }
+
+    // LAPACK overwrites its input. Restore it before retrying with QR.
+    af.assign(a);
     af.eigh_into(uplo).unwrap()
+}
+
+/// Diagonalise a real symmetric matrix using LAPACK.
+/// # Arguments:
+/// - `a`: Column-major matrix overwritten by its eigenvectors.
+/// - `uplo`: Triangle containing the matrix elements.
+/// - `divide`: Use divide and conquer when its workspace fits.
+/// # Returns
+/// - `Option<Array1<f64>>`: Eigenvalues in ascending order, or `None` if the solve fails.
+fn symmetric_eigh_real(
+    a: &mut Array2<f64>,
+    uplo: UPLO,
+    divide: bool,
+) -> Option<Array1<f64>> {
+    a.ensure_square().ok()?;
+
+    let n = i32::try_from(a.nrows()).ok()?;
+    let mut values = vec![0.0; a.nrows()];
+    let mut info = 0;
+
+    // DSYEVD returns eigenvectors in place. DSYEVR requires a separate output matrix.
+    let mut vectors = (!divide).then(|| Array2::zeros(a.raw_dim().f()));
+    let mut support = vec![0; if divide { 0 } else { 2 * a.nrows() }];
+    let mut found = 0;
+
+    let matrix = a.as_slice_memory_order_mut()?;
+    let mut work = vec![f64::default()];
+    let mut iwork = vec![0];
+
+    // Query the optimal workspace sizes before solving the eigenproblem.
+    for query in [true, false] {
+        let lwork = if query { -1 } else { work.len() as i32 };
+        let liwork = if query { -1 } else { iwork.len() as i32 };
+
+        // SAFETY: The square matrices are contiguous, the outputs hold all n
+        // eigenpairs and LAPACK supplies the workspace lengths on the first call.
+        unsafe {
+            if let Some(z) = &mut vectors {
+                lapack::dsyevr(
+                    b'V',
+                    b'A',
+                    uplo as u8,
+                    n,
+                    matrix,
+                    n,
+                    0.0,
+                    0.0,
+                    0,
+                    0,
+                    0.0,
+                    &mut found,
+                    &mut values,
+                    z.as_slice_memory_order_mut()?,
+                    n,
+                    &mut support,
+                    &mut work,
+                    lwork,
+                    &mut iwork,
+                    liwork,
+                    &mut info,
+                );
+            } else {
+                lapack::dsyevd(
+                    b'V',
+                    uplo as u8,
+                    n,
+                    matrix,
+                    n,
+                    &mut values,
+                    &mut work,
+                    lwork,
+                    &mut iwork,
+                    liwork,
+                    &mut info,
+                );
+            }
+        }
+
+        if info != 0 {
+            return None;
+        }
+
+        if query {
+            work = vec![f64::default(); work[0] as usize];
+            iwork = vec![0; iwork[0] as usize];
+        }
+    }
+
+    if let Some(vectors) = vectors {
+        if found != n {
+            return None;
+        }
+
+        *a = vectors;
+    }
+
+    Some(Array1::from(values))
+}
+
+/// Diagonalise a Hermitian matrix using LAPACK.
+/// # Arguments:
+/// - `a`: Column-major matrix overwritten by its eigenvectors.
+/// - `uplo`: Triangle containing the matrix elements.
+/// - `divide`: Use divide and conquer when its workspace fits.
+/// # Returns
+/// - `Option<Array1<f64>>`: Eigenvalues in ascending order, or `None` if the solve fails.
+fn hermitian_eigh_complex(
+    a: &mut Array2<Complex64>,
+    uplo: UPLO,
+    divide: bool,
+) -> Option<Array1<f64>> {
+    a.ensure_square().ok()?;
+
+    let n = i32::try_from(a.nrows()).ok()?;
+    let mut values = vec![0.0; a.nrows()];
+    let mut info = 0;
+
+    // ZHEEVD returns eigenvectors in place. ZHEEVR requires a separate output matrix.
+    let mut vectors = (!divide).then(|| Array2::zeros(a.raw_dim().f()));
+    let mut support = vec![0; if divide { 0 } else { 2 * a.nrows() }];
+    let mut found = 0;
+
+    let matrix = a.as_slice_memory_order_mut()?;
+    let mut work = vec![Complex64::default()];
+    let mut rwork = vec![0.0];
+    let mut iwork = vec![0];
+
+    // Query the optimal workspace sizes before solving the eigenproblem.
+    for query in [true, false] {
+        let lwork = if query { -1 } else { work.len() as i32 };
+        let lrwork = if query { -1 } else { rwork.len() as i32 };
+        let liwork = if query { -1 } else { iwork.len() as i32 };
+
+        // SAFETY: The square matrices are contiguous, the outputs hold all n
+        // eigenpairs and LAPACK supplies the workspace lengths on the first call.
+        unsafe {
+            if let Some(z) = &mut vectors {
+                lapack::zheevr(
+                    b'V',
+                    b'A',
+                    uplo as u8,
+                    n,
+                    matrix,
+                    n,
+                    0.0,
+                    0.0,
+                    0,
+                    0,
+                    0.0,
+                    &mut found,
+                    &mut values,
+                    z.as_slice_memory_order_mut()?,
+                    n,
+                    &mut support,
+                    &mut work,
+                    lwork,
+                    &mut rwork,
+                    lrwork,
+                    &mut iwork,
+                    liwork,
+                    &mut info,
+                );
+            } else {
+                lapack::zheevd(
+                    b'V',
+                    uplo as u8,
+                    n,
+                    matrix,
+                    n,
+                    &mut values,
+                    &mut work,
+                    lwork,
+                    &mut rwork,
+                    lrwork,
+                    &mut iwork,
+                    liwork,
+                    &mut info,
+                );
+            }
+        }
+
+        if info != 0 {
+            return None;
+        }
+
+        if query {
+            work = vec![Complex64::default(); work[0].re as usize];
+            rwork = vec![0.0; rwork[0] as usize];
+            iwork = vec![0; iwork[0] as usize];
+        }
+    }
+
+    if let Some(vectors) = vectors {
+        if found != n {
+            return None;
+        }
+
+        *a = vectors;
+    }
+
+    Some(Array1::from(values))
 }
 
 /// Solve a symmetric positive-semidefinite linear system by eigenvalue projection.

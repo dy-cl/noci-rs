@@ -12,7 +12,7 @@
 //! The Hamiltonian's two-body part also contains the mixed-spin cofactor coupling
 //! `\sum_{\eta z,\xi y}\operatorname{cof}(D_\alpha)_{\eta z}`
 //! `\mathcal{II}_{\eta z,\xi y}\operatorname{cof}(D_\beta)_{\xi y}`. It therefore uses the fused
-//! two-spin evaluator in `eval/hamiltonian.rs`, which reuses determinants, cofactors and second
+//! two-spin evaluator in `eval/cpu/hamiltonian.rs`, which reuses determinants, cofactors and second
 //! minors across H and S, rather than the independent same-spin factor rows used here.
 
 // Standard library imports.
@@ -29,8 +29,8 @@ use crate::hash::FastMap;
 use crate::{NOCIScalar, StateScalar};
 
 // Parent/sibling imports.
-use super::scratch::WickScratch;
-use super::view::SameSpinView;
+use super::cpu::scratch::WickScratch;
+use super::cpu::view::SameSpinView;
 use super::{
     OneBodyFactor, OverlapFactor, SpinFactor, SpinFactorRow, SpinStringSources, WickScratchSpin,
     WicksPairView, xw_overlap_prepared, xw_rdmk_same_prepared_batched, xw_spin_factor_row,
@@ -246,7 +246,6 @@ where
 /// - `w`: Wick intermediates of the ordered parent pair of every determinant pair.
 /// - `space`: Determinant space holding the parent frames.
 /// - `requests`: Output positions with their determinant pairs.
-/// - `tol`: Tolerance up to which a number is considered zero.
 /// - `scratch`: Scratch space for Wick's calculations.
 /// # Returns:
 /// - `Vec<(T, T)>`: Fock and overlap matrix elements of each request, in request order.
@@ -254,14 +253,13 @@ pub(in crate::elements) fn calculate_fs_pairs_wicks<T>(
     w: &WicksPairView<'_, T>,
     space: &NOCISpace<T>,
     requests: &[(usize, DetPair)],
-    tol: f64,
     scratch: &mut WickScratchSpin<T>,
 ) -> Vec<(T, T)>
 where
     T: NOCIScalar,
 {
     // A single pair shares no factors with other requests, so evaluate both spins directly.
-    let factor = OneBodyFactor { tol };
+    let factor = OneBodyFactor;
 
     if let [(_, pair)] = requests {
         let (bra, ket) = (

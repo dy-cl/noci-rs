@@ -5,7 +5,9 @@
 - Rust 1.90.0 with Cargo. The repository's `rust-toolchain.toml` selects this toolchain
   automatically when you use `rustup`.
 - HDF5 development libraries compatible with the `hdf5` Rust crate.
-- OpenBLAS and LAPACK.
+- OpenBLAS and LAPACK. On Linux with glibc, `liblapacke64.so.3` (Ubuntu package
+  `liblapacke64`) enables divide and conquer for matrices of order 32,767 and above.
+  Without it, large matrices use the existing EVR driver.
 - An MPI compiler and runtime.
 - MolSSI Basis Set Exchange data {cite}`pritchard2019` for the named basis sets used by
   libcint {cite}`sun2015`.
@@ -96,3 +98,43 @@ stores it as *term tables*, each term a contraction of amplitudes, integrals and
 cached under `build/generated/`. Set `WICKFORCEREGENERATE=1` to regenerate them.
 Compiling with this feature takes much longer, so leave it off unless you need GNOCC. JM-NOCCMC
 does not need it.
+
+### NVIDIA GPUs
+
+```bash
+cargo build --release --features gpu
+```
+
+This moves the Wick's intermediates build, the SNOCI couplings and the NOCI-PT2 solves onto NVIDIA
+GPUs, one per MPI rank: each rank takes a GPU of its node in turn, so two ranks on a node with two
+GPUs use one each. It needs the CUDA toolkit at build time, with `nvcc` on `PATH` or named by the
+`NVCC` environment variable, and the CUDA libraries on `LD_LIBRARY_PATH` at run time. The kernels
+are compiled at build time to native code for the RTX 30 series (compute capability 8.6) and the
+H100 and H200 (9.0); newer GPUs compile the bundled 9.0 PTX on their first run. List other compute
+capabilities in `CUDA_ARCHS`, for example `CUDA_ARCHS="90"` for the H200 alone. Each kernel is
+compiled three times, for real calculations, for real calculations with complex vectors (imaginary
+shifts) and for complex calculations.
+
+:::{note}
+The native compile needs more than 16 GB of memory per GPU architecture. On a machine with less,
+build with `CUDA_ARCHS=""`: the kernels are then embedded as PTX only, which the driver compiles on
+the first run, taking several minutes, and caches for later runs. Raise the cache to hold all three
+variants with `CUDA_CACHE_MAXSIZE=4294967296`. The complex kernels need more than 10 GB to compile
+even this way; a smaller `MAXEXCIT`, such as `MAXEXCIT=2`, shrinks them at some cost in speed.
+:::
+
+The CPU and GPU share the occupied-orbital SVD, zero-overlap decisions and tensor offsets.
+The GPU constructs the Wick contractions, updates the Fock columns for each root and extends
+the contractions for the density. The calculation uses double precision throughout.
+
+For an in-memory run with one rank per node, four-index Wick tensors stay on the GPU. A CPU
+evaluator can request individual tensors on first use. A disk cache or multiple ranks sharing
+a node require a complete host copy. The cache format is unchanged.
+
+During construction the GPU must hold the AO integrals, transformation buffers and the final
+Wick tensors together. If an allocation fails, the program reports the error and builds the
+intermediates on the CPU. The completed tensors can still be uploaded for evaluation if they
+fit once the temporary buffers have been released. During SNOCI, each rank retains its
+same-parent Hamiltonian integrals across roots and iterations. Candidate rows are shared
+between roots of the current iteration. Allow for these arrays as well as the GMRES vectors
+when choosing a restart length.

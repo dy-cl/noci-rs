@@ -1,12 +1,16 @@
 // noci/factorise/mod.rs
 //! Spin-factorised determinant topology and factorised NOCI operators.
 
+#[path = "cpu/contracted.rs"]
 mod contracted;
+#[path = "cpu/onebody.rs"]
 mod onebody;
 mod overlap;
 mod storage;
 
 // Crate-visible type re-exports.
+#[cfg(feature = "gpu")]
+pub(crate) use onebody::{DeviceOneBodyFactorisation, DeviceOneBodyScratch};
 pub(crate) use onebody::{OneBodyFactorisation, OneBodyScratch};
 pub(crate) use overlap::{AuxiliaryOverlapScratch, OverlapFactors, OverlapScratch};
 

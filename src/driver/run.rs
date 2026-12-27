@@ -14,6 +14,8 @@ use crate::driver::geometry::run_geometry;
 use crate::driver::post::PostGuess;
 use crate::driver::report::print_report;
 use crate::driver::types::Atoms;
+#[cfg(feature = "gpu")]
+use crate::gpu;
 use crate::input::Input;
 use crate::paths::RunPaths;
 use crate::write::print_input;
@@ -58,6 +60,10 @@ pub fn run(mut input: Input) -> Result<()> {
     let universe = mpi::initialize().unwrap();
     let world = universe.world();
     let irank = world.rank();
+
+    // Give each rank one GPU of its node.
+    #[cfg(feature = "gpu")]
+    gpu::select(&world);
 
     if irank == 0 {
         print_input(&input);
