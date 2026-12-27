@@ -1,6 +1,6 @@
 // noci/factorise/gpu/contracted.cu
-// The ordered products of ContractedPair::apply_pair. A batch shares one source.
-// blockIdx.y selects the target, so additions to the candidate vector never race.
+// The ordered products of `ContractedPair::apply_pair`. A batch shares one source.
+// `blockIdx.y` selects the target, so additions to the candidate vector never race.
 // The original reference pairs use the same kernels with a batch size of one.
 
 #include "gpu/scalar.cuh"
@@ -112,12 +112,13 @@ struct DeviceContractionPoint {
     }
 };
 
-/// Linear index within a target's slice of the batch.
+/// @brief Identify the element of this target assigned to the thread.
+/// @return Linear index within the target slice.
 __device__ inline Index item() {
     return (Index)blockIdx.x * blockDim.x + threadIdx.x;
 }
 
-/// Occupied pair i < j in the packed order of StringAmplitudes::gather.
+/// @brief Pair `i < j` in the packed order of `StringAmplitudes::gather`.
 /// @param i Smaller orbital index.
 /// @param j Larger orbital index.
 /// @return Packed pair index.
@@ -125,7 +126,7 @@ __device__ inline Index hole_pair(Index i, Index j) {
     return j * (j - 1) / 2 + i;
 }
 
-/// Gather all three source classes once per plane. Column labels of the mixed
+/// @brief Gather all three source classes once per plane. Column labels of the mixed
 /// class name the beta singles in their original order. Each entry is unique.
 /// @param source Determinants and string offsets of the source parent.
 /// @param entries Triples of determinant index and two spin-string slots.

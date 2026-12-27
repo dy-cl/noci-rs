@@ -1,15 +1,13 @@
 // noci/factorise/gpu/onebody.rs
-//! `DeviceOneBodyFactorisation`, the GPU counterpart of `OneBodyFactorisation` in `onebody.rs`,
-//! with its kernels in `onebody.cu`. Device types use the `Device` prefix and paired
-//! operations use the `_device` suffix. `DeviceGeneratorContractions` applies the
-//! selected-generator rows with the same `DeviceContractedPair` as original references.
+//! Apply `y = (F + \lambda S) x` in the group order of `cpu/onebody.rs`.
 //! The factorisation uploads the stored spin factors, excitation descriptors,
-//! contraction points and determinant indices once. On each application, transient pairs
-//! generate both spin tables once from the device Wick intermediates and reuse them
-//! for the two directions of the product.
+//! contraction points and determinant indices once. A transient pair generates
+//! both spin tables from the Wick intermediates and reuses them in both directions.
+//! `DeviceGeneratorContractions` batches the generator rows by source parent.
+//!
 //! `apply_one_body_device` takes and returns vectors resident on the same GPU. The operator keeps
-//! the chemistry scalar `T` of the host factorisation and acts on vectors of any Krylov scalar `R`
-//! the host pairs with it, with the kernels of each pairing loaded the first time it is applied.
+//! the chemistry scalar `T` of the host factorisation. The first application to a vector of
+//! Krylov scalar `R` loads the kernels compiled for that pairing of scalars.
 
 // Standard library imports.
 use std::marker::PhantomData;
@@ -244,7 +242,7 @@ impl DeviceFactorStrings {
     /// - `device`: GPU receiving the string data.
     /// - `sources`: Spin strings ordered by excitation rank, holes and particles.
     /// # Returns:
-    /// - `Self`: Device descriptors and contiguous orbital labels.
+    /// - `Result<Self, DriverError>`: Device descriptors and contiguous orbital labels.
     /// # Errors:
     /// - Allocation or transfer of the device data fails.
     fn new(
@@ -259,10 +257,13 @@ impl DeviceFactorStrings {
         let mut orbitals = Vec::with_capacity(labels.max(1));
         let mut max_rank = 0;
 
+        // Group similar excitation ranks for the kernel while retaining the
+        // original column of every string in the dense product.
         for (rep, column) in sources.ordered() {
             let cache = &rep.cache;
             let rank = usize::from(cache.rank);
             max_rank = max_rank.max(rank);
+
             states.push(FactorString {
                 offset: orbitals.len() as u64,
                 rank: rank as u32,
@@ -270,6 +271,9 @@ impl DeviceFactorStrings {
                 column: column as u32,
                 phase: rep.phase,
             });
+
+            // A string beyond the cache capacity needs all substitutions from its masks.
+            // Iterating both masks in ascending order preserves the CPU's canonical pairing.
             if rank <= cache.holes.len() {
                 orbitals.extend((0..rank).map(|k| [cache.holes[k], cache.particles[k]]));
             } else {
@@ -297,6 +301,7 @@ impl DeviceFactorStrings {
         if orbitals.is_empty() {
             orbitals.push([0, 0]);
         }
+
         Ok(Self {
             states: device.stream.clone_htod(&states)?,
             orbitals: device.stream.clone_htod(&orbitals)?,
@@ -373,27 +378,35 @@ impl DeviceTransientOneBodyBlock {
         strings: &mut [[Option<Arc<DeviceFactorStrings>>; 2]],
         lmax: &mut usize,
     ) -> Result<Self, DriverError> {
+        // Reuse a parent's orbital labels across all group pairs that need this spin.
         let mut spin_strings =
             |parent: usize, spin: usize| -> Result<Arc<DeviceFactorStrings>, DriverError> {
                 let slot = &mut strings[parent][spin];
                 if let Some(cached) = slot.as_ref() {
                     return Ok(Arc::clone(cached));
                 }
+
                 let p = &spin_space.parents[parent];
                 let sources = if spin == 0 {
                     &p.a_sources
                 } else {
                     &p.b_sources
                 };
+
                 let cached = DeviceFactorStrings::new(device, sources)?;
                 Ok(Arc::clone(slot.insert(Arc::new(cached))))
             };
 
+        // Use the ordered Wick pair to decide whether the target is the bra or ket.
         let (lp, gp, target_left) = host.wick;
         let pair = data.wicks.map(|w| w.pair(lp, gp));
+
         let mut spin_block = |spin| -> Result<_, DriverError> {
             let targets = spin_strings(host.target_parent, spin)?;
             let sources = spin_strings(host.source_parent, spin)?;
+
+            // Only runtime ranks need global scratch. The sum of the largest
+            // target and source ranks bounds the contraction order.
             let highest = targets.max_rank.max(sources.max_rank);
             let scratch_order = if highest > MAXEXCIT {
                 targets.max_rank + sources.max_rank
@@ -415,7 +428,10 @@ impl DeviceTransientOneBodyBlock {
                 scratch_order: scratch_order as u64,
             })
         };
+
+        // Both products consume the descriptors in contraction order.
         let spins = [spin_block(first)?, spin_block(1 - first)?];
+
         Ok(Self {
             pair: (lp * data.space.parents.len() + gp) as u64,
             target_left,
@@ -453,13 +469,18 @@ impl DeviceTransientOneBodyBlock {
         // reciprocal product. Projection uses two forward overlap tables.
         let planes = if OVERLAP { 1 } else { 2 };
         let mut offset = 0;
+
         for (stage, part) in self.spins.iter().enumerate() {
+            // Switching the spin leaves the Wick pair fixed. Reversing the
+            // table swaps the sources and targets and flips the bra flag.
             let spin = (first ^ stage) as i32;
             let (targets, sources, left) = if !OVERLAP && stage == 0 {
                 (&part.sources, &part.targets, !self.target_left)
             } else {
                 (&part.targets, &part.sources, self.target_left)
             };
+
+            // Overlap alone needs one plane. The one-body product also stores Fock factors.
             let len = planes * targets.states.len() * sources.states.len();
             let mut table = rows.factors.slice_mut(offset..offset + len);
 
@@ -477,6 +498,9 @@ impl DeviceTransientOneBodyBlock {
                     let nt = t.len() as u64;
                     let ns = u.len() as u64;
                     let stride = sources.states.len() as u64;
+
+                    // SAFETY: the slices cover this rank pair and their original
+                    // column indices address distinct entries in the complete table.
                     unsafe {
                         device
                             .stream
@@ -542,6 +566,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// # Returns:
     /// - `Option<Result<DeviceOneBodyFactorisation<T>, DriverError>>`: The device operator, a driver
     ///   error, or `None` when the factorisation stays on the host.
+    /// # Errors
+    /// - If the device cannot be opened or the operator cannot be uploaded.
     pub(super) fn new(
         one_body: &OneBodyFactorisation<T>,
         data: &NOCIData<'_, T>,
@@ -583,14 +609,19 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
         let (nscratch, nfactors) = one_body.scratch_lengths();
         let mut lmax = 0;
 
+        // A parent can occur on either side of several pairs. Keep one copy of its
+        // string descriptors per spin and share it between those pairs.
         let mut strings = vec![[None, None]; one_body.spin.nparents()];
         let mut contracted = Vec::new();
+
+        // Keep the CPU block order so each pair contributes to the same targets in turn.
         for block in &one_body.blocks {
             match block {
                 OneBodyBlock::Factorised(block) => {
                     let host = &block.layout;
                     let layout =
                         DeviceOneBodyLayout::new(&device, host, &one_body.spin, &mut entries)?;
+
                     let factors = if let Some(stored) = &block.factors {
                         // The host stores the first spin as `PQ` and the second as `QP`.
                         let (alpha, beta) = stored.factors();
@@ -599,11 +630,13 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                         } else {
                             (beta, alpha)
                         };
+
                         DeviceOneBodyFactors::Stored([
                             upload(stream, first)?,
                             upload(stream, second)?,
                         ])
                     } else {
+                        // The same transient descriptors also serve projected overlap products.
                         DeviceOneBodyFactors::Transient(DeviceTransientOneBodyBlock::new(
                             &device,
                             data,
@@ -614,6 +647,7 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
                             &mut lmax,
                         )?)
                     };
+
                     blocks.push(DeviceOneBodyBlock::Factorised(Box::new(
                         DeviceFactorisedOneBodyBlock { layout, factors },
                     )));
@@ -750,6 +784,8 @@ impl<T: NOCIScalar> DeviceOneBodyFactorisation<T> {
     /// # Returns:
     /// - `Result<CudaSlice<R::Device>, DriverError>`: The partial or complete product `y` on the
     ///   GPU.
+    /// # Panics
+    /// - If a transient pair lacks Wick intermediates or factor buffers, or the worker count is zero.
     /// # Errors:
     /// - A device operation fails during the contraction.
     pub(crate) fn apply_one_body_device<R: NOCIScalar + From<T>>(

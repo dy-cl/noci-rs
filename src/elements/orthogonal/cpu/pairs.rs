@@ -130,22 +130,28 @@ pub(crate) fn calculate_h_pairs_orthogonal_batched(
     let mocache = data
         .mocache
         .expect("orthogonal Hamiltonian batching requires parent MO caches");
+
     for (outputs, cache) in groups.iter().zip(mocache) {
         if outputs.is_empty() {
             continue;
         }
+
+        // Measure each excitation from its source in this parent's orbital frame.
         occupations.clear();
         states.clear();
+
         for &output in outputs {
             let (source, connection) = pairs[output];
             occupations.push(data.space.occupations(source));
             states.push(connection.data(data.space.alpha(source), data.space.beta(source)));
         }
+
         values.clear();
         values.resize(outputs.len(), 0.0);
 
         let hamiltonian = OrthogonalHamiltonian { ao: data.ao, cache };
         xw_orthogonal_batched(&hamiltonian, occupations, states, values);
+
         for (&output, &value) in outputs.iter().zip(values.iter()) {
             out[output] = value;
         }
@@ -267,6 +273,7 @@ pub(in crate::elements) fn calculate_pairs_orthogonal_batched<U: Copy>(
     let mut outputs = Vec::with_capacity(requests.len());
     let mut occupations = Vec::with_capacity(requests.len());
     let mut connections = Vec::with_capacity(requests.len());
+
     for &(output, pair) in requests {
         let g_occ = (pair.ket.alpha, pair.ket.beta);
         match connection_data((pair.bra.alpha, pair.bra.beta), g_occ, rank) {
@@ -278,6 +285,7 @@ pub(in crate::elements) fn calculate_pairs_orthogonal_batched<U: Copy>(
             None => out[output] = zero,
         }
     }
+
     if connections.is_empty() {
         return;
     }

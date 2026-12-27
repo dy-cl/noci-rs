@@ -41,7 +41,7 @@ pub struct SNOCIState<T: NOCIScalar> {
     pub guess: PT2Guess,
 }
 
-// Storage for result of a PT2 solve.
+/// NOCI-PT2 result for one root and one imaginary shift.
 pub struct SNOCIPT2Result {
     /// Index of the corrected NOCI state, counted from the lowest at zero.
     pub root: usize,
@@ -89,13 +89,13 @@ pub struct NOCIPT2Energy {
 pub(in crate::noci::selected) struct PT2Projection<T: NOCIScalar> {
     /// Zeroth-order NOCI generalised-Fock energy.
     pub(in crate::noci::selected) e0: f64,
-    /// `Candidate-reference overlap, S_a0.`
+    /// Candidate-reference overlap `S_{a0}`.
     pub(in crate::noci::selected) s_a0: Array1<T>,
-    /// `Reference-candidate overlap, S_0a.`
+    /// Reference-candidate overlap `S_{0a}`.
     pub(in crate::noci::selected) s_0a: Array1<T>,
-    /// `Candidate-reference Fock contraction, F_a0.`
+    /// Candidate-reference Fock contraction `F_{a0}`.
     pub(in crate::noci::selected) f_a0: Array1<T>,
-    /// `Reference-candidate Fock contraction, F_0a.`
+    /// Reference-candidate Fock contraction `F_{0a}`.
     pub(in crate::noci::selected) f_0a: Array1<T>,
 }
 
@@ -163,9 +163,9 @@ impl<R: NOCIScalar> Preconditioner<R> {
     /// Build a preconditioner from an unprojected diagonal and projection contractions.
     /// # Arguments:
     /// - `m_diag`: Diagonal of the unprojected candidate-candidate matrix `M`.
-    /// - `p`: Projection contractions used to form `M^Omega`.
+    /// - `p`: Projection contractions used to form `M^\Omega`.
     /// - `kind`: Requested SNOCI preconditioner type.
-    /// - `imag_shift`: Imaginary shift strength `epsilon`.
+    /// - `imag_shift`: Imaginary shift strength `\epsilon`.
     /// # Returns:
     /// - `Preconditioner`: Diagonal or rank-2 Woodbury preconditioner.
     pub(in crate::noci::selected) fn new(
@@ -258,9 +258,10 @@ impl<R: NOCIScalar> Preconditioner<R> {
 
     /// Apply the rank-2 Woodbury preconditioner to a vector.
     /// # Arguments:
+    /// - `self`: Inverse diagonal and rank-two Woodbury correction.
     /// - `v`: Vector to precondition.
     /// # Returns:
-    /// - `Array1<R>`: Approximate action of `(M^Omega)^{-1} v`.
+    /// - `Array1<R>`: Approximate action of `(M^\Omega)^{-1} v`.
     pub(in crate::noci::selected) fn apply(
         &self,
         v: &Array1<R>,

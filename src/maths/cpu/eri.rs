@@ -18,9 +18,9 @@ use crate::StateScalar;
 
 /// Reusable buffers for AO-to-MO ERI transformations.
 pub struct ERIAO2MOScratch<T> {
-    /// `Half-transformed (\mu\nu|rs) buffer.`
+    /// Half-transformed integrals in `[\mu, \nu, r, s]` order.
     worka: Vec<T>,
-    /// `Three-quarter-transformed (\mu q|rs) buffer.`
+    /// Three-quarter-transformed integrals in `[\mu, q, r, s]` order.
     workb: Vec<T>,
 }
 
@@ -57,10 +57,10 @@ impl<T: StateScalar> ERIAO2MOScratch<T> {
 /// intermediate tensor is permuted.
 /// # Arguments:
 /// - `eri`: AO basis ERIs in `[\mu, \nu, \lambda, \sigma]` order.
-/// - `c_mu_p`: `MO coefficients C_{\mu,p}, conjugated in the transform.`
-/// - `c_nu_q`: `MO coefficients C_{\nu,q}.`
-/// - `c_lam_r`: `MO coefficients C_{\lambda,r}, conjugated in the transform.`
-/// - `c_sig_s`: `MO coefficients C_{\sigma,s}.`
+/// - `c_mu_p`: MO coefficients `C_{\mu,p}`, conjugated in the transform.
+/// - `c_nu_q`: MO coefficients `C_{\nu,q}`.
+/// - `c_lam_r`: MO coefficients `C_{\lambda,r}`, conjugated in the transform.
+/// - `c_sig_s`: MO coefficients `C_{\sigma,s}`.
 /// - `out`: Output ERIs in `[p, q, r, s]` order.
 /// - `scratch`: Reusable transformation buffers.
 /// # Returns

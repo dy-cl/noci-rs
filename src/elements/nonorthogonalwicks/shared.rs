@@ -117,13 +117,15 @@ fn build_wicks_pairs<T: NOCIScalar>(
         Err(e) => println!("  GPU unavailable for the Wick build ({e}). Using the host."),
     }
 
+    // The host uses the same plan for a CPU build and for recovery after a GPU failure.
     let cache = state.factors.as_mut().map(|factors| &mut factors.cpu);
     let mut build = CpuWicksBuild::new(ao, nmo, slab, cache);
     let Ok(meta) = build.build_pairs(&ao.s, parents, tol, layout, rank);
     meta
 }
 
-/// Determine pair-specific alpha and beta zero-overlap and near-zero counts needed to allocate only reachable rank-four intermediates.
+/// Count zero and near-zero pairs separately for each spin. Zero counts determine which
+/// rank-four tensors can contribute. Near-zero counts determine the number of branches.
 /// # Arguments:
 /// - `ao`: Contains AO integrals and overlap matrix.
 /// - `refs`: Reference determinants in the flattened pair ordering.
@@ -148,6 +150,7 @@ fn plan_wicks_pairs<T: NOCIScalar>(
                 ri.oa,
                 tol,
             );
+
             let (mb, nb) = SpinPair::count_zero_overlap_pairs(
                 &ao.s,
                 rj.cb.as_ref(),
@@ -156,6 +159,7 @@ fn plan_wicks_pairs<T: NOCIScalar>(
                 ri.ob,
                 tol,
             );
+
             plans.push(PairZeroCounts { ma, mb, na, nb });
         }
     }
@@ -171,7 +175,7 @@ fn plan_wicks_pairs<T: NOCIScalar>(
 /// - `parents`: Selected parent orbital frames in reference order.
 /// - `tol`: Tolerance for a number being zero.
 /// - `input`: User input specifications.
-/// # Returns:
+/// # Returns
 /// - `WicksShared<T>`: Shared-memory storage and view for precomputed Wick's intermediates.
 pub fn build_wicks_shared<T: NOCIScalar>(
     world: &impl Communicator,
@@ -199,6 +203,8 @@ pub fn build_wicks_shared<T: NOCIScalar>(
         );
     }
 
+    // Selected NOCI reuses the factors across roots. Other methods release them
+    // as soon as the mixed-spin contractions of a pair are complete.
     let mut state = BuildState {
         factors: input.snoci.as_ref().map(|_| FockCache::default()),
         #[cfg(feature = "gpu")]
@@ -206,6 +212,7 @@ pub fn build_wicks_shared<T: NOCIScalar>(
     };
     #[cfg(feature = "gpu")]
     let mut mirrored = true;
+
     let mut wicks = match input.wicks.storage {
         crate::input::WicksStorage::RAM => {
             // Allocate one slab per shared-memory node; only its local leader populates it.
@@ -216,7 +223,8 @@ pub fn build_wicks_shared<T: NOCIScalar>(
             let mut meta = vec![PairMeta::<T>::default(); offset.len()];
 
             if shared_rank == 0 {
-                // Build every ordered parent pair directly into its assigned slab slices.
+                // SAFETY: the node leader alone writes the allocation until the barrier.
+                // The window contains tensor_len entries of the chemistry scalar.
                 let tensor: &mut [T] =
                     unsafe { std::slice::from_raw_parts_mut(tensor_ptr, tensor_len) };
 
@@ -229,6 +237,7 @@ pub fn build_wicks_shared<T: NOCIScalar>(
                     tol,
                     world,
                 );
+
                 // Other local ranks require a complete shared slab before the barrier.
                 #[cfg(feature = "gpu")]
                 if let Some(slab) = state.resident.as_ref() {
@@ -356,7 +365,7 @@ pub fn build_wicks_shared<T: NOCIScalar>(
 /// - `s`: AO overlap matrix used to update paired orbitals.
 /// - `tol`: Numerical tolerance for the Wick contractions.
 /// - `wicks`: Shared memory Wick's intermediates storage.
-/// # Returns:
+/// # Returns
 /// - `()`: Updates the stored Fock-related Wick's intermediates in `wicks` in place.
 pub(crate) fn update_wicks_fock<T: NOCIScalar>(
     fa: &Array2<T>,
@@ -414,6 +423,8 @@ pub(super) fn update_fock_branches<T: NOCIScalar, U, E>(
         ] {
             let mut pair = None;
             for i in 0..count {
+                // Vary the opposite spin while keeping the current branch fixed.
+                // `PairBranches::index` always takes alpha before beta.
                 let index = |j| {
                     if alpha {
                         branches.index(idx, i, j)
@@ -421,6 +432,7 @@ pub(super) fn update_fock_branches<T: NOCIScalar, U, E>(
                         branches.index(idx, j, i)
                     }
                 };
+
                 let offset = &view.off[index(0)];
                 let off = if alpha { &offset.aa } else { &offset.bb };
                 let at = off.ff[0][0];
@@ -440,10 +452,12 @@ pub(super) fn update_fock_branches<T: NOCIScalar, U, E>(
                                 tol,
                             )
                         });
+
                         e.insert(build(pair, &pair.branch(i))?)
                     }
                 };
 
+                // The four Fock matrices occupy consecutive slots in the rank-local copy.
                 let target = columns.entry(at).or_insert_with(|| vec![T::zero(); len]);
                 let f0 = contract(alpha, u, off, target)?;
 

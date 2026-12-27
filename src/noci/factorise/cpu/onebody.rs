@@ -662,6 +662,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Diagonal entries of `F + \lambda S` and `S`, `F_{II} + \lambda S_{II}` and `S_{II}`, from the
     /// diagonals fixed when the operator was built.
     /// # Arguments:
+    /// - `self`: Operator holding the unshifted Fock and overlap diagonals.
     /// - `lambda`: Scalar overlap shift in `F + \lambda S`.
     /// # Returns
     /// - `(Array1<T>, Array1<T>)`: Diagonal of `F + \lambda S` and diagonal of `S`.
@@ -681,6 +682,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Slater-Condon rules otherwise, whatever representation applies the pair. A factorisation
     /// resident on a GPU evaluates them there when it can serve every pair.
     /// # Arguments:
+    /// - `self`: Factorisation supplying the parent layout and any resident GPU operator.
     /// - `data`: Shared NOCI data, with Wick intermediates when available.
     /// - `fock`: Current generalised-Fock data.
     /// # Returns
@@ -753,6 +755,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Apply same-parent orthogonal `Y^P += (F^{PP}+\lambda S^{PP})D^P` from the tabulated couplings.
     /// Target rows are gathered in parallel, each from the sources it connects to.
     /// # Arguments:
+    /// - `self`: Factorisation supplying the parent's target rows.
     /// - `block`: Same-parent orthogonal action data.
     /// - `vectors`: Source determinant vector and output determinant vector to accumulate.
     /// - `lambda`: Scalar overlap shift.

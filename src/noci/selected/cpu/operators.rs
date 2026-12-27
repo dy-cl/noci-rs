@@ -1,4 +1,5 @@
 // noci/selected/cpu/operators.rs
+//! Candidate couplings, projected NOCI-PT2 products and preconditioning.
 
 #[cfg(feature = "gpu")]
 #[path = "../gpu/operators.rs"]
@@ -63,6 +64,7 @@ pub(in crate::noci::selected) struct CandidateM<T: NOCIScalar> {
     resident: Option<CudaSlice<T::Device>>,
 }
 
+/// Backing store for the packed upper triangle of `M = F - E_0 S`.
 enum PackedStorage<T: NOCIScalar> {
     /// Packed candidate-candidate matrix stored in process memory.
     Ram(Vec<T>),
@@ -141,6 +143,7 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
     time_call!(crate::timers::selected::add_build_snoci_couplings, {
         let (candidates, distribution) = candidates;
         let op = Fock { fock, shift: 0.0 };
+
         let rows = factorised_couplings(data, fock, selected_space, candidates, coeffs);
 
         // Retain the direct row contraction for small products and incomplete source spaces.
@@ -155,8 +158,13 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
                     |y: &mut T, f, c| *y += f * c,
                 )
             };
+
+            // The selected rows give the reference expectation and the candidate
+            // rows give the projection vector `F_{a0}`.
             let f_i0 = fock_rows(selected_space);
             let f_a0 = fock_rows(candidates);
+
+            // Accumulate `H_{a0}` and `S_{a0}` from the same determinant pairs.
             let (v_a, s_a0): (Vec<T>, Vec<T>) = contract_noci_rows(
                 data,
                 &HamiltonianOverlap,
@@ -170,6 +178,7 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
             )
             .into_iter()
             .unzip();
+
             [f_i0, f_a0, v_a, s_a0]
         };
 
@@ -181,6 +190,8 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
                     println!("  GPU unavailable for the couplings ({e}), using the host.")
                 })
                 .ok()?;
+
+            // Both subsets use the selected determinants as the ket space.
             let fock_rows = |left| {
                 device
                     .contract_noci_rows_fock(
@@ -192,11 +203,17 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
                     )
                     .expect("GPU Fock rows failed")
             };
+
+            // The selected rows give the reference expectation and the candidate
+            // rows give the projection vector `F_{a0}`.
             let f_i0 = fock_rows(selected);
             let f_a0 = fock_rows(pool);
+
+            // Keep the original candidate order for the projection below.
             let (v_a, s_a0) = device
                 .contract_noci_rows_hamiltonian_overlap(data, pool, selected, coeffs)
                 .expect("GPU Hamiltonian rows failed");
+
             Some([f_i0, f_a0, v_a, s_a0])
         });
 
@@ -239,8 +256,8 @@ pub(in crate::noci::selected) fn build_snoci_couplings<T: NOCIScalar + Into<Comp
     })
 }
 
-/// Build the packed candidate matrix in RAM or the requested file. On a single rank,
-/// retain the CUDA build allocation for the solver when device memory permits.
+/// Store the upper triangle of `M = F - E_0 S` in RAM or a memory map.
+/// A single rank can also reuse the builder's device allocation in the solver.
 /// # Arguments:
 /// - `op`: Candidates, Fock operator and reference expectation value `E_0`.
 /// - `path`: Backing file for the packed matrix, or `None` to keep it in memory.
@@ -260,10 +277,16 @@ pub(in crate::noci::selected) fn build_candidate_m<T: NOCIScalar>(
             .checked_mul(n + 1)
             .and_then(|x| x.checked_div(2))
             .expect("packed candidate matrix length overflow");
+
+        // Each rank needs a complete host triangle for the diagonal and for
+        // products that cannot use the device copy.
         let host = if let Some(path) = path {
             let nbytes = len
                 .checked_mul(size_of::<T>())
                 .expect("packed candidate matrix byte size overflow");
+
+            // Each rank has its own file. Size it before mapping so a packed
+            // row addresses the same scalar range as in the RAM allocation.
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -272,6 +295,8 @@ pub(in crate::noci::selected) fn build_candidate_m<T: NOCIScalar>(
                 .open(path)
                 .unwrap();
             file.set_len(nbytes as u64).unwrap();
+
+            // SAFETY: the rank owns this file for the lifetime of the mapping.
             PackedStorage::Disk(unsafe { MmapOptions::new().len(nbytes).map_mut(&file).unwrap() })
         } else {
             let mut m = Vec::new();
@@ -280,11 +305,15 @@ pub(in crate::noci::selected) fn build_candidate_m<T: NOCIScalar>(
             m.resize(len, T::zero());
             PackedStorage::Ram(m)
         };
+
         let mut matrix = CandidateM {
             host,
             #[cfg(feature = "gpu")]
             resident: None,
         };
+
+        // Build directly into the packed layout. With several ranks the solver
+        // later uploads only the cyclic rows assigned to each rank.
         #[cfg(feature = "gpu")]
         if let Some(rows) = DeviceNOCIRows::new(op.data, Some(op.fock)) {
             match rows.and_then(|rows| {
@@ -305,6 +334,8 @@ pub(in crate::noci::selected) fn build_candidate_m<T: NOCIScalar>(
                 ),
             }
         }
+
+        // Rebuild every row on the host even if the GPU filled part of the matrix.
         fill_candidate_m(op, matrix.as_mut_slice());
         matrix
     })
@@ -330,7 +361,9 @@ fn fill_candidate_m<T: NOCIScalar>(
             let ldet = op.candidates[a];
             let row = packed_upper_row(n, a);
             let row_len = n - a;
-            // Rows in packed upper-triangular storage are disjoint, and each `a` is visited once.
+
+            // SAFETY: row `a` occupies a disjoint interval of `n - a` entries.
+            // Rayon visits each row once, and the allocation lives through the loop.
             let row =
                 unsafe { std::slice::from_raw_parts_mut((m_addr as *mut T).add(row), row_len) };
 
@@ -341,6 +374,8 @@ fn fill_candidate_m<T: NOCIScalar>(
                     .iter()
                     .map(|&gdet| DetPair::from_space(op.data.space, ldet, gdet)),
             );
+
+            // Write the shifted elements directly into this worker's row.
             calculate_pairs(
                 op.data,
                 &Fock {
@@ -394,6 +429,7 @@ pub(in crate::noci::selected) fn build_candidate_m_diag<T: NOCIScalar>(
                         dets.iter()
                             .map(|&det| DetPair::from_space(op.data.space, det, det)),
                     );
+
                     calculate_pairs(
                         op.data,
                         &Fock {
@@ -431,6 +467,7 @@ pub(in crate::noci::selected) fn build_candidate_s_diag<T: NOCIScalar>(
                     dets.iter()
                         .map(|&det| DetPair::from_space(op.data.space, det, det)),
                 );
+
                 calculate_pairs(op.data, &Overlap, pairs, Some(scratch), diag);
             },
         );
@@ -512,6 +549,9 @@ where
                             }
                             pairs.push(DetPair::from_space(op.data.space, ldet, gdet));
                         }
+
+                        // The scatter below uses the same filter to recover the
+                        // column label of each surviving pair.
                         values.clear();
                         values.resize(pairs.len(), T::from_real(0.0));
                         calculate_pairs(op.data, pair_op, &pairs, Some(&mut scratch), &mut values);
@@ -549,8 +589,8 @@ where
         )
 }
 
-/// Prepare the projected Fock product for the explicit PT2 solver. Each rank keeps its
-/// packed rows on its GPU when they fit and uses the host rows on a device error.
+/// Prepare the explicit PT2 product `M^\Omega x` from the shifted Fock rows of `F - E_0 S`.
+/// Sum the rank-local products before applying the reference projection once per vector.
 /// # Arguments:
 /// - `op`: Candidate determinants and Fock data.
 /// - `p`: Projection contractions in the Krylov scalar.
@@ -570,10 +610,15 @@ where
 {
     let first = world.rank() as usize;
     let stride = world.size() as usize;
+
+    // If no matrix was stored, the host evaluates the same shifted entries on demand.
     let fock = Fock {
         fock: op.fock,
         shift: op.projection.e0,
     };
+
+    // Transfer ownership of the resident triangle to the closure. An MPI rank
+    // with no rows contributes a zero vector without allocating a workspace.
     #[cfg(feature = "gpu")]
     let mut matrix = matrix;
     #[cfg(feature = "gpu")]
@@ -582,6 +627,7 @@ where
         .filter(|_| first < op.candidates.len())
         .and_then(|matrix| {
             let resident = matrix.resident.take();
+
             match packed::DevicePackedFock::new(
                 matrix.as_slice(),
                 resident,
@@ -603,6 +649,9 @@ where
         time_call!(crate::timers::selected::add_apply_omega_m, {
             let mut y = time_call!(crate::timers::selected::add_apply_candidate_m, {
                 let host = || apply_owned_rows(op, &fock, m, x, first, stride);
+
+                // A failed product invalidates this rank's device workspace for
+                // the rest of the solve. Other ranks can continue using theirs.
                 #[cfg(feature = "gpu")]
                 let local = match device.as_mut().map(|rows| rows.apply(x)) {
                     Some(Ok(y)) => y,
@@ -615,24 +664,28 @@ where
                 };
                 #[cfg(not(feature = "gpu"))]
                 let local = host();
+
                 all_reduce_array1(world, Array1::from_vec(local))
             });
+
+            // Each rank now has the full product, so the reference terms enter
+            // exactly once, independent of the communicator size.
             apply_projection_correction(&mut y, p, p.s_0a.dot(x), p.f_0a.dot(x), R::from_real(0.0));
             y
         })
     }
 }
 
-/// Apply factorised projected `(F - E0 S + i epsilon Q)x`.
+/// Apply the factorised projected operator `(M^\Omega + i \epsilon Q)x`.
 /// # Arguments:
 /// - `op`: Matrix-free projected NOCI-PT2 operator data.
 /// - `p`: Projection contractions represented in Krylov scalar `R`.
 /// - `one_body`: Cached spin-factorised one-body operator.
 /// - `scratch`: Reusable one-body contraction buffers in scalar `R`.
 /// - `x`: Krylov vector to apply shifted operator to.
-/// - `imag_shift`: Imaginary shift strength `epsilon`.
+/// - `imag_shift`: Imaginary shift strength `\epsilon`.
 /// # Returns:
-/// - `Array1<R>`: Matrix-vector product `(M^Omega + i epsilon Q)x`.
+/// - `Array1<R>`: Matrix-vector product `(M^\Omega + i \epsilon Q)x`.
 pub(in crate::noci::selected) fn apply_factorised_shifted_omega_m<T, R>(
     op: &PT2ProjectedOperator<'_, '_, '_, T>,
     p: &PT2Projection<R>,
@@ -648,18 +701,21 @@ where
     if x.iter().all(|&xi| xi == R::from_real(0.0)) {
         return Array1::from_elem(x.len(), R::from_real(0.0));
     }
-    // `M^Omega(epsilon) = F - E_0 S + i epsilon S
+
+    // `M^\Omega(\epsilon) = F - E_0 S + i \epsilon S
     //                     - F_{a0} S_{0b} - S_{a0} F_{0b}
-    //                     + (2 E_0 - i epsilon) S_{a0} S_{0b}`.
+    //                     + (2 E_0 - i \epsilon) S_{a0} S_{0b}`.
     let sx = p.s_0a.dot(x);
     let fx = p.f_0a.dot(x);
+
+    // Form the unprojected action with `\lambda = -E_0 + i \epsilon`.
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
     let mut y = one_body.apply_one_body(x, op.data, lambda, scratch, (0, 1));
     apply_projection_correction(&mut y, p, sx, fx, R::from_imag(imag_shift));
     y
 }
 
-/// Apply factorised projected `(F - E0 S + i epsilon Q)x` across MPI ranks.
+/// Apply the factorised projected operator `(M^\Omega + i \epsilon Q)x` across MPI ranks.
 /// # Arguments:
 /// - `op`: Matrix-free projected NOCI-PT2 operator data.
 /// - `p`: Projection contractions represented in Krylov scalar `R`.
@@ -667,9 +723,9 @@ where
 /// - `scratch`: Reusable one-body contraction buffers in scalar `R`.
 /// - `x`: Replicated Krylov vector to apply shifted operator to.
 /// - `world`: MPI communicator.
-/// - `imag_shift`: Imaginary shift strength `epsilon`.
+/// - `imag_shift`: Imaginary shift strength `\epsilon`.
 /// # Returns:
-/// - `Array1<R>`: Globally reduced matrix-vector product `(M^Omega + i epsilon Q)x`.
+/// - `Array1<R>`: Globally reduced matrix-vector product `(M^\Omega + i \epsilon Q)x`.
 pub(in crate::noci::selected) fn apply_factorised_shifted_omega_m_mpi<T, R>(
     op: &PT2ProjectedOperator<'_, '_, '_, T>,
     p: &PT2Projection<R>,
@@ -686,11 +742,14 @@ where
     if x.iter().all(|&xi| xi == R::from_real(0.0)) {
         return Array1::from_elem(x.len(), R::from_real(0.0));
     }
-    // `M^Omega(epsilon) = F - E_0 S + i epsilon S
+
+    // `M^\Omega(\epsilon) = F - E_0 S + i \epsilon S
     //                     - F_{a0} S_{0b} - S_{a0} F_{0b}
-    //                     + (2 E_0 - i epsilon) S_{a0} S_{0b}`.
+    //                     + (2 E_0 - i \epsilon) S_{a0} S_{0b}`.
     let sx = p.s_0a.dot(x);
     let fx = p.f_0a.dot(x);
+
+    // Form the unprojected action with `\lambda = -E_0 + i \epsilon`.
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
     let partial = one_body.apply_one_body(
         x,
@@ -699,12 +758,14 @@ where
         scratch,
         (world.rank() as usize, world.size() as usize),
     );
+
+    // The projection uses the complete product and the replicated input.
     let mut y = all_reduce_array1(world, partial);
     apply_projection_correction(&mut y, p, sx, fx, R::from_imag(imag_shift));
     y
 }
 
-/// Prepare the explicit projected overlap product `Qx = Sx - S_a0 (S_0a x)`.
+/// Prepare the explicit projected overlap product `Qx = Sx - S_{a0} (S_{0a} x)`.
 /// Each MPI rank evaluates both Hermitian contributions from its owned rows and retains its
 /// device workspace across products. A GPU error switches only the affected rank to host rows.
 /// # Arguments:
@@ -724,6 +785,8 @@ where
 {
     let first = world.rank() as usize;
     let stride = world.size() as usize;
+
+    // Reuse the Wick data and the same cyclic row partition as the Fock product.
     #[cfg(feature = "gpu")]
     let mut device = op
         .data
@@ -747,6 +810,8 @@ where
 
     move |x| {
         let host = || apply_owned_rows(op, &Overlap, None, x, first, stride);
+
+        // As for the Fock product, retry failed rows on the host before the reduction.
         #[cfg(feature = "gpu")]
         let local = match device.as_mut().map(|rows| rows.apply(x)) {
             Some(Ok(y)) => y,
@@ -760,6 +825,7 @@ where
         #[cfg(not(feature = "gpu"))]
         let local = host();
 
+        // Remove the reference component from the full product `S x`.
         let mut y = all_reduce_array1(world, Array1::from_vec(local));
         let sx = p.s_0a.dot(x);
         for a in 0..y.len() {
@@ -810,7 +876,7 @@ where
     y
 }
 
-/// Apply the explicit imaginary-shifted NOCI-PT2 matrix `M + i \epsilon Q`.
+/// Apply the explicit imaginary-shifted NOCI-PT2 matrix `M^\Omega + i \epsilon Q`.
 /// # Arguments:
 /// - `x`: Replicated Krylov vector.
 /// - `imag_shift`: Imaginary shift strength.
@@ -824,23 +890,27 @@ pub(in crate::noci::selected) fn apply_shifted_omega_m<R: NOCIScalar>(
     overlap: &mut impl FnMut(&Array1<R>) -> Array1<R>,
 ) -> Array1<R> {
     let mut y = fock(x);
+
+    // For an unshifted solve the overlap workspace can remain uninitialised.
     if imag_shift != 0.0 {
         let iq = R::from_imag(imag_shift);
         let qx = overlap(x);
+
         for a in 0..y.len() {
             y[a] += iq * qx[a];
         }
     }
+
     y
 }
 
 /// Apply shared NOCI-PT2 projection correction to an unprojected one-body action.
 /// # Arguments:
 /// - `y`: Unprojected candidate-space action to correct in place.
-/// - `p`: Projection contractions used to form `M^Omega`.
+/// - `p`: Projection contractions used to form `M^\Omega`.
 /// - `sx`: Contraction `s_x = \sum_b S_{0b}x_b`.
 /// - `fx`: Contraction `f_x = \sum_b F_{0b}x_b`.
-/// - `imag_shift`: Imaginary scalar `i epsilon`.
+/// - `imag_shift`: Imaginary scalar `i \epsilon`.
 /// # Returns:
 /// - `()`: Applies projection terms in place.
 fn apply_projection_correction<R: NOCIScalar>(
@@ -905,11 +975,13 @@ pub(in crate::noci::selected) fn fock_variance<T: NOCIScalar>(
 /// - `m_diag`: Diagonal of the unprojected candidate-candidate matrix `M`.
 /// - `s_diag`: Optional diagonal of the unprojected candidate-candidate overlap matrix `S`.
 /// - `variance`: Candidate Fock variances for the Fock-scaled Woodbury diagonal, if requested.
-/// - `p`: Projection contractions used to form `M^Omega`.
+/// - `p`: Projection contractions used to form `M^\Omega`.
 /// - `kind`: Requested SNOCI preconditioner type.
-/// - `imag_shift`: Imaginary shift strength `epsilon`.
+/// - `imag_shift`: Imaginary shift strength `\epsilon`.
 /// # Returns:
-/// - `Preconditioner<R>`: Preconditioner for applying an approximate inverse of `M^Omega`.
+/// - `Preconditioner<R>`: Preconditioner for applying an approximate inverse of `M^\Omega`.
+/// # Panics
+/// - If a nonzero shift is requested without the overlap diagonal.
 pub(in crate::noci::selected) fn build_preconditioner<T, R>(
     m_diag: &Array1<T>,
     s_diag: Option<&Array1<T>>,
@@ -929,6 +1001,8 @@ where
         m_diag.mapv(<R as From<T>>::from)
     };
     if imag_shift != 0.0 {
+        // A projected diagonal uses Q for the imaginary shift. The Woodbury
+        // correction includes the reference terms separately, so it uses S here.
         let s_diag = s_diag.expect("shifted preconditioner requires S diagonal");
         let iq = R::from_imag(imag_shift);
         if projected {
@@ -953,14 +1027,14 @@ where
     Preconditioner::new(&diag, p, kind, imag_shift)
 }
 
-/// Build the diagonal of the projected candidate-candidate shifted Fock matrix `M^Omega`.
+/// Build the diagonal of the projected candidate-candidate shifted Fock matrix `M^\Omega`.
 ///
 /// # Arguments:
 /// - `m_diag`: Diagonal of the unprojected candidate-candidate matrix `M`.
-/// - `p`: Projection contractions used to form `M^Omega`.
+/// - `p`: Projection contractions used to form `M^\Omega`.
 ///
 /// # Returns:
-/// - `Array1<R>`: Diagonal entries of `M^Omega`.
+/// - `Array1<R>`: Diagonal entries of `M^\Omega`.
 pub(in crate::noci::selected) fn build_omega_m_diag<T, R>(
     m_diag: &Array1<T>,
     p: &PT2Projection<R>,
