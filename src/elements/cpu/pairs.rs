@@ -253,7 +253,7 @@ pub(crate) fn calculate_pairs_dense<T, Op>(
                 }
             }
 
-            // Evaluate the orthogonal and Wick columns of the run as one batch each.
+            // Orthogonal columns use the ket occupations and excitation labels.
             if !orthogonal.is_empty() {
                 calculate_pairs_orthogonal_batched(
                     &orthogonal,
@@ -265,6 +265,8 @@ pub(crate) fn calculate_pairs_dense<T, Op>(
                     },
                 );
             }
+
+            // Every Wick column in this run shares the same ordered parent pair.
             if let Some(wicks) = wicks
                 && !nonorthogonal.is_empty()
             {

@@ -110,6 +110,7 @@ __device__ inline complex shuffle_down(complex value, int offset) {
 }
 
 /// @brief Sum a block's values in a fixed order. All threads must participate.
+/// @tparam Scalar Chemistry scalar `T` for matrix rows or Krylov scalar `R` for products.
 /// @param value This thread's value.
 /// @param shared One shared entry per warp.
 /// @return The sum in thread zero.

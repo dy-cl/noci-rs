@@ -5,7 +5,7 @@
 /// @param direct Direct transformation in `[r,c,i,j]` order.
 /// @param exchange Exchange transformation in `[r,i,c,j]` order.
 /// @param n Number of molecular orbitals.
-/// @param out The same-spin slot of the final Wick slab.
+/// @param out Same-spin slab block of `n^4` scalars in row-major `[i,j,r,c]` order.
 extern "C" __global__ void write4ijrc_device(
     const T *direct, const T *exchange, unsigned long long n, T *out
 ) {
@@ -29,6 +29,7 @@ extern "C" __global__ void write4ijrc_device(
     }
     __syncthreads();
 
+    // Each thread now reads the column filled by the other rows of its tile.
     const auto row = blockIdx.x * WARP + threadIdx.y;
     const auto col = blockIdx.y * WARP + threadIdx.x;
     for (int k = 0; k < WARP; k += blockDim.y) {
@@ -42,14 +43,14 @@ extern "C" __global__ void write4ijrc_device(
 /// Both virtual corrections share the tiled transpose to avoid separate passes over the factors.
 /// @param m AO contraction, row-major `n \times n`.
 /// @param row_adj Adjoint row orbitals `(V_x,O_w)^\dagger` in `[v,n]` order.
-/// @param col Column orbitals `(O_x,V_w)`.
+/// @param col Column orbitals `(O_x,V_w)` in row-major `[n,v]` order.
 /// @param n Number of AOs.
 /// @param v Number of MOs.
 /// @param first First virtual column to subtract, or `v` for `m_i=1`.
-/// @param xc Product `M S C_{\text{col}}`, before the virtual correction.
-/// @param cx_adj Product `C_{\text{row}}^\dagger S M`, corrected in place for `Y^{(0)}`.
-/// @param mt Transpose of `M` without complex conjugation.
-/// @param xc_t Transpose of the corrected `X_C`.
+/// @param xc Product `M S C_{\text{col}}` in `[n,v]` order before the virtual correction.
+/// @param cx_adj Product `C_{\text{row}}^\dagger S M` in `[v,n]` order, corrected in place.
+/// @param mt Unconjugated transpose of `M` in `[n,n]` order.
+/// @param xc_t Unconjugated transpose of the corrected `X_C` in `[v,n]` order.
 extern "C" __global__ void build_cx_xc_device(
     const T *m, const T *row_adj, const T *col, unsigned n, unsigned v, unsigned first,
     const T *xc, T *cx_adj, T *mt, T *xc_t
@@ -63,7 +64,8 @@ extern "C" __global__ void build_cx_xc_device(
     const unsigned column = blockIdx.x * WARP;
     const unsigned j = column + threadIdx.x;
 
-    // The ket virtuals are the last v - first columns of X_C.
+    // On the orbital plane, subtract the ket virtuals before transposing `X_C`.
+    // Setting `first = v` skips both virtual corrections for `m_i = 1`.
     for (unsigned k = threadIdx.y; k < WARP; k += blockDim.y) {
         if (row + k < n && j < width) {
             const auto t = (row + k) * width + j;
@@ -89,7 +91,9 @@ extern "C" __global__ void build_cx_xc_device(
 }
 
 /// @brief Combine both Hamiltonian columns when `m_\alpha=m_\beta=0`.
-/// @param slab Wick intermediates in the common layout.
+/// Both spin sums use the same replacement index. One launch reads each contribution once
+/// and avoids a temporary matrix for `F_\sigma + V_{\sigma\sigma}`.
+/// @param slab Wick matrices in row-major `[z,r]` order. All offsets count scalars.
 /// @param ha Alpha one-electron offset.
 /// @param va Alpha same-spin offset.
 /// @param ab Alpha mixed-spin offset.
@@ -97,7 +101,7 @@ extern "C" __global__ void build_cx_xc_device(
 /// @param vb Beta same-spin offset.
 /// @param ba Beta mixed-spin offset.
 /// @param out First of the consecutive alpha and beta result offsets.
-/// @param len Entries per column matrix.
+/// @param len Number of entries `n_{\text{mo}}^2` in each column matrix.
 extern "C" __global__ void write_hcol0_device(
     T *slab, unsigned long long ha, unsigned long long va, unsigned long long ab,
     unsigned long long hb, unsigned long long vb, unsigned long long ba,
