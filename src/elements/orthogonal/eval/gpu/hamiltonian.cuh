@@ -7,7 +7,7 @@
 /// @brief Hamiltonian and overlap elements of one same-parent pair, the counterpart of
 /// `xw_hamiltonian_orthogonal_const`.
 /// @param parent Integrals of the shared parent.
-/// @param integrals Device array of `DeviceOrthogonal`.
+/// @param integrals Row-major parent blocks at the scalar offsets in `parent`.
 /// @param bra Bra determinant.
 /// @param ket Ket determinant of the same parent.
 /// @param enuc Nuclear repulsion energy.
@@ -22,9 +22,10 @@ __device__ void xw_hamiltonian_orthogonal(
     T *h,
     T *s
 ) {
-    // Excitation of the bra from the ket; pairs beyond a double have zero elements.
+    // Measure the bra excitation from the ket. Pairs beyond a double have zero elements.
     int holes[2][2], particles[2][2], ranks[2];
     double phase;
+
     int total = connection_data(bra, ket, 2, holes, particles, ranks, &phase);
     *h = 0.0;
     *s = 0.0;
@@ -45,7 +46,7 @@ __device__ void xw_hamiltonian_orthogonal(
     };
 
     if (total == 0) {
-        // `H_xx = E_nuc + \sum_{i\sigma} h^\sigma_{ii}
+        // `H_{xx} = E_{\text{nuc}} + \sum_{i\sigma} h^\sigma_{ii}
         //        + \frac12 \sum_{ij\sigma} \langle ii||jj\rangle
         //        + \sum_{i \in O_\alpha, j \in O_\beta} (ii|jj)`.
         // Start from the nuclear repulsion and one-electron part.
@@ -101,7 +102,7 @@ __device__ void xw_hamiltonian_orthogonal(
         return;
     }
 
-    // Doubles: `p \langle ai||jb\rangle` within one spin, `p (ai|jb)` across the spins.
+    // Double excitations give `p \langle ai||jb\rangle` within one spin, `p (ai|jb)` across the spins.
     if (ranks[0] == 2 || ranks[1] == 2) {
         int spin = ranks[0] == 2 ? 0 : 1;
         int i = holes[spin][0];

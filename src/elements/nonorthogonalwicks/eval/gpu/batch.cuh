@@ -5,8 +5,9 @@
 #include "elements/nonorthogonalwicks/eval/gpu/onebody.cuh"
 #include "elements/nonorthogonalwicks/eval/gpu/prepare.cuh"
 
-/// @brief Like `xw_spin_factor_row` in `batch.rs`, sum one spin's branches using the same labels for each branch. Alpha visits combinations
-/// (k, 0) and beta visits (0, k). Include both strings' excitation phases in the result.
+/// @brief Sum the branches of one spin with the same labels as `xw_spin_factor_row` in
+/// `eval/cpu/batch.rs`. Alpha visits combinations `(k, 0)` and beta visits `(0, k)`.
+/// Both sums include the excitation phases of the bra and ket.
 /// @param pair Locations of the ordered pair in the branch table.
 /// @param combinations Wick metadata of each near-zero corner.
 /// @param slab Resident Wick intermediates.
@@ -23,10 +24,12 @@ __device__ void xw_spin_factor_prepared(
     const DeviceWicksPair &pair, const DeviceWicksCombination *combinations, const T *slab,
     int s, int l, Rows rows, Cols cols, const WickScratch &w, double phase, T *overlap, T *fock
 ) {
+    // Beta varies fastest, so an alpha step skips a complete row of beta branches.
     unsigned long long branches = s == 0 ? pair.na : pair.nb;
     unsigned long long step = s == 0 ? pair.nb : 1;
     T sum_s = 0.0;
     T sum_f = 0.0;
+
     for (unsigned long long k = 0; k < branches; ++k) {
         const DeviceWicksSpin &spin = combinations[pair.start + k * step].spin[s];
         T so, fo;
@@ -37,9 +40,12 @@ __device__ void xw_spin_factor_prepared(
         } else {
             xw_onebody_gen(spin, slab, s, l, rows, cols, w, &so, &fo);
         }
+
         sum_s += so;
         sum_f += fo;
     }
+
+    // Excitation phases are common to every branch of this pair.
     *overlap = phase * sum_s;
     *fock = phase * sum_f;
 }

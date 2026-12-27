@@ -1,19 +1,13 @@
 // noci/gpu/matrix.cu
-// CUDA kernels of `DeviceNOCIRows` in `gpu/matrix.rs`, the GPU counterpart of `contract_noci_rows` in
-// `matrix.rs`: `y_l = \sum_r O_{lr} c_r` over the determinant pairs of the reference pairs the GPU
-// evaluates, without storing the block. Each pair takes the engine `route` chooses, as on the host:
-// the Slater-Condon integrals of `DeviceOrthogonal` for one orthonormal parent, and otherwise the
-// Wick intermediates of `DeviceWicks`. `build/build.rs` compiles this file to a fatbin, and
-// every kernel has C linkage so the host looks it up by name. Parameters carry the names of the
-// `matrix.rs` values passed to them.
+// NOCI matrix blocks and row products `y_l = \sum_r O_{lr} c_r` for `gpu/matrix.rs`.
+// As in `cpu/matrix.rs`, `route` selects the Slater-Condon rules for pairs from one
+// orthonormal parent and the Wick intermediates for the remaining nonzero pairs.
 //
-// `contract_fock_rows` gives each bra row to a block, whose threads share the bra's factor row;
-// `contract_hamiltonian_overlap_rows` gives each to a warp, so pairs of very different cost hold up
-// only their own warp rather than a block barrier. Either way the threads take the kets in a fixed
-// stride and sum their shares in a fixed tree, so every row is summed in the same order on every
-// run. Every thread owns one slice of the scratch, sized for the largest contraction order of
-// the call, so pairs of any excitation rank are served. Coefficients, intermediates and rows are
-// in the chemistry scalar `T`.
+// Fock and candidate overlap kernels assign one bra to a block so its threads can
+// share factors for repeated ket spin strings. Hamiltonian products use one warp
+// per bra to isolate the cost of high-rank pairs. Each thread has its own Wick
+// workspace and reductions use a fixed tree. Matrix elements use the chemistry
+// scalar `T`. The candidate overlap product accumulates in the Krylov scalar `R`.
 
 #include "gpu/reduction.cuh"
 #include "elements/nonorthogonalwicks/eval/gpu/mod.cuh"
@@ -23,25 +17,26 @@
 /// @brief Evaluate shifted Fock rows by reusing factors over distinct ket spin strings, as
 /// `calculate_fs_pairs_wicks` does. Each bra row either contributes to a contraction or writes
 /// its upper-triangular elements into a packed band.
+/// @tparam Packed Write a band of `F - shift S` if true, otherwise contract with `c`.
 ///
-/// @param pairs Location of each ordered reference pair's combinations, `nref x nref`.
+/// @param pairs Combination ranges in `[bra parent, ket parent]` order.
 /// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
 /// @param slab Device slab of `DeviceWicks`.
 /// @param parents Orthogonal integrals record of each parent.
 /// @param integrals Device array of `DeviceOrthogonal`.
-/// @param scratch Scratch of every thread of the grid.
+/// @param scratch Interleaved workspace of `11 L^2 + 2 L` scalars per thread, `L = lmax`.
 /// @param lmax Largest contraction order of either spin over the call.
 /// @param left Bra determinants, one row each.
-/// @param nleft End of the bra rows to evaluate.
+/// @param nleft Exclusive end of the bra rows to evaluate.
 /// @param right Ket determinants, the order of `c`.
-/// @param c Coefficients of the ket determinants.
+/// @param c Coefficients in ket order, null for a packed band.
 /// @param nright Number of ket determinants.
 /// @param strings Distinct ket spin strings, the alpha ones first.
 /// @param nalpha Number of distinct ket alpha spin strings.
 /// @param nstring Number of distinct ket spin strings.
-/// @param slots Alpha and beta spin-string positions of each ket.
-/// @param factors Overlap and Fock factors of every spin string, one row per block.
+/// @param slots String positions in `[ket, spin]` order, alpha first.
+/// @param factors Overlap and Fock factors in `[block, string, component]` order.
 /// @param shift Overlap shift of the Fock operator.
 /// @param first First bra row to evaluate.
 /// @param y Contracted rows or packed upper-triangular elements.
@@ -85,9 +80,8 @@ __device__ __forceinline__ void fock_rows(
     for (unsigned long long l = first + blockIdx.x; l < nleft; l += gridDim.x) {
         const DeviceDeterminant bra = left[l];
 
-        // The bra's factor row: `(S_\sigma, F_\sigma)` of every distinct ket spin string that
-        // Wick's theorem serves, evaluated once; the strings of an orthonormal bra parent take the
-        // orthogonal rules instead.
+        // Evaluate each distinct Wick factor once for this bra. Pairs from the
+        // same orthonormal parent use Slater-Condon rules in the ket loop.
         bool orthonormal = parents[bra.parent].fock;
         const DeviceSpinString bras[2] = {spin_string(bra, 0), spin_string(bra, 1)};
 
@@ -105,12 +99,13 @@ __device__ __forceinline__ void fock_rows(
         }
         __syncthreads();
 
-        // This thread's share of the row, kets in a fixed stride.
+        // Packed rows start on the diagonal. Summing the preceding row lengths
+        // gives the start of row `l` relative to the first row in the band.
         T sum = 0.0;
         const unsigned long long column = Packed ? l : 0;
-        // Relative start of packed row l in the band beginning at row first.
         const unsigned long long offset =
             Packed ? (l - first) * (2 * nright - l - first + 1) / 2 : 0;
+
         for (unsigned long long r = column + threadIdx.x; r < nright; r += THREADS) {
             const DeviceDeterminant ket = right[r];
 
@@ -118,6 +113,7 @@ __device__ __forceinline__ void fock_rows(
             T f, s;
             switch (route(bra, ket, 1, orthonormal)) {
                 case RouteZero:
+                    // The packed buffer may still contain values from a previous band.
                     if constexpr (Packed) {
                         y[offset + r - l] = 0.0;
                     }
@@ -135,6 +131,7 @@ __device__ __forceinline__ void fock_rows(
                 }
             }
 
+            // Apply the same overlap shift before storing or contracting the element.
             const T element = f - shift * s;
             if constexpr (Packed) {
                 y[offset + r - l] = element;
@@ -157,13 +154,13 @@ __device__ __forceinline__ void fock_rows(
 }
 
 /// @brief Contract generalised-Fock rows, `y_l = \sum_r (F_{lr} - shift S_{lr}) c_r`.
-/// @param pairs Locations of the ordered reference-pair combinations.
+/// @param pairs Combination ranges in `[bra parent, ket parent]` order.
 /// @param combinations Wick metadata of each near-zero corner.
 /// @param nref Number of reference determinants.
 /// @param slab Resident Wick matrices and tensors.
 /// @param parents Orthogonal integral offsets by parent.
 /// @param integrals Packed one- and two-body parent integrals.
-/// @param scratch Interleaved Wick workspace for the grid.
+/// @param scratch Interleaved workspace of `11 L^2 + 2 L` scalars per thread, `L = lmax`.
 /// @param lmax Maximum contraction order of either spin.
 /// @param left Bra determinants in output row order.
 /// @param nleft Number of bra determinants.
@@ -173,8 +170,8 @@ __device__ __forceinline__ void fock_rows(
 /// @param strings Distinct ket spin strings with alpha strings first.
 /// @param nalpha Number of distinct alpha strings.
 /// @param nstring Total number of distinct spin strings.
-/// @param slots Alpha and beta string indices for each ket.
-/// @param factors Per-block storage for the spin factor rows.
+/// @param slots String positions in `[ket, spin]` order, alpha first.
+/// @param factors Overlap and Fock factors in `[block, string, component]` order.
 /// @param shift Coefficient subtracted from the Fock operator in units of the overlap.
 /// @param y Shifted Fock product in bra order.
 extern "C" __global__ void contract_fock_rows(
@@ -206,13 +203,13 @@ extern "C" __global__ void contract_fock_rows(
 /// @brief Build a band of the row-major packed upper triangle of `F - shift S`.
 /// The candidates stay in caller order. The destination begins at the diagonal of row `first`,
 /// and the band ends before row `end`. Each thread writes its own elements, including zeros.
-/// @param pairs Locations of the ordered reference-pair combinations.
+/// @param pairs Combination ranges in `[bra parent, ket parent]` order.
 /// @param combinations Wick metadata of each near-zero corner.
 /// @param nref Number of reference determinants.
 /// @param slab Resident Wick matrices and tensors.
 /// @param parents Orthogonal integral offsets by parent.
 /// @param integrals Packed one- and two-body parent integrals.
-/// @param scratch Interleaved Wick workspace for the grid.
+/// @param scratch Interleaved workspace of `11 L^2 + 2 L` scalars per thread, `L = lmax`.
 /// @param lmax Maximum contraction order of either spin.
 /// @param candidates Candidate determinants in Krylov vector order.
 /// @param n Number of candidates.
@@ -221,8 +218,8 @@ extern "C" __global__ void contract_fock_rows(
 /// @param strings Distinct ket spin strings with alpha strings first.
 /// @param nalpha Number of distinct alpha strings.
 /// @param nstring Total number of distinct spin strings.
-/// @param slots Alpha and beta string indices for each ket.
-/// @param factors Per-block storage for the spin factor rows.
+/// @param slots String positions in `[ket, spin]` order, alpha first.
+/// @param factors Overlap and Fock factors in `[block, string, component]` order.
 /// @param shift Coefficient subtracted from the Fock operator in units of the overlap.
 /// @param y Packed band beginning at the diagonal of the first owned row.
 extern "C" __global__ void build_packed_fock_rows(
@@ -251,15 +248,16 @@ extern "C" __global__ void build_packed_fock_rows(
         shift, first, y);
 }
 
-/// @brief Apply the rank-owned upper triangle of the candidate overlap. Each block has its
-/// own partial vector, so the conjugate update needs no atomics. Only the final vector leaves
-/// the GPU. The spin factors include the same excitation phases as the packed Fock build.
-/// @param pairs Locations of the ordered reference-pair combinations.
+/// @brief Form this rank's contribution to `y = S x` from the owned upper triangle.
+/// For `a < b`, the same element gives `S_{ab} x_b` and `S_{ab}^* x_a`. Each block
+/// keeps its own vector until `sum_partial_vectors` combines the contributions.
+/// The Wick factors include the excitation phases of both spin strings.
+/// @param pairs Combination ranges in `[bra parent, ket parent]` order.
 /// @param combinations Wick metadata of each near-zero corner.
 /// @param nref Number of reference determinants.
 /// @param slab Resident Wick matrices and tensors.
 /// @param orthogonal Flags for orthonormal parent frames.
-/// @param scratch Interleaved Wick workspace for the grid.
+/// @param scratch Interleaved workspace of `11 L^2 + 2 L` scalars per thread, `L = lmax`.
 /// @param lmax Maximum contraction order of either spin.
 /// @param candidates Candidate determinants in Krylov vector order.
 /// @param n Number of candidates.
@@ -268,33 +266,47 @@ extern "C" __global__ void build_packed_fock_rows(
 /// @param strings Distinct ket spin strings with alpha strings first.
 /// @param nalpha Number of distinct alpha strings.
 /// @param nstring Total number of distinct spin strings.
-/// @param slots Alpha and beta string indices for each ket.
-/// @param factors Per-block storage for the spin factor rows.
+/// @param slots String positions in `[ket, spin]` order, alpha first.
+/// @param factors Overlap factors in `[block, string]` order.
 /// @param x Input Krylov vector in candidate order.
-/// @param partial One private result vector per block.
+/// @param partial Private products in `[block, candidate]` order.
 extern "C" __global__ void contract_symmetric_overlap_rows(
-    const DeviceWicksPair *pairs, const DeviceWicksCombination *combinations,
-    unsigned long long nref, const T *slab, const unsigned char *orthogonal,
-    T *scratch, unsigned long long lmax, const DeviceDeterminant *candidates,
-    unsigned long long n, unsigned long long first, unsigned long long stride,
-    const DeviceSpinString *strings, unsigned long long nalpha, unsigned long long nstring,
-    const unsigned long long *slots, T *factors, const R *x, R *partial
+    const DeviceWicksPair *pairs,
+    const DeviceWicksCombination *combinations,
+    unsigned long long nref,
+    const T *slab,
+    const unsigned char *orthogonal,
+    T *scratch,
+    unsigned long long lmax,
+    const DeviceDeterminant *candidates,
+    unsigned long long n,
+    unsigned long long first,
+    unsigned long long stride,
+    const DeviceSpinString *strings,
+    unsigned long long nalpha,
+    unsigned long long nstring,
+    const unsigned long long *slots,
+    T *factors,
+    const R *x,
+    R *partial
 ) {
     __shared__ alignas(R) unsigned char storage[THREADS / WARP * sizeof(R)];
     R *shared = reinterpret_cast<R *>(storage);
 
-    // Each block owns a private product so different bra rows can contribute
-    // to the same ket without an atomic update.
+    // Spin factors are shared within a block. Each thread needs its own Wick scratch.
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
     WickScratch w = wick_scratch(scratch, thread, (unsigned long long)gridDim.x * THREADS, lmax);
     T *row = factors + blockIdx.x * nstring;
-    R *y = partial + blockIdx.x * n;
 
+    // Clear this block's vector once per application. Different bra rows may
+    // contribute to the same position through their conjugate partners.
+    R *y = partial + blockIdx.x * n;
     for (unsigned long long b = threadIdx.x; b < n; b += THREADS) {
         y[b] = 0.0;
     }
     __syncthreads();
 
+    // Distribute this rank's cyclic sequence of candidate rows across blocks.
     for (unsigned long long a = first + blockIdx.x * stride; a < n; a += gridDim.x * stride) {
         const DeviceDeterminant bra = candidates[a];
         const bool ortho = orthogonal[bra.parent];
@@ -316,8 +328,8 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
         }
         __syncthreads();
 
-        // Visit the upper triangle only. S_ab updates row a and its complex
-        // conjugate updates row b, except on the diagonal.
+        // Each thread owns distinct upper-triangle columns for this bra.
+        // Only the direct terms in row `a` require a block reduction.
         R sum = 0.0;
         const R xa = x[a];
         for (unsigned long long b = a + threadIdx.x; b < n; b += THREADS) {
@@ -338,6 +350,8 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
                     break;
             }
 
+            // Accumulate `S_{ab} x_b` locally and add `S_{ab}^* x_a` directly
+            // to the partner row. The diagonal contributes only once.
             if (xb != R(0.0)) {
                 sum = multiply_add(element, xb, sum);
             }
@@ -346,11 +360,13 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
             }
         }
 
-        // Finish the current row before reusing its factors and reduction space.
+        // Earlier rows may already have contributed to `y[a]` by conjugation.
         const R total = block_sum(sum, shared);
         if (threadIdx.x == 0) {
             y[a] += total;
         }
+
+        // All readers must finish before the next bra overwrites the factor row.
         __syncthreads();
     }
 }
@@ -359,13 +375,13 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
 /// `s_l = \sum_r S_{lr} c_r`, over the GPU-evaluated reference pairs. Each warp contracts bra rows
 /// in a fixed stride of the grid, its lanes taking the kets in a fixed stride.
 ///
-/// @param pairs Location of each ordered reference pair's combinations, `nref x nref`.
+/// @param pairs Combination ranges in `[bra parent, ket parent]` order.
 /// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
 /// @param slab Device slab of `DeviceWicks`.
 /// @param parents Orthogonal integrals record of each parent.
 /// @param integrals Device array of `DeviceOrthogonal`.
-/// @param scratch Scratch of every thread of the grid.
+/// @param scratch Interleaved workspace of `11 L^2 + 2 L` scalars per thread, `L = lmax`.
 /// @param lmax Largest contraction order of either spin over the call.
 /// @param left Bra determinants, one row each.
 /// @param nleft Number of bra determinants.
@@ -456,13 +472,13 @@ extern "C" __global__ void contract_hamiltonian_overlap_rows(
 /// the engine `route` chooses. Threads take pairs in a fixed stride of the grid, each with its own
 /// scratch slice.
 ///
-/// @param pairs Location of each ordered reference pair's combinations, `nref x nref`.
+/// @param pairs Combination ranges in `[bra parent, ket parent]` order.
 /// @param combinations Wick intermediates of every combination.
 /// @param nref Number of references.
 /// @param slab Device slab of `DeviceWicks`.
 /// @param parents Orthogonal integrals record of each parent.
 /// @param integrals Device array of `DeviceOrthogonal`.
-/// @param scratch Scratch of every thread of the grid.
+/// @param scratch Interleaved workspace of `11 L^2 + 2 L` scalars per thread, `L = lmax`.
 /// @param lmax Largest contraction order of either spin over the block.
 /// @param left Bra determinants, sorted.
 /// @param rows Row of each bra in the caller's order.
