@@ -31,6 +31,7 @@
 //!   [doi:10.1063/5.0045442](https://doi.org/10.1063/5.0045442); **157**, 204109 (2022),
 //!   [doi:10.1063/5.0122094](https://doi.org/10.1063/5.0122094).
 
+mod build;
 mod cpu;
 mod eval;
 #[cfg(feature = "gpu")]
@@ -52,7 +53,6 @@ pub use storage::WicksShared;
 pub use shared::build_wicks_shared;
 
 // Crate-visible type re-exports.
-pub(crate) use cpu::build::{DiffSpinBuild, SameSpinBuild};
 #[cfg(feature = "gnocc")]
 pub(crate) use cpu::scratch::WickScratch;
 pub(crate) use cpu::scratch::WickScratchSpin;
@@ -64,12 +64,12 @@ pub(crate) use eval::{OneBodyFactor, OverlapFactor, SpinFactor, SpinFactorRow, S
 pub(crate) use gpu::view::{DeviceRdmFundamentals, DeviceWicks};
 pub(crate) use pairing::{SINGULARTOL, SpinPair};
 pub(crate) use storage::{WICKSDISKCACHEVERSION, WicksDiskMeta, WicksRma};
-pub(crate) use types::{DiffSpinMeta, PairMeta, PairZeroCounts, SameSpinMeta};
+pub(crate) use types::{PairMeta, PairZeroCounts};
 
 // Crate-visible function re-exports.
 pub(crate) use eval::{xw_hamiltonian_overlap_prepared_batched, xw_spin_factor_row};
 pub(crate) use eval::{xw_overlap_prepared, xw_rdmk_same_prepared_batched};
-pub(crate) use layout::{assign_offsets, write_diff_spin, write_hcol0, write_same_spin, write2t};
+pub(crate) use layout::assign_offsets;
 pub(crate) use shared::update_wicks_fock;
 pub(crate) use storage::{create_wicks_mmap, load_wicks_mmap};
 
