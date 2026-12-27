@@ -2,6 +2,7 @@
 //! Reduced density matrices of NOCI states, assembled from determinant-pair transition
 //! densities.
 
+#[path = "cpu/density.rs"]
 mod density;
 #[cfg(feature = "gnocc")]
 mod rdm1;

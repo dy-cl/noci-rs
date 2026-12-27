@@ -46,9 +46,9 @@ use super::{
 };
 use super::{
     apply_factorised_omega_s, apply_factorised_shifted_omega_m,
-    apply_factorised_shifted_omega_m_mpi, apply_omega_s, apply_omega_s_mpi, apply_shifted_omega_m,
-    apply_shifted_omega_m_mpi, build_candidate_m, build_candidate_m_diag, build_candidate_m_disk,
-    build_candidate_s_diag, build_preconditioner, build_snoci_couplings, select_candidates,
+    apply_factorised_shifted_omega_m_mpi, apply_shifted_omega_m, build_candidate_m,
+    build_candidate_m_diag, build_candidate_s_diag, build_preconditioner, build_snoci_couplings,
+    projected_fock, projected_overlap, select_candidates,
 };
 
 /// Hamiltonian, overlap and spin-squared blocks between the selected determinants, in
@@ -69,13 +69,20 @@ struct SNOCIBlocks<T: NOCIScalar> {
 /// Selected and candidate spaces shared by every root of one iteration. The operator
 /// acts on dense candidate indices, while coupling rows use indices in the full space.
 struct SNOCISpaces<'a, T: NOCIScalar> {
+    /// Full determinant space used for Hamiltonian couplings.
     space: &'a NOCISpace<T>,
+    /// Current variational determinants in the full space.
     selected: &'a [NOCIIndex],
+    /// External determinants in the full space.
     candidates: &'a [NOCIIndex],
+    /// Candidate subset used by the projected operator.
     basis: NOCISpace<T>,
+    /// Dense indices into the candidate subset.
     indices: Vec<NOCIIndex>,
+    /// Parent integrals shared by the orthogonal GPU evaluations.
     #[cfg(feature = "gpu")]
     device_mocache: Option<&'a DeviceOrthogonal<T>>,
+    /// Resident selected and candidate determinant spaces.
     #[cfg(feature = "gpu")]
     device: Option<(DeviceNOCISpace, DeviceNOCISpace)>,
 }
@@ -101,6 +108,7 @@ impl<T: NOCIScalar> SNOCIBlocks<T> {
     /// `A \leftarrow [[A, P^\dagger], [P, D]]`, where `P` holds the promoted rows against the earlier
     /// selected determinants and `D` the promoted-promoted block.
     /// # Arguments:
+    /// - `self`: Hamiltonian, overlap and spin-squared blocks before promotion.
     /// - `data`: Shared NOCI matrix-element data over the extended determinant space.
     /// - `selected`: Selected space after the promotion, ending with `promoted`.
     /// - `promoted`: Determinants promoted to the selected space in this iteration.
@@ -283,10 +291,10 @@ fn print_snoci_iteration_result<T: NOCIScalar>(
     }
 }
 
-/// Solve the state-specific NOCI-PT2 problem `M^Omega(epsilon) a(epsilon) = -V^Omega` for one
+/// Solve the state-specific NOCI-PT2 problem `M^\Omega(\epsilon) a(\epsilon) = -V^\Omega` for one
 /// NOCI state of the current space at every imaginary shift.
 /// The generalised Fock operator, `E_0`, the projector `Q = 1 - |\Psi\rangle\langle\Psi|` and
-/// `V^Omega` are all built from the chosen state, so each state needs its own Fock-dependent
+/// `V^\Omega` are all built from the chosen state, so each state needs its own Fock-dependent
 /// intermediates and GMRES solve. The selected-space blocks do not depend on the state and are
 /// passed in.
 /// # Arguments:
@@ -400,16 +408,23 @@ where
         broadcast_array1(world, vector);
     }
 
-    // `M^Omega(epsilon) a(epsilon) = -V^Omega` is solved in scalar `R`.
-    // Chemistry-derived projection vectors and `V^Omega` cross the scalar boundary only here.
+    // `M^\Omega(\epsilon) a(\epsilon) = -V^\Omega` is solved in scalar `R`.
+    // Chemistry-derived projection vectors and `V^\Omega` cross the scalar boundary only here.
     let krylov_projection = projection.cast::<R>();
     let v_omega_krylov = v_omega.mapv(<R as From<T>>::from);
 
     // PT2's numerical plan uses dense candidate-local indices into the candidate subset.
     let operator_data =
         NOCIData::new(post.ao, candidate_basis, input, post.tol, wview).withmocache(post.mocache);
+
+    // Pair the resident Wick tensors with the same-parent integrals used by
+    // the orthogonal evaluator.
     #[cfg(feature = "gpu")]
-    let operator_data = operator_data.withdevice(wicks.as_ref().and_then(|ws| ws.device()), None);
+    let operator_data = operator_data.withdevice(
+        wicks.as_ref().and_then(|ws| ws.device()),
+        spaces.device_mocache,
+    );
+
     let op = PT2ProjectedOperator {
         data: &operator_data,
         fock: &fock,
@@ -449,26 +464,23 @@ where
         spaces.device = None;
     }
 
-    let m = match opts.full_m {
-        SNOCIStorage::None => None,
-        SNOCIStorage::RAM => {
-            if world.rank() == 0 {
-                print_build_candidate_m::<T>(op.candidates.len());
-            }
-            Some(build_candidate_m(&op))
+    // The explicit solver can reuse the packed triangle of `F - E_0 S` for
+    // every Krylov product and imaginary shift of this root.
+    let mut m = if matches!(opts.full_m, SNOCIStorage::None) {
+        None
+    } else {
+        if world.rank() == 0 {
+            print_build_candidate_m::<T>(op.candidates.len());
         }
-        SNOCIStorage::Disk => {
-            if world.rank() == 0 {
-                print_build_candidate_m::<T>(op.candidates.len());
-            }
+
+        // Give each rank a separate mapping so a rebuild cannot truncate a
+        // file still in use on another rank.
+        let path = matches!(opts.full_m, SNOCIStorage::Disk).then(|| {
             let cache = input.wicks.cachedir.as_deref().unwrap_or(".");
-            let path = std::path::Path::new(cache).join(format!(
-                "snoci_m_rank{}_iter{}.bin",
-                world.rank(),
-                it
-            ));
-            Some(build_candidate_m_disk(&op, &path))
-        }
+            std::path::Path::new(cache).join(format!("snoci_m_rank{}_iter{}.bin", world.rank(), it))
+        });
+
+        Some(build_candidate_m(&op, path.as_deref(), world.size() == 1))
     };
 
     let m_slice = m.as_ref().map(|m| m.as_slice());
@@ -508,6 +520,17 @@ where
     let mut one_body_scratch: Option<OneBodyScratch<R>> = one_body
         .as_ref()
         .map(|factorisation| factorisation.scratch());
+
+    // The preconditioner has read the diagonal. The explicit product can now
+    // take ownership of any resident packed matrix.
+    let mut apply_m = projected_fock(&op, &krylov_projection, m.as_mut(), world);
+
+    // Factorised solves never need explicit overlap rows. Prepare them on the
+    // first explicit overlap product and reuse them across imaginary shifts.
+    let mut overlap = None;
+    let mut apply_q = |x: &Array1<R>| {
+        overlap.get_or_insert_with(|| projected_overlap(&op, &krylov_projection, world))(x)
+    };
 
     // GMRES runs on the GPU that holds the one-body operator, so no Krylov vector leaves it during
     // the solve except to sum the ranks' partial products.
@@ -560,6 +583,7 @@ where
                 .as_mut()
                 .and_then(|scratch| scratch.device.as_mut())
                 .expect("GPU one-body buffers are allocated with the operator");
+
             let apply = |x: &CudaSlice<R::Device>| {
                 if world.size() > 1 {
                     apply_factorised_shifted_omega_m_mpi_device(
@@ -653,17 +677,9 @@ where
                                 imag_shift,
                             )
                         }
-                    } else if world.size() > 1 {
-                        apply_shifted_omega_m_mpi(
-                            &op,
-                            &krylov_projection,
-                            x,
-                            m_slice,
-                            world,
-                            imag_shift,
-                        )
                     } else {
-                        apply_shifted_omega_m(&op, &krylov_projection, x, m_slice, imag_shift)
+                        // The explicit products already reduce all rank-local rows.
+                        apply_shifted_omega_m(x, imag_shift, &mut apply_m, &mut apply_q)
                     }
                 };
 
@@ -696,6 +712,8 @@ where
             }
         };
 
+        // Reapply the same shifted operator to the converged amplitudes for
+        // `a^\dagger M^\Omega(\epsilon) a` in the energy functional.
         let ma = if let (Some(one_body), Some(scratch)) =
             (one_body.as_ref(), one_body_scratch.as_mut())
         {
@@ -719,10 +737,8 @@ where
                     imag_shift,
                 )
             }
-        } else if world.size() > 1 {
-            apply_shifted_omega_m_mpi(&op, &krylov_projection, &a.x, m_slice, world, imag_shift)
         } else {
-            apply_shifted_omega_m(&op, &krylov_projection, &a.x, m_slice, imag_shift)
+            apply_shifted_omega_m(&a.x, imag_shift, &mut apply_m, &mut apply_q)
         };
 
         let ama =
@@ -747,10 +763,8 @@ where
             (one_body.as_ref(), one_body_scratch.as_mut())
         {
             apply_factorised_omega_s(&op, &krylov_projection, one_body, scratch, &a.x, world)
-        } else if world.size() > 1 {
-            apply_omega_s_mpi(&op, &krylov_projection, &a.x, world)
         } else {
-            apply_omega_s(&op, &krylov_projection, &a.x)
+            apply_q(&a.x)
         };
         let aqa =
             a.x.iter()
@@ -796,7 +810,7 @@ where
 }
 
 /// Perform selected NOCI and solve
-/// `M^Omega(epsilon) a(epsilon) = -V^Omega`.
+/// `M^\Omega(\epsilon) a(\epsilon) = -V^\Omega`.
 /// Determinants, matrix elements, Fock data and Wick intermediates use chemistry scalar `T`.
 /// The shifted linear system and Krylov vectors use scalar `R`.
 /// # Arguments:

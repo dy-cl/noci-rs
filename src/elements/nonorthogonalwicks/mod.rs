@@ -32,42 +32,44 @@
 //!   [doi:10.1063/5.0122094](https://doi.org/10.1063/5.0122094).
 
 mod build;
+mod cpu;
 mod eval;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod layout;
+mod pairing;
 mod pairs;
 #[cfg(feature = "gnocc")]
 mod rdm;
-mod scratch;
 mod shared;
 mod storage;
 mod types;
-mod view;
 
 // Public type re-exports.
+pub use cpu::view::WicksView;
 pub use storage::WicksShared;
-pub use view::WicksView;
 
 // Public function re-exports.
 pub use shared::build_wicks_shared;
 
 // Crate-visible type re-exports.
-pub(crate) use build::{DiffSpinBuild, SINGULARTOL, SameSpinBuild};
+#[cfg(feature = "gnocc")]
+pub(crate) use cpu::scratch::WickScratch;
+pub(crate) use cpu::scratch::WickScratchSpin;
+#[cfg(feature = "gnocc")]
+pub(crate) use cpu::view::SameSpinView;
+pub(crate) use cpu::view::WicksPairView;
 pub(crate) use eval::{OneBodyFactor, OverlapFactor, SpinFactor, SpinFactorRow, SpinStringSources};
-#[cfg(feature = "gnocc")]
-pub(crate) use scratch::WickScratch;
-pub(crate) use scratch::WickScratchSpin;
-pub(crate) use storage::{WICKSDISKCACHEVERSION, WicksDiskMeta, WicksRma};
-pub(crate) use types::{DiffSpinMeta, PairMeta, PairZeroCounts, SameSpinMeta};
-#[cfg(feature = "gnocc")]
-pub(crate) use view::SameSpinView;
-pub(crate) use view::WicksPairView;
 #[cfg(feature = "gpu")]
-pub(crate) use view::{DeviceRdmFundamentals, DeviceWicks};
+pub(crate) use gpu::view::{DeviceRdmFundamentals, DeviceWicks};
+pub(crate) use pairing::{SINGULARTOL, SpinPair};
+pub(crate) use storage::{WICKSDISKCACHEVERSION, WicksDiskMeta, WicksRma};
+pub(crate) use types::{PairMeta, PairZeroCounts};
 
 // Crate-visible function re-exports.
 pub(crate) use eval::{xw_hamiltonian_overlap_prepared_batched, xw_spin_factor_row};
 pub(crate) use eval::{xw_overlap_prepared, xw_rdmk_same_prepared_batched};
-pub(crate) use layout::{assign_offsets, write_diff_spin, write_hcol0, write_same_spin, write2t};
+pub(crate) use layout::assign_offsets;
 pub(crate) use shared::update_wicks_fock;
 pub(crate) use storage::{create_wicks_mmap, load_wicks_mmap};
 
