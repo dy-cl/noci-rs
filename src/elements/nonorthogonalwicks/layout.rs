@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use crate::NOCIScalar;
 
 // Parent/sibling imports.
-use super::build::{DiffSpinBuild, SameSpinBuild};
+use super::cpu::build::{DiffSpinBuild, SameSpinBuild};
 use super::pairing::SAMESPINJBRANCHES;
 use super::types::{DiffSpinOffset, PairBranches, PairOffset, PairZeroCounts, SameSpinOffset};
 

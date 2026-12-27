@@ -17,11 +17,11 @@ use crate::NOCIScalar;
 use crate::mpiutils::Sharedffi;
 
 // Parent/sibling imports.
+use super::cpu::view::WicksView;
+#[cfg(feature = "gpu")]
+use super::gpu::view::DeviceWicks;
 use super::shared::FockCache;
 use super::types::{PairBranches, PairMeta, PairOffset};
-#[cfg(feature = "gpu")]
-use super::view::DeviceWicks;
-use super::view::WicksView;
 
 /// Current Wick disk-cache metadata and slab-layout version.
 pub(crate) const WICKSDISKCACHEVERSION: u32 = 4;

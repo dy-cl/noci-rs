@@ -504,7 +504,7 @@ fn generate_eval() {
 }
 
 /// Compile each `.cu` source below `src/` to three fatbins under `OUT_DIR`. For example,
-/// `fatbins!` loads `x/device.{dd,dz,zz}.fatbin` for `src/x/device.cu`.
+/// `fatbins!` loads `x/gpu/operator.{dd,dz,zz}.fatbin` for `src/x/gpu/operator.cu`.
 /// Compiling the fixed-rank Wick specialisations from PTX at first use is expensive. A fatbin
 /// packages native code for every architecture in `CUDA_ARCHS` (8.6 and 9.0 by default) with
 /// PTX for the newest target, so newer GPUs can still compile it using the driver. Line tables

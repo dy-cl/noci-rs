@@ -32,13 +32,13 @@ use crate::mpiutils::Sharedffi;
 use crate::mpiutils::broadcast;
 
 // Parent/sibling imports.
-use super::build::FockFactors;
+use super::cpu::build::FockFactors;
 #[cfg(feature = "gpu")]
-use super::build::{DeviceFockFactors, DeviceWicksBuild, update_wicks_fock_device};
+use super::gpu::build::{DeviceFockFactors, DeviceWicksBuild, update_wicks_fock_device};
+#[cfg(feature = "gpu")]
+use super::gpu::view::DeviceWicks;
 use super::pairing::{SpinBranch, SpinPair};
 use super::types::SameSpinOffset;
-#[cfg(feature = "gpu")]
-use super::view::DeviceWicks;
 
 /// Root-independent one-body factors indexed by each spin branch's first Fock offset.
 pub(super) struct FockCache<T: NOCIScalar> {
