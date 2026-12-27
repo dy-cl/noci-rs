@@ -148,11 +148,16 @@ impl<T: NOCIScalar> DeviceOrthogonal<T> {
     ) -> Result<Self, DriverError> {
         let mut slab = Vec::<T>::new();
         let mut parents = vec![DeviceOrthogonalParent::default(); fock.len()];
+
+        // Preserve parent indices even when the Wick evaluator handles the pair.
+        // Only orthonormal frames contribute matrices to the shared array.
         for (record, cache) in parents.iter_mut().zip(fock) {
             if cache.orthogonal_slater_condon {
                 record.fock = 1;
                 record.na = cache.fa.nrows() as u64;
                 record.nb = cache.fb.nrows() as u64;
+
+                // Both spin offsets count scalar entries from the start of the array.
                 record.fa = slab.len() as u64;
                 slab.extend(cache.fa.iter());
                 record.fb = slab.len() as u64;

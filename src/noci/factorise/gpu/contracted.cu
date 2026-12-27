@@ -1,8 +1,7 @@
 // noci/factorise/gpu/contracted.cu
-// CUDA kernels of `DeviceContractedPair` in `gpu/contracted.rs`, the GPU counterpart of `ContractedPair` in
-// `contracted.rs`. `build/build.rs` compiles this file to a fatbin, and every kernel has C linkage
-// so the host looks it up by name. Parameters carry the names of the `contracted.rs` values passed to
-// them.
+// CUDA kernels of `DeviceContractedPair` in `gpu/contracted.rs`, the counterpart of
+// `ContractedPair` in `cpu/contracted.rs`. The host loads each kernel by its C name from
+// the fatbin compiled by `build/build.rs`.
 //
 // The matrix products of `ContractionPoint::apply` run in cuBLAS; these kernels carry its
 // elementwise stages and the moves between determinant vectors and string amplitudes. Amplitudes
@@ -33,12 +32,13 @@ struct DeviceStringSlot {
     double phase;
 };
 
-/// Linear thread index in one contraction.
+/// @brief Identify the element assigned to this thread.
+/// @return Linear thread index in the contraction grid.
 __device__ inline Index item() {
     return (Index)blockIdx.x * blockDim.x + threadIdx.x;
 }
 
-/// Occupied pair `i < j` in the packed order of `StringAmplitudes::gather`.
+/// @brief Pair `i < j` in the packed order of `StringAmplitudes::gather`.
 /// @param i Smaller orbital index.
 /// @param j Larger orbital index.
 /// @return Packed pair index.
@@ -46,10 +46,10 @@ __device__ inline Index hole_pair(Index i, Index j) {
     return j * (j - 1) / 2 + i;
 }
 
-/// Recover `i < j` from `p = j(j-1)/2 + i` for either orbital space.
+/// @brief Recover `i < j` from `p = j(j-1)/2 + i` for either orbital space.
 /// @param p Packed index of the ordered orbital pair.
-/// @param i Smaller orbital index.
-/// @param j Larger orbital index.
+/// @param i Receives the smaller orbital index.
+/// @param j Receives the larger orbital index.
 __device__ inline void unpack_pair(Index p, Index &i, Index &j) {
     j = (Index)((1.0 + sqrt(1.0 + 8.0 * p)) * 0.5);
     i = p - hole_pair(0, j);

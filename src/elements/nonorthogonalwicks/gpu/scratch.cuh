@@ -29,12 +29,13 @@ struct WickScratch {
 
 /// @brief Return views into the shared allocation for a single thread: entry `e`
 /// of thread `t` is at `scratch[e * nthread + t]`.
-/// @param scratch Scratch of `11 L^2 + 2 L` entries for each thread of the grid, `L = lmax`: eight
-/// matrices for the two spins, the minor and the LU work area, then the labels.
+/// @param scratch Interleaved workspace. With `L = lmax`, a two-spin thread uses
+/// `11 L^2 + 2 L` scalars for eight matrices, a minor, LU work and labels.
+/// A single-spin factor row supplies its own labels and uses `6 L^2` scalars.
 /// @param thread Index of this thread in the grid.
 /// @param nthread Number of threads in the grid.
 /// @param lmax Largest contraction order of either spin.
-/// @param spin Single spin for a factor row using `6 L^2` entries, or -1 for both spins.
+/// @param spin Factor-row spin (`0` for alpha, `1` for beta), or `-1` for both spins.
 /// @return The scratch views for this thread, empty when fixed ranks use local arrays.
 __device__ WickScratch wick_scratch(
     T *scratch, unsigned long long thread, unsigned long long nthread, int lmax, int spin = -1

@@ -259,9 +259,11 @@ pub(crate) fn download_into<S: NOCIScalar>(
     for chunk in target.chunks_mut(TRANSFERBYTES / size_of::<S::Device>()) {
         let src = slab.slice(offset..offset + chunk.len());
         let values = slab.stream().clone_dtoh(&src)?;
+
         for (out, value) in chunk.iter_mut().zip(values) {
             *out = S::from_device(value);
         }
+
         offset += chunk.len();
     }
 
