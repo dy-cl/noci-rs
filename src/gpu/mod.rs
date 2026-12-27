@@ -42,6 +42,7 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 use mpi::topology::Communicator;
+use ndarray::Array2;
 
 // Crate-root imports.
 use crate::NOCIScalar;
@@ -49,6 +50,9 @@ use crate::NOCIScalar;
 /// Maximum blocks launched per streaming multiprocessor in a persistent grid. The hardware
 /// schedules as many at once as register and shared-memory requirements permit.
 pub(crate) const BLOCKS: usize = 4;
+
+/// Maximum bytes of temporary host storage per chunk of a large scalar transfer.
+pub(crate) const TRANSFERBYTES: usize = 16 * 1024 * 1024;
 
 /// Index of the GPU every `Device` of this process opens, set once by `select`.
 static ORDINAL: OnceLock<usize> = OnceLock::new();
@@ -202,6 +206,22 @@ pub(crate) fn upload<S: NOCIScalar>(
     stream.clone_htod(&values)
 }
 
+/// Copy a matrix to the GPU in the row-major order used by `Blas::product` and `Blas::gemm`.
+/// # Arguments:
+/// - `stream`: Stream of the GPU.
+/// - `a`: Host matrix in any storage order.
+/// # Returns
+/// - `Result<CudaSlice<S::Device>, DriverError>`: The matrix on the GPU.
+/// # Errors
+/// - If the copy fails.
+pub(crate) fn upload_matrix<S: NOCIScalar>(
+    stream: &Arc<CudaStream>,
+    a: &Array2<S>,
+) -> Result<CudaSlice<S::Device>, DriverError> {
+    let a = a.as_standard_layout();
+    upload(stream, a.as_slice().expect("standard matrix layout"))
+}
+
 /// Copy scalars back from a GPU.
 /// # Arguments:
 /// - `stream`: Stream of the GPU.
@@ -217,4 +237,33 @@ pub(crate) fn download<S: NOCIScalar>(
     let values = stream.clone_dtoh(values)?;
 
     Ok(values.into_iter().map(S::from_device).collect())
+}
+
+/// Copy part of a device allocation into an existing host slice in bounded chunks.
+/// # Arguments:
+/// - `slab`: Source allocation on the GPU.
+/// - `offset`: First source scalar, measured from the start of the allocation.
+/// - `target`: Host destination in the same scalar order.
+/// # Returns
+/// - `Result<(), DriverError>`: Fills `target` on the allocation's stream.
+/// # Panics
+/// - If the requested range extends beyond the allocation.
+/// # Errors
+/// - If a device-to-host copy fails.
+pub(crate) fn download_into<S: NOCIScalar>(
+    slab: &CudaSlice<S::Device>,
+    mut offset: usize,
+    target: &mut [S],
+) -> Result<(), DriverError> {
+    // Convert each chunk before the next transfer to bound the staging space.
+    for chunk in target.chunks_mut(TRANSFERBYTES / size_of::<S::Device>()) {
+        let src = slab.slice(offset..offset + chunk.len());
+        let values = slab.stream().clone_dtoh(&src)?;
+        for (out, value) in chunk.iter_mut().zip(values) {
+            *out = S::from_device(value);
+        }
+        offset += chunk.len();
+    }
+
+    Ok(())
 }
