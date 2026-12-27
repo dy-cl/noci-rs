@@ -1,11 +1,10 @@
 // gpu/blas.rs
-//! `Blas`, a cuBLAS handle bound to one stream with the routines the GPU code uses, each named as
-//! the cuBLAS routine it wraps and generic over the scalar: each calls the `D` routine for `f64`
-//! and the `Z` routine for `Complex64`, choosing by `NOCIScalar::LANES`, and passes its scalars in
-//! their GPU layout `NOCIScalar::Device`. Matrices
-//! are column-major, as cuBLAS reads them, except in `gemm`, which takes row-major matrices as the
-//! host's products do. Inner products and norms return their result to the host, so those calls
-//! wait for the stream. Every routine panics with the cuBLAS error if cuBLAS fails.
+//! `Blas` binds a cuBLAS handle to one stream. Each routine uses `NOCIScalar::LANES` to select
+//! the `D` routine for `f64` or the `Z` routine for `Complex64` and passes its scalars in their GPU
+//! layout `NOCIScalar::Device`. Matrices are column-major, as cuBLAS reads them, except in
+//! `product` and `gemm`, which take row-major matrices as the host's products do. Inner products
+//! and norms return their result to the host, so those calls wait for the stream. Every routine
+//! panics with the cuBLAS error if cuBLAS fails.
 
 // Standard library imports.
 use std::sync::Arc;
@@ -252,6 +251,35 @@ impl Blas {
         status
             .result()
             .unwrap_or_else(|e| panic!("cuBLAS matrix-vector product failed: {e}"));
+    }
+
+    /// Matrix product `C = A B` of two contiguous row-major matrices.
+    /// # Arguments:
+    /// - `self`: cuBLAS handle.
+    /// - `a`: Left matrix of shape `m \times k`.
+    /// - `b`: Right matrix of shape `k \times n`.
+    /// - `shape`: Product dimensions `(m, n, k)`.
+    /// - `c`: Destination of shape `m \times n`.
+    /// # Returns
+    /// - `()`: Overwrites `C` in row-major order.
+    /// # Panics
+    /// - If cuBLAS fails.
+    pub(crate) fn product<S: NOCIScalar>(
+        &self,
+        a: &impl DevicePtr<S::Device>,
+        b: &impl DevicePtr<S::Device>,
+        shape: (usize, usize, usize),
+        c: &mut impl DevicePtrMut<S::Device>,
+    ) {
+        let (_, n, k) = shape;
+        self.gemm(
+            (false, false),
+            (shape, (k, n, n)),
+            (a, b),
+            (S::one(), S::zero()),
+            (1, [0; 3]),
+            c,
+        );
     }
 
     /// Row-major `C = \alpha op(A) op(B) + \beta C` through column-major cuBLAS, as
