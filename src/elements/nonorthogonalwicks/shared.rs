@@ -30,7 +30,7 @@ use crate::mpiutils::broadcast;
 
 // Parent/sibling imports.
 use super::build::WicksBuild;
-use super::cpu::build::{CpuWicksBuild, FockFactors, update_wicks_fock_cpu};
+use super::cpu::build::{CpuFockFactors, CpuWicksBuild, update_wicks_fock_cpu};
 #[cfg(feature = "gpu")]
 use super::gpu::build::{DeviceFockFactors, DeviceWicksBuild, update_wicks_fock_device};
 #[cfg(feature = "gpu")]
@@ -38,13 +38,16 @@ use super::gpu::view::DeviceWicks;
 use super::pairing::{SpinBranch, SpinPair};
 use super::types::SameSpinOffset;
 
-/// Root-independent one-body factors indexed by each spin branch's first Fock offset.
+/// Root-independent factors indexed by each spin branch's first Fock offset.
+pub(super) type BranchFactors<F> = HashMap<usize, Vec<F>>;
+
+/// One-body factors retained for updates on each backend.
 pub(super) struct FockCache<T: NOCIScalar> {
     /// Host factors retained by the builder or populated on first use by a peer rank.
-    pub(super) cpu: HashMap<usize, Vec<FockFactors<T>>>,
+    pub(super) cpu: BranchFactors<CpuFockFactors<T>>,
     /// Resident factors for the rank that evaluates Fock columns on its GPU.
     #[cfg(feature = "gpu")]
-    pub(super) gpu: HashMap<usize, Vec<DeviceFockFactors<T>>>,
+    pub(super) gpu: BranchFactors<DeviceFockFactors<T>>,
 }
 
 impl<T: NOCIScalar> Default for FockCache<T> {
@@ -53,9 +56,9 @@ impl<T: NOCIScalar> Default for FockCache<T> {
     /// - `Self`: A cache populated by the first build on each backend.
     fn default() -> Self {
         Self {
-            cpu: HashMap::new(),
+            cpu: BranchFactors::new(),
             #[cfg(feature = "gpu")]
-            gpu: HashMap::new(),
+            gpu: BranchFactors::new(),
         }
     }
 }
@@ -392,7 +395,7 @@ pub(crate) fn update_wicks_fock<T: NOCIScalar>(
 /// - Propagates backend errors so a complete host update can replace a partial device update.
 pub(super) fn update_fock_branches<T: NOCIScalar, U, E>(
     view: &mut WicksView<T>,
-    cache: &mut HashMap<usize, Vec<U>>,
+    cache: &mut BranchFactors<U>,
     parents: &[ParentDeterminant<T>],
     s: &Array2<f64>,
     tol: f64,
