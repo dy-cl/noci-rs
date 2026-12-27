@@ -179,11 +179,10 @@ impl<T: NOCIScalar> DeviceWicks<T> {
     fn tensor_offsets(off: &[PairOffset]) -> BTreeSet<usize> {
         let mut offsets = BTreeSet::new();
         for pair in off {
-            offsets.extend(pair.aa.j);
-            offsets.extend(pair.bb.j);
-            offsets.extend(pair.ab.iiab.iter().flatten().flatten().flatten().copied());
+            offsets.extend(pair.aa.j_blocks().map(|(at, _)| at));
+            offsets.extend(pair.bb.j_blocks().map(|(at, _)| at));
+            offsets.extend(pair.ab.iiab_blocks().map(|(at, _)| at));
         }
-        offsets.remove(&usize::MAX);
         offsets
     }
 
