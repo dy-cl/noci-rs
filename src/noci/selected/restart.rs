@@ -181,6 +181,9 @@ impl Restart {
         {
             return Err("Invalid SNOCI restart coefficients or GMRES diagnostics".into());
         }
+        // A cycle-boundary restart may discard the saved directions on a change of
+        // preconditioner. All rank groups must still agree on what the file contains.
+        let has_arnoldi = file.group("rank_0")?.link_exists("arnoldi");
         let pending = arnoldi::Pending::read(
             &file,
             opts,
@@ -212,7 +215,7 @@ impl Restart {
             let a = group.dataset("amplitudes")?;
             if end > pool.candidates.len()
                 || (start..end) != interval(pool.candidates.len(), rank as usize, ranks[0] as usize)
-                || group.link_exists("arnoldi") != pending.is_some()
+                || group.link_exists("arnoldi") != has_arnoldi
                 || a.shape() != [solves.len(), keys.len(), 2]
                 || !keys
                     .iter()
