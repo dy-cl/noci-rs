@@ -4,10 +4,15 @@
 //! operator family, with the shared parent-local batches in `batch.rs` on the lane batching of
 //! `elements/batch.rs`.
 
+#[path = "cpu/batch.rs"]
 mod batch;
+#[path = "cpu/dispatch.rs"]
 mod dispatch;
+#[path = "cpu/fock.rs"]
 mod fock;
+#[path = "cpu/hamiltonian.rs"]
 mod hamiltonian;
+#[path = "cpu/overlap.rs"]
 mod overlap;
 
 // Crate-visible type re-exports.
