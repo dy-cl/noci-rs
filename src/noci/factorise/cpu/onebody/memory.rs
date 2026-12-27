@@ -19,9 +19,7 @@ use crate::elements::nonorthogonalwicks::{SINGULARTOL, SpinPair};
 use crate::gpu::{STAGING, available_memory_device};
 use crate::hash::FastMap;
 use crate::input::SNOCIStorage;
-#[cfg(feature = "gpu")]
-use crate::mpiutils::DistributedRows;
-use crate::mpiutils::unanimous;
+use crate::mpiutils::{DistributedRows, unanimous};
 use crate::{ExcitationSpinCache, NOCIScalar};
 
 // Parent/sibling imports.
@@ -261,11 +259,9 @@ impl OneBodyMemory {
         let work = WORKVECTORS * size_of::<R>() as u128 * n as u128;
         let usable = |bytes: u128| bytes * (100 - RESERVEPERCENT) / 100;
         let mut host = usable(free).saturating_sub(work);
-        #[cfg(feature = "gpu")]
-        let rows = DistributedRows::local_rows(world, device.is_some(), n, R::LANES)
-            .map_or(n, |rows| rows.len());
-        #[cfg(not(feature = "gpu"))]
-        let rows = n;
+
+        // Both backends store only their share of each Arnoldi column.
+        let rows = DistributedRows::local_rows(world, n, R::LANES).map_or(n, |rows| rows.len());
         let mut device =
             device.map(|bytes| usable(bytes).saturating_sub(work + column * rows as u128));
         if let Some(bytes) = device.as_mut() {
@@ -329,7 +325,7 @@ impl OneBodyMemory {
             }
             host = host.saturating_sub(staging);
         } else {
-            host = host.saturating_sub(column * n as u128);
+            host = host.saturating_sub(column * rows as u128);
         }
 
         Self {

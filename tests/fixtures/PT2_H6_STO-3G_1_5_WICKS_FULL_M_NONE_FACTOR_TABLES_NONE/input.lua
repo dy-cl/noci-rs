@@ -69,7 +69,7 @@ snoci = {
     factor_tables = "none",
     gmres = {
         max_iter = 1024,
-        restart = 1024,
+        restart = 80,
         res_tol = 1e-10,
     },
 }
