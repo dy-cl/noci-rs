@@ -1,9 +1,9 @@
 // gpu/mod.rs
 //! NVIDIA GPU support for the `gpu` feature: the device context shared by every GPU counterpart of
-//! a host routine, and the scalars they share. Each counterpart sits beside its host module, its
-//! kernels in a `.cu` file that `build/build.rs` compiles to fatbins at the same path under
-//! `OUT_DIR`, for example `noci/factorise/onebody/device.{rs,cu}` beside
-//! `noci/factorise/onebody.rs`.
+//! a host routine, and the scalars they share. Each family keeps its CUDA modules in `gpu/`, with
+//! kernels in `.cu` files that `build/build.rs` compiles to fatbins at the same path under
+//! `OUT_DIR`, for example `noci/factorise/gpu/onebody.{rs,cu}` beside
+//! `noci/factorise/cpu/onebody.rs`.
 //!
 //! Device code is generic over the host's two scalars, the chemistry scalar `T` of the integrals,
 //! intermediates and couplings and the Krylov scalar `R` of the vectors the operators act on, each

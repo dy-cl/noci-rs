@@ -26,6 +26,7 @@ pub mod selected;
 pub mod stochastic;
 
 mod factorise;
+#[path = "cpu/matrix.rs"]
 mod matrix;
 
 // Public function re-exports.

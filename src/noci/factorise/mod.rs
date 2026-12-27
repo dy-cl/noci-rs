@@ -1,7 +1,9 @@
 // noci/factorise/mod.rs
 //! Spin-factorised determinant topology and factorised NOCI operators.
 
+#[path = "cpu/contracted.rs"]
 mod contracted;
+#[path = "cpu/onebody.rs"]
 mod onebody;
 mod overlap;
 mod storage;
