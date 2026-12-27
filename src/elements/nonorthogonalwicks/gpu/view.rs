@@ -23,7 +23,7 @@ use cudarc::driver::{
 // Crate-root imports.
 use crate::NOCIScalar;
 use crate::determinant::ParentDeterminant;
-use crate::gpu::{Device, Fatbins, fatbins, upload};
+use crate::gpu::{Device, Fatbins, TRANSFERBYTES, download_into, fatbins, upload_matrix};
 
 // Parent/sibling imports.
 use super::super::WicksView;
@@ -32,9 +32,6 @@ use super::super::types::PairOffset;
 
 /// Extension of the resident contractions for the density kernels.
 const KERNELS: Fatbins = fatbins!("elements/nonorthogonalwicks/gpu/view");
-
-/// Maximum host staging space per transfer of chemistry scalars.
-const TRANSFERBYTES: usize = 16 * 1024 * 1024;
 
 /// Same-spin intermediates of one combination: offsets into the device slab, stored blocks only,
 /// and scalars in their GPU layout `S`, matching the CUDA struct of the same name.
@@ -182,37 +179,11 @@ impl<T: NOCIScalar> DeviceWicks<T> {
     fn tensor_offsets(off: &[PairOffset]) -> BTreeSet<usize> {
         let mut offsets = BTreeSet::new();
         for pair in off {
-            offsets.extend(pair.aa.j);
-            offsets.extend(pair.bb.j);
-            offsets.extend(pair.ab.iiab.iter().flatten().flatten().flatten().copied());
+            offsets.extend(pair.aa.j_blocks().map(|(at, _)| at));
+            offsets.extend(pair.bb.j_blocks().map(|(at, _)| at));
+            offsets.extend(pair.ab.iiab_blocks().map(|(at, _)| at));
         }
-        offsets.remove(&usize::MAX);
         offsets
-    }
-
-    /// Download a slab range, bounding the temporary storage even for large bases.
-    /// # Arguments:
-    /// - `slab`: Intermediates in evaluator order.
-    /// - `offset`: Tensor offset in scalars.
-    /// - `target`: Host destination of the tensor.
-    /// # Returns
-    /// - `()`: Fills the host block in place.
-    fn read_device(
-        slab: &CudaSlice<T::Device>,
-        mut offset: usize,
-        target: &mut [T],
-    ) {
-        for chunk in target.chunks_mut(TRANSFERBYTES / size_of::<T::Device>()) {
-            let src = slab.slice(offset..offset + chunk.len());
-            let values = slab
-                .stream()
-                .clone_dtoh(&src)
-                .expect("Could not read the GPU Wick tensor");
-            for (out, value) in chunk.iter_mut().zip(values) {
-                *out = T::from_device(value);
-            }
-            offset += chunk.len();
-        }
     }
 
     /// Mirror the small matrices needed by CPU consumers, skipping the much
@@ -224,6 +195,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
     /// - `host`: Writable host backing.
     /// # Returns
     /// - `()`: Populates the gaps between the four-index tensors.
+    /// # Panics
+    /// - If a column range is invalid or the transfer fails.
     pub(crate) fn copy_columns_device(
         slab: &CudaSlice<T::Device>,
         off: &[PairOffset],
@@ -235,7 +208,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
             .into_iter()
             .chain(std::iter::once(host.len()))
         {
-            Self::read_device(slab, start, &mut host[start..end]);
+            download_into(slab, start, &mut host[start..end])
+                .expect("Could not read the GPU Wick columns");
             start = end + nmo.pow(4);
         }
     }
@@ -248,6 +222,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
     /// - `host`: Host backing store with its lower-rank intermediates already in place.
     /// # Returns
     /// - `()`: Copies each distinct tensor once.
+    /// # Panics
+    /// - If a tensor range is invalid or the transfer fails.
     pub(crate) fn copy_tensors_device(
         slab: &CudaSlice<T::Device>,
         off: &[PairOffset],
@@ -255,7 +231,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
         host: &mut [T],
     ) {
         for at in Self::tensor_offsets(off) {
-            Self::read_device(slab, at, &mut host[at..at + nmo.pow(4)]);
+            download_into(slab, at, &mut host[at..at + nmo.pow(4)])
+                .expect("Could not read the GPU Wick tensor");
         }
     }
 
@@ -266,6 +243,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
     /// - `n`: Tensor dimension.
     /// # Returns
     /// - `Option<&[T]>`: Cached host slice, or `None` for an already mirrored tensor.
+    /// # Panics
+    /// - If the tensor range is invalid or the transfer fails.
     pub(in crate::elements::nonorthogonalwicks) fn slice4_device(
         &self,
         off: usize,
@@ -274,7 +253,7 @@ impl<T: NOCIScalar> DeviceWicks<T> {
         let cell = self.host.get(&off)?;
         Some(cell.get_or_init(|| {
             let mut block = vec![T::zero(); n.pow(4)];
-            Self::read_device(&self.slab, off, &mut block);
+            download_into(&self.slab, off, &mut block).expect("Could not read the GPU Wick tensor");
             block
         }))
     }
@@ -286,6 +265,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
     /// - `host`: Host backing store.
     /// # Returns
     /// - `()`: Restores all device-only tensors at their common offsets.
+    /// # Panics
+    /// - If a tensor range is invalid or the transfer fails.
     pub(crate) fn restore_host(
         &self,
         nmo: usize,
@@ -299,7 +280,7 @@ impl<T: NOCIScalar> DeviceWicks<T> {
             if let Some(block) = cell.get() {
                 target.copy_from_slice(block);
             } else {
-                Self::read_device(&self.slab, at, target);
+                download_into(&self.slab, at, target).expect("Could not read the GPU Wick tensor");
             }
         }
     }
@@ -413,12 +394,9 @@ impl<T: NOCIScalar> DeviceWicks<T> {
                 stream.memcpy_htod(&staging, &mut slab.slice_mut(start..end))?;
                 start = end;
             }
-            // Fock columns belong to the rank and root. Reattach them when a
-            // previously cloned view keeps its own device slab.
-            for (&at, columns) in view.fock.iter() {
-                let values: Vec<_> = columns.iter().map(|v| v.to_device()).collect();
-                stream.memcpy_htod(&values, &mut slab.slice_mut(at..at + values.len()))?;
-            }
+
+            // A cloned view may already have columns specific to its rank and root.
+            Self::upload_fock_columns(&mut slab, view)?;
             slab
         };
 
@@ -433,14 +411,35 @@ impl<T: NOCIScalar> DeviceWicks<T> {
         })
     }
 
-    /// Rewrite the generalised-Fock intermediates after the host's `update_wicks_fock`, the device
-    /// counterpart of that function: the columns `\mathcal F^{(m_i,m_j)}` and the reference
-    /// elements `F_0^{(m_1)}` of every combination, at the places `new` gave them.
+    /// Copy the four contiguous `\mathcal F^{(m_i,m_j)}` matrices once per spin branch.
+    /// # Arguments:
+    /// - `slab`: Device storage with the same offsets as the host.
+    /// - `view`: Private Fock columns keyed by the first matrix of each branch.
+    /// # Returns
+    /// - `Result<(), DriverError>`: Updates the columns shared by all opposite-spin branches.
+    /// # Errors
+    /// - If copying a block to the GPU fails.
+    fn upload_fock_columns(
+        slab: &mut CudaSlice<T::Device>,
+        view: &WicksView<T>,
+    ) -> Result<(), DriverError> {
+        let stream = slab.stream().clone();
+        let mut staging = Vec::new();
+        for (&at, columns) in view.fock.iter() {
+            staging.clear();
+            staging.extend(columns.iter().map(|v| v.to_device()));
+            stream.memcpy_htod(&staging, &mut slab.slice_mut(at..at + columns.len()))?;
+        }
+        Ok(())
+    }
+
+    /// Publish the generalised-Fock columns and the reference elements `F_0^{(m_1)}` of every
+    /// combination after a host or device contraction.
     /// # Arguments:
     /// - `self`: Intermediates on the GPU.
     /// - `view`: Host intermediates with the new generalised Fock.
     /// - `upload_columns`: Whether the columns were constructed on the host.
-    /// # Returns:
+    /// # Returns
     /// - `Result<(), DriverError>`: Rewrites the device copy in place.
     /// # Errors
     /// - If a copy to the GPU fails.
@@ -449,47 +448,29 @@ impl<T: NOCIScalar> DeviceWicks<T> {
         view: &WicksView<T>,
         upload_columns: bool,
     ) -> Result<(), DriverError> {
-        let stream = &self.device.stream;
-        let nref = self.nref;
+        if upload_columns {
+            Self::upload_fock_columns(&mut self.slab, view)?;
+        }
 
-        // The combinations in the order `new` laid them out.
+        // Device records group all corners of a pair together. The host keeps
+        // every ordinary pair ahead of the additional near-zero corners.
         let mut k = 0;
-
-        for idx in 0..nref * nref {
-            let branches = &view.branches[idx];
-
+        for (idx, branches) in view.branches.iter().enumerate() {
             for ia in 0..branches.na {
                 for ib in 0..branches.nb {
-                    let pair = view.combination(idx, ia, ib, false);
+                    let pair = &view.meta[branches.index(idx, ia, ib)];
                     let record = &mut self.records[k];
-
-                    for (s, spin) in [&pair.aa, &pair.bb].into_iter().enumerate() {
-                        for mi in 0..2 {
-                            // `F_0^{(m_i)}` in the host record, `\mathcal F^{(m_i,m_j)}` over its
-                            // block of the slab.
-                            record.spin[s].f0f[mi] = spin.f0f[mi].to_device();
-                            // Combinations share same-spin columns, so transfer each only once.
-                            if !upload_columns || (s == 0 && ib != 0) || (s == 1 && ia != 0) {
-                                continue;
-                            }
-                            for mj in 0..2 {
-                                let block = spin.ff_t_slice(mi, mj);
-                                let values =
-                                    block.iter().map(|v| v.to_device()).collect::<Vec<_>>();
-                                let at = record.spin[s].ff[mi][mj] as usize;
-                                let mut target = self.slab.slice_mut(at..at + values.len());
-                                stream.memcpy_htod(&values, &mut target)?;
-                            }
-                        }
-                    }
-
+                    record.spin[0].f0f = pair.aa.f0f.map(|x| x.to_device());
+                    record.spin[1].f0f = pair.bb.f0f.map(|x| x.to_device());
                     k += 1;
                 }
             }
         }
 
         // Copy the updated reference elements back with every record.
-        stream.memcpy_htod(&self.records, &mut self.combinations)
+        self.device
+            .stream
+            .memcpy_htod(&self.records, &mut self.combinations)
     }
 }
 
@@ -588,12 +569,8 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
                             [(&pair.aa, &bra.ca, &ket.ca), (&pair.bb, &bra.cb, &ket.cb)]
                         {
                             let (row, col) = contraction_orbitals(left, right, spin.nocc);
-                            let row =
-                                upload(stream, row.as_slice().expect("Contiguous row orbitals"))?;
-                            let col = upload(
-                                stream,
-                                col.as_slice().expect("Contiguous column orbitals"),
-                            )?;
+                            let row = upload_matrix(stream, &row)?;
+                            let col = upload_matrix(stream, &col)?;
                             let mut record = DeviceRdmFundamental {
                                 n: (spin.nmo + nao) as u64,
                                 ..Default::default()
