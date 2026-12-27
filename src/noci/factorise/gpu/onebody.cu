@@ -1,8 +1,7 @@
 // noci/factorise/gpu/onebody.cu
-// CUDA kernels of `DeviceOneBodyFactorisation` in `gpu/onebody.rs`, the GPU counterpart of `OneBodyFactorisation` in
-// `onebody.rs`. `build/build.rs` compiles this file to a fatbin, and every kernel has C linkage so
-// the host looks it up by name. Parameters carry the names of the `onebody.rs` fields passed to
-// them.
+// CUDA kernels of `DeviceOneBodyFactorisation` in `gpu/onebody.rs`, the counterpart of
+// `OneBodyFactorisation` in `cpu/onebody.rs`. The host loads each kernel by its C name from
+// the fatbin compiled by `build/build.rs`.
 //
 // The spin-factorised one-body operator acts on a determinant vector parent pair by parent pair.
 // For a factorised pair, with the first spin's tables `F_1`, `S_1` and the second spin's `F_2`,
@@ -12,8 +11,8 @@
 //                       + T^S_{t_1 s_2} (F_{2, t_2 s_2} + \lambda S_{2, t_2 s_2}),
 // where `D` holds the source amplitudes at their spin strings. A transient pair regenerates its
 // factor rows in batches on every application with `build_spin_one_body_factor_rows`, from the
-// Wick intermediates of `elements/nonorthogonalwicks/eval/gpu/mod.cuh`. Same-parent pairs of an orthonormal parent
-// apply tabulated Slater-Condon couplings instead. `diagonals` evaluates the diagonal
+// Wick intermediates of `elements/nonorthogonalwicks/eval/gpu/mod.cuh`. Same-parent pairs of
+// an orthonormal parent apply tabulated Slater-Condon couplings. `diagonals` evaluates the diagonal
 // pairs `(I, I)` by the general pair dispatch, as the host's `diagonals` does.
 //
 // Factor tables and Slater-Condon couplings are in the chemistry scalar `T`; the vectors, the
@@ -45,8 +44,8 @@
 /// @param n_s2 Number of source second-spin strings.
 /// @param worker Index of this worker.
 /// @param nworker Number of workers.
-/// @param first_f Output `T^F`, row-major `n_t1 x n_s2`, written only in this worker's rows.
-/// @param first_s Output `T^S`, row-major `n_t1 x n_s2`, written only in this worker's rows.
+/// @param first_f Output `T^F` for all first-spin targets, row-major with `n_s2` columns.
+/// @param first_s Output `T^S` in the same global order as `first_f`.
 extern "C" __global__ void apply_one_body_factorised_first(
     const T *f1,
     const T *s1,
@@ -91,7 +90,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
         as += s1row[first[k]] * xe;
     }
 
-    // Write the elements of `T^F` and `T^S`.
+    // The second contraction gathers arbitrary first-spin targets, so each batch
+    // writes its global rows in `T^F` and `T^S`.
     unsigned long long out = row_start * n_s2 + idx;
     first_f[out] = af;
     first_s[out] = as;
@@ -107,8 +107,8 @@ extern "C" __global__ void apply_one_body_factorised_first(
 ///
 /// @param first_f First contraction `T^F`, row-major `n_t1 x n_s2`.
 /// @param first_s First contraction `T^S`, row-major `n_t1 x n_s2`.
-/// @param f2 Second-spin Fock factors, row-major `n_t2 x n_s2`.
-/// @param s2 Second-spin overlap factors, row-major `n_t2 x n_s2`.
+/// @param f2 Second-spin Fock factors of this batch, row-major with `n_s2` columns.
+/// @param s2 Second-spin overlap factors in the same local order as `f2`.
 /// @param n_s2 Number of source second-spin strings.
 /// @param targets Position of each target in `y`.
 /// @param t1 First-spin string of each target.
@@ -142,9 +142,11 @@ extern "C" __global__ void apply_one_body_factorised_second(
         return;
     }
 
-    // Rows `T^F_{t_1 \cdot}`, `T^S_{t_1 \cdot}`, `F_{2, t_2 \cdot}` and `S_{2, t_2 \cdot}`.
+    // First-spin products retain their global row indices across all batches.
     const R *first_frow = first_f + t1[warp] * n_s2;
     const R *first_srow = first_s + t1[warp] * n_s2;
+
+    // The second-spin batch starts at `row_start` in the full factor tables.
     const T *f2row = f2 + (t2[warp] - row_start) * n_s2;
     const T *s2row = s2 + (t2[warp] - row_start) * n_s2;
 
@@ -253,6 +255,7 @@ __device__ FactorStringView factor_string(const FactorString &state, const uchar
 }
 
 /// Wick labels in the host packet's order, bra (a - nocc, i) followed by ket (nvirt + j, b).
+/// @tparam Row Select the row label when true and the column label otherwise.
 template <bool Row>
 struct FactorLabels {
     /// Canonical substitutions of the bra.
@@ -270,10 +273,12 @@ struct FactorLabels {
     /// @param i Bra-first substitution index.
     /// @return Orbital label in the contraction basis.
     __device__ int operator[](int i) const {
+        // Bra virtuals precede ket occupied orbitals in the contraction row basis.
         if (i < rx) {
             const uchar2 p = bra[i];
             return Row ? p.y - nocc : p.x;
         }
+
         const uchar2 p = ket[i - rx];
         return Row ? nvirt + p.x : p.y;
     }
@@ -290,10 +295,17 @@ struct FactorLabels {
 /// @param overlap Resulting overlap including both excitation phases.
 /// @param fock Generalised Fock element with the same phases.
 __device__ void cached_spin_factor(
-    const DeviceWicksPair &pair, const DeviceWicksCombination *combinations, const T *slab,
-    const FactorStringView &bra, const FactorStringView &ket, int s, const WickScratch &w,
-    T *overlap, T *fock
+    const DeviceWicksPair &pair,
+    const DeviceWicksCombination *combinations,
+    const T *slab,
+    const FactorStringView &bra,
+    const FactorStringView &ket,
+    int s,
+    const WickScratch &w,
+    T *overlap,
+    T *fock
 ) {
+    // All near-zero branches share the same occupied and virtual dimensions.
     const auto &first = combinations[pair.start].spin[s];
     int nocc = (int)first.nocc;
     int nvirt = (int)first.nmo - nocc;
@@ -302,6 +314,9 @@ __device__ void cached_spin_factor(
     FactorLabels<true> rows{bra.orbitals, ket.orbitals, bra.rank, nocc, nvirt};
     FactorLabels<false> cols{bra.orbitals, ket.orbitals, bra.rank, nocc, nvirt};
     int l = bra.rank + ket.rank;
+
+    // Supply the excitation phases once. The evaluator includes the reduced
+    // overlap of each near-zero branch in both factors.
     double phase = bra.phase * ket.phase;
 
     // Fixed ranks use local labels. Runtime ranks access the same labels lazily.
@@ -311,6 +326,7 @@ __device__ void cached_spin_factor(
             fixed_rows[i] = rows[i];
             fixed_cols[i] = cols[i];
         }
+
         xw_spin_factor_prepared<true>(pair, combinations, slab, s, l, fixed_rows, fixed_cols, w,
                                       phase, overlap, fock);
     } else {
@@ -324,7 +340,7 @@ __device__ void cached_spin_factor(
 /// `S_{ts}` and `F_{ts}` between target string `t` and source string `s`, summed over the
 /// near-zero branches and carrying both excitation phases, row-major `ntarget x nsource`. The Wick
 /// intermediates are oriented by the ordered reference pair `(x, w)`, whose bra is the target when
-/// `target_left` holds and the source otherwise; real factors are the same either way round.
+/// `target_left` holds. For the reverse orientation, conjugate both Hermitian factors.
 /// Threads take table entries in a fixed stride of the grid, each with its own scratch slice, and
 /// fill only the rows `t` with `t mod nworker = worker`.
 ///
@@ -334,19 +350,19 @@ __device__ void cached_spin_factor(
 /// @param pair Ordered reference pair `x * nref + w` of the factors.
 /// @param target_left Whether the target strings are the bra of the reference pair.
 /// @param s `0` for alpha, `1` for beta.
-/// @param targets Target spin strings.
+/// @param targets All target spin strings in canonical parent order.
 /// @param target_orbitals Cached orbital labels of the target strings.
+/// @param row_start First global target row in this batch.
 /// @param ntarget Number of target spin strings in this batch.
 /// @param sources Source spin strings.
 /// @param source_orbitals Cached orbital labels of the source strings.
 /// @param nsource Number of source spin strings.
 /// @param worker Index of this worker.
 /// @param nworker Number of workers, `1` for every row.
-/// @param scratch Wick scratch of every thread of the grid.
-/// @param row_start First global target row in this batch.
-/// @param lmax Largest contraction order of the table.
-/// @param overlap Overlap factors to write.
-/// @param fock Generalised-Fock factors to write.
+/// @param scratch Interleaved workspace of `6 L^2` scalars per thread for runtime ranks.
+/// @param lmax Maximum contraction order `L` of this spin, zero for fixed ranks.
+/// @param overlap Batch of overlap factors in row-major order `[t - row_start, s]`.
+/// @param fock Generalised-Fock factors in the same order as `overlap`.
 extern "C" __global__ void build_spin_one_body_factor_rows(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
@@ -371,15 +387,18 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
 
+    // Every entry assigned to this thread reuses its single-spin workspace.
     WickScratch w = wick_scratch(scratch, thread, nthread, (int)lmax, s);
 
-    // Grid-stride loop over table entries `k = t \cdot nsource + s` of this worker's rows.
+    // The buffer index k is local to the batch. Worker ownership and string
+    // descriptors use the global target row, including the batch offset.
     for (unsigned long long k = thread; k < ntarget * nsource; k += nthread) {
         unsigned long long row = row_start + k / nsource;
         if (nworker > 1 && row % nworker != worker) {
             continue;
         }
 
+        // Resolve the orbital lists once for both overlap and Fock evaluation.
         unsigned long long column = k % nsource;
         FactorStringView target = factor_string(targets[row], target_orbitals);
         FactorStringView source = factor_string(sources[column], source_orbitals);
@@ -411,12 +430,12 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
 /// @param slab Device slab of `DeviceWicks`, or null.
 /// @param parents Orthogonal integrals record of each parent.
 /// @param integrals Device array of `DeviceOrthogonal`.
-/// @param dets Every determinant, in vector order.
+/// @param dets All `ndet` determinants in the order of the device records.
 /// @param ndet Number of determinants.
 /// @param scratch Wick scratch of every thread of the grid.
 /// @param lmax Largest contraction order of either spin.
-/// @param f_diag Diagonal of `F` to write.
-/// @param s_diag Diagonal of `S` to write.
+/// @param f_diag Diagonal of `F` in device record order.
+/// @param s_diag Diagonal of `S` in the same order as `f_diag`.
 extern "C" __global__ void diagonals(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
@@ -435,8 +454,7 @@ extern "C" __global__ void diagonals(
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
 
     // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
-    WickScratch w = wick_scratch(
-        scratch, thread, nthread, (int)lmax);
+    WickScratch w = wick_scratch(scratch, thread, nthread, (int)lmax);
 
     // Grid-stride loop over determinants `I`.
     for (unsigned long long k = thread; k < ndet; k += nthread) {
@@ -470,6 +488,7 @@ extern "C" __global__ void diagonals(
             }
         }
 
+        // The host restores the determinant vector order for both diagonals together.
         f_diag[k] = f;
         s_diag[k] = s;
     }

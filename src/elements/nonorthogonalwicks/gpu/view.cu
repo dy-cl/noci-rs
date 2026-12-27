@@ -2,13 +2,15 @@
 #include "gpu/scalar.cuh"
 
 /// @brief Extend a contraction matrix into the AO basis as in `extend_rdm_d`.
-/// @param d Compact contraction in the occupied/virtual ordering.
-/// @param ao Contraction in the AO basis.
-/// @param row Orbital coefficients of the compact rows.
-/// @param col Orbital coefficients of the compact columns.
+/// A single launch writes the diagonal blocks and forms both cross terms directly in their
+/// final positions. All four input matrices use row-major storage.
+/// @param d Compact contraction `D` of shape `[nmo,nmo]` in contraction determinant order.
+/// @param ao AO contraction `D_{\text{AO}}` of shape `[nao,nao]`.
+/// @param row Row coefficients `C_{\text{row}} = (V_x,O_w)` of shape `[nao,nmo]`.
+/// @param col Column coefficients `C_{\text{col}} = (O_x,V_w)` of shape `[nao,nmo]`.
 /// @param nmo Dimension of the compact block.
 /// @param nao Number of AOs.
-/// @param out Extended contraction, row-major.
+/// @param out Row-major square matrix of dimension `nmo + nao`, with the compact basis first.
 extern "C" __global__ void extend_rdm_d_device(
     const T *d, const T *ao, const T *row, const T *col, unsigned nmo, unsigned nao, T *out
 ) {
@@ -23,8 +25,8 @@ extern "C" __global__ void extend_rdm_d_device(
     } else if (i >= nmo && j >= nmo) {
         out[t] = ao[(i - nmo) * nao + (j - nmo)];
     } else {
-        // Assemble the two cross blocks in place, without allocating or copying
-        // the individual products `D_AO C_col` and `C_row^\dagger D_AO`.
+        // The lower left block is `D_{\text{AO}} C_{\text{col}}`. Only the upper right
+        // block `C_{\text{row}}^\dagger D_{\text{AO}}` conjugates an orbital coefficient.
         T value = T(0.);
 
         if (i >= nmo) {

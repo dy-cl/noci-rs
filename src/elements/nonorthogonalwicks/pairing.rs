@@ -12,7 +12,7 @@ use crate::elements::occ_coeffs;
 use crate::input::Spin;
 use crate::maths::{adjoint, real2_as};
 
-/// `Nonzero occupied-orbital singular values {}^{xw}\tilde S_k below this value are near-zero.`
+/// Nonzero occupied-orbital singular values `{}^{xw}\tilde S_k` below this value are near-zero.
 /// A near-zero pair would put `\tilde S_k^{-1}` into the fundamental contractions, and the large
 /// terms it generates cancel in the matrix elements. Every matrix element is affine in
 /// `t_k = \tilde S_k^{-1}`, because the rank-one contribution of pair k vanishes whenever it enters
@@ -22,10 +22,10 @@ use crate::maths::{adjoint, real2_as};
 pub(crate) const SINGULARTOL: f64 = 1e-1;
 
 /// Symmetry-unique distributions of zero-overlap orbital pairs over the four contractions
-/// `in the same-spin \mathcal J intermediate. The symmetry`
+/// in the same-spin `\mathcal J` intermediate. The symmetry
 /// `{}^{\chi_\eta\chi_z,\chi_\xi\chi_y}\mathcal J_{\eta z,\xi y}^{(m_1,m_2,m_3,m_4)}`
 /// ` = {}^{\chi_\xi\chi_y,\chi_\eta\chi_z}\mathcal J_{\xi y,\eta z}^{(m_3,m_4,m_1,m_2)}`
-/// `reduces the 16 possible combinations with m_i \in \{0,1\} to the ten combinations stored here.`
+/// reduces the 16 combinations with `m_i \in \{0,1\}` to the ten stored here.
 pub(crate) const SAMESPINJBRANCHES: [(usize, usize, usize, usize); 10] = [
     (0, 0, 0, 0),
     (0, 0, 0, 1),
@@ -70,7 +70,7 @@ pub(super) struct SpinBranch<T: NOCIScalar> {
 }
 
 impl<T: NOCIScalar> SpinPair<T> {
-    /// Pair occupied orbitals once for every corner in this spin sector.
+    /// Pair the occupied orbitals once and reuse the rotation across every corner of this spin.
     /// # Arguments:
     /// - `s_munu`: AO overlap.
     /// - `g`, `l`: Ket and bra parents.
@@ -78,6 +78,8 @@ impl<T: NOCIScalar> SpinPair<T> {
     /// - `tol`: Zero-overlap tolerance.
     /// # Returns
     /// - `Self`: Orbital data for the same-spin contractions.
+    /// # Panics
+    /// - If the caller supplies `Spin::Both` or the Löwdin rotation fails.
     pub(super) fn new(
         s_munu: &Array2<f64>,
         g: &ParentDeterminant<T>,
@@ -137,6 +139,7 @@ impl<T: NOCIScalar> SpinPair<T> {
         // contributes only its projector. Exact zeros enter `P` independently of the corner.
         let mut tilde_s_prod = 1.;
         let mut scaled = self.g_tilde_c_occ.clone();
+
         for (k, &s) in self.tilde_s_occ.iter().enumerate() {
             let weight = if zeros.contains(&k) {
                 0.
@@ -194,20 +197,22 @@ impl<T: NOCIScalar> SpinPair<T> {
         let l_c_occ = occ_coeffs(l_c, lo);
         let g_c_occ = occ_coeffs(g_c, go);
         let xw_s = Self::occupied_overlap(s_munu, &l_c_occ, &g_c_occ);
+
+        // Match the rotation's SVD mode so the same pairs cross each tolerance.
         let (_, s, _) = xw_s.svd(true, true).unwrap();
         let (zeros, removed, _) = branch_pairs(&s, tol, 0);
         (zeros.len(), removed.len())
     }
 
     /// Construct the occupied orbital overlap matrix between the reference determinants.
-    /// `The matrix is: {}^{xw}\mathbf S_{\mathrm{occ}} = ({}^x\mathbf C_{\mathrm{occ}})^\dagger`
-    /// `\mathbf S {}^w\mathbf C_{\mathrm{occ}}.`
+    /// `{}^{xw}\mathbf S_{\text{occ}} = ({}^x\mathbf C_{\text{occ}})^\dagger`
+    /// `\mathbf S {}^w\mathbf C_{\text{occ}}.`
     /// # Arguments:
-    /// - `s_munu`: `AO overlap matrix \mathbf S.`
-    /// - `l_c_occ`: `Occupied coefficient matrix {}^x\mathbf C_{\mathrm{occ}} of the bra reference.`
-    /// - `g_c_occ`: `Occupied coefficient matrix {}^w\mathbf C_{\mathrm{occ}} of the ket reference.`
+    /// - `s_munu`: AO overlap matrix `\mathbf S`.
+    /// - `l_c_occ`: Occupied coefficients `{}^x\mathbf C_{\text{occ}}` of the bra.
+    /// - `g_c_occ`: Occupied coefficients `{}^w\mathbf C_{\text{occ}}` of the ket.
     /// # Returns
-    /// - `Array2<T>`: `Occupied orbital overlap matrix {}^{xw}\mathbf S_{\mathrm{occ}}.`
+    /// - `Array2<T>`: `Occupied orbital overlap matrix {}^{xw}\mathbf S_{\text{occ}}.`
     fn occupied_overlap(
         s_munu: &Array2<f64>,
         l_c_occ: &Array2<T>,
@@ -217,21 +222,20 @@ impl<T: NOCIScalar> SpinPair<T> {
         adjoint(l_c_occ).dot(&s).dot(g_c_occ)
     }
 
-    /// Singular-value decompose the occupied orbital overlap matrix and construct the Löwdin paired occupied orbitals.
-    /// The occupied orbital overlap matrix is decomposed as:
-    /// `{}^{xw}\mathbf S_{\mathrm{occ}} = \mathbf U {}^{xw}\tilde{\mathbf S}_{\mathrm{occ}} \mathbf V^\dagger.`
-    /// The paired occupied coefficient matrices are:
-    /// `{}^x\tilde{\mathbf C}_{\mathrm{occ}} = {}^x\mathbf C_{\mathrm{occ}}\mathbf U,`
-    /// `{}^w\tilde{\mathbf C}_{\mathrm{occ}} = {}^w\mathbf C_{\mathrm{occ}}\mathbf V.`
-    /// These satisfy:
-    /// `({}^x\tilde{\mathbf C}_{\mathrm{occ}})^\dagger \mathbf S {}^w\tilde{\mathbf C}_{\mathrm{occ}}`
-    /// ` = {}^{xw}\tilde{\mathbf S}_{\mathrm{occ}}`.
-    /// The phase introduced into the determinant overlap by the occupied orbital rotations is:
+    /// Construct the Löwdin-paired orbitals from the singular value decomposition
+    /// `{}^{xw}\mathbf S_{\text{occ}} = \mathbf U {}^{xw}\tilde{\mathbf S}_{\text{occ}} \mathbf V^\dagger.`
+    /// Rotating the bra and ket gives
+    /// `{}^x\tilde{\mathbf C}_{\text{occ}} = {}^x\mathbf C_{\text{occ}}\mathbf U,`
+    /// `{}^w\tilde{\mathbf C}_{\text{occ}} = {}^w\mathbf C_{\text{occ}}\mathbf V.`
+    /// Their overlap is diagonal,
+    /// `({}^x\tilde{\mathbf C}_{\text{occ}})^\dagger \mathbf S {}^w\tilde{\mathbf C}_{\text{occ}}`
+    /// ` = {}^{xw}\tilde{\mathbf S}_{\text{occ}}`.
+    /// The determinant overlap in the original basis includes the phase
     /// `\phi^{xw} = \det(\mathbf U)\det(\mathbf V)^*.`
     /// # Arguments:
-    /// - `s_munu`: `AO overlap matrix \mathbf S.`
-    /// - `l_c_occ`: `Occupied coefficient matrix {}^x\mathbf C_{\mathrm{occ}} of the bra reference.`
-    /// - `g_c_occ`: `Occupied coefficient matrix {}^w\mathbf C_{\mathrm{occ}} of the ket reference.`
+    /// - `s_munu`: AO overlap matrix `\mathbf S`.
+    /// - `l_c_occ`: Occupied coefficients `{}^x\mathbf C_{\text{occ}}` of the bra.
+    /// - `g_c_occ`: Occupied coefficients `{}^w\mathbf C_{\text{occ}}` of the ket.
     /// # Returns
     /// - `(Array1<f64>, Array2<T>, Array2<T>, T)`: Singular values, paired occupied
     ///   coefficients for `w`, paired occupied coefficients for `x`, and phase `\phi^{xw}`.
@@ -240,9 +244,10 @@ impl<T: NOCIScalar> SpinPair<T> {
         l_c_occ: &Array2<T>,
         g_c_occ: &Array2<T>,
     ) -> (Array1<f64>, Array2<T>, Array2<T>, T) {
-        // Construct `{}^{xw}\mathbf S_{\mathrm{occ}}` in the original occupied orbital bases.
+        // Construct `{}^{xw}\mathbf S_{\text{occ}}` in the original occupied orbital bases.
         let xw_s = Self::occupied_overlap(s_munu, l_c_occ, g_c_occ);
-        // Singular-value decompose the occupied orbital overlap matrix.
+
+        // The SVD returns the adjoint of the ket rotation.
         let (u, xw_tilde_s, v_dag) = xw_s.svd(true, true).unwrap();
         let u = u.unwrap();
         let v = adjoint(&v_dag.unwrap());
@@ -308,9 +313,9 @@ pub(crate) fn branch_pairs(
 /// the rows correspond to annihilation operators `{}^x\hat b_a,\ldots` and
 /// `{}^w\hat b_j,\ldots`, while columns correspond to creation operators
 /// `{}^x\hat b_i^\dagger,\ldots` and `{}^w\hat b_b^\dagger,\ldots`. Thus
-/// `\mathbf C_{\mathrm{row}} = ({}^x\mathbf C_{\mathrm{vir}},{}^w\mathbf C_{\mathrm{occ}})`
+/// `\mathbf C_{\text{row}} = ({}^x\mathbf C_{\text{vir}},{}^w\mathbf C_{\text{occ}})`
 /// and
-/// `\mathbf C_{\mathrm{col}} = ({}^x\mathbf C_{\mathrm{occ}},{}^w\mathbf C_{\mathrm{vir}})`.
+/// `\mathbf C_{\text{col}} = ({}^x\mathbf C_{\text{occ}},{}^w\mathbf C_{\text{vir}})`.
 /// # Arguments:
 /// - `l_c`: `Bra-reference molecular-orbital coefficients {}^x\mathbf C.`
 /// - `g_c`: `Ket-reference molecular-orbital coefficients {}^w\mathbf C.`
