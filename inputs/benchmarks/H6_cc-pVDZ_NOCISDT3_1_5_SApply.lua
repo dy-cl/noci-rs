@@ -33,7 +33,9 @@ prop = {
 }
 
 qmc = {
-    initial_population = 1e3,
+    -- Start at the target population in the runner's own orbital basis.
+    seed = 2355146958771150712,
+    initial_population = 3e5,
     target_population = 3e5,
 
     shift_damping = 1e-3,
@@ -57,8 +59,7 @@ qmc = {
     },
 
     ncycles = 1e1,
-    -- The checkpoint starts after report 562861; run five more reports.
-    nreports = 562866,
+    nreports = 4,
 }
 
 states = {
@@ -90,10 +91,6 @@ states = {
             noci = true,
         },
     },
-}
-
-write = {
-    read_restart = "inputs/benchmarks/restarts/H6_cc-pVDZ_NOCISDT3_1_5_restart.h5",
 }
 
 wicks = {

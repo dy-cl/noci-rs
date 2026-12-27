@@ -19,11 +19,11 @@ from pathlib import Path
 
 BENCHMARKS = {
     "sapply": (
-        "H6 cc-pVDZ · NOCISDT(3) · SApply",
+        "H6 cc-pVDZ · NOCISDT(3) · 40 cycles from reference · SApply",
         "inputs/benchmarks/H6_cc-pVDZ_NOCISDT3_1_5_SApply.lua",
     ),
     "bapply": (
-        "H6 cc-pVDZ · NOCISDT(3) · BApply",
+        "H6 cc-pVDZ · NOCISDT(3) · 40 cycles from reference · BApply",
         "inputs/benchmarks/H6_cc-pVDZ_NOCISDT3_1_5_BApply.lua",
     ),
     "pt2": (
@@ -31,6 +31,8 @@ BENCHMARKS = {
         "inputs/benchmarks/H6_cc-pVDZ_NOCISD3_1_5_PT2.lua",
     ),
 }
+
+YELLOW = "#f2cc60"
 
 
 def git(args, cwd, check=True):
@@ -201,7 +203,7 @@ def previousOnMachine(runs, current):
 
 
 def compareTimes(current, previous):
-    """Compare a time with the previous one on the same machine type, with its colour."""
+    """Compare matching workloads on the same CPU, showing changes within 10% in yellow."""
     currentTime = current.get("time_seconds") if current.get("status") == "ok" else None
     previousTime = (
         previous.get("time_seconds") if previous.get("status") == "ok" else None
@@ -209,23 +211,35 @@ def compareTimes(current, previous):
 
     if currentTime is None:
         return "unavailable", None, "#6e7781"
-    if previousTime is None:
+    if previousTime is None or current.get("label") != previous.get("label"):
         return f"{currentTime:.2f} s", None, "#6e7781"
-    if round(currentTime, 2) < round(previousTime, 2):
+
+    # Use the recorded millisecond precision so both 10% boundaries are inclusive.
+    currentMs = round(currentTime * 1000)
+    previousMs = round(previousTime * 1000)
+    if 10 * currentMs < 9 * previousMs:
         return f"↑ {currentTime:.2f} s", f"{previousTime:.2f} s", "#1a7f37"
-    if round(currentTime, 2) > round(previousTime, 2):
+    if 10 * currentMs > 11 * previousMs:
         return f"↓ {currentTime:.2f} s", f"{previousTime:.2f} s", "#cf222e"
-    return f"→ {currentTime:.2f} s", f"{previousTime:.2f} s", "#6e7781"
+    return f"→ {currentTime:.2f} s", f"{previousTime:.2f} s", YELLOW
 
 
 def renderMachineTable(runs):
     """Render one row per machine type with its latest times against its previous run."""
     names = [label.split(" · ")[-1] for label, _ in BENCHMARKS.values()]
 
-    # Machine types with the most recently measured first.
+    # Keep older workloads in runs.json, but only show CPUs that have run the current suite.
     latest = {}
     for run in runs:
-        latest[machine(run)] = run
+        results = run.get("benchmarks", {})
+        if all(
+            results.get(key, {}).get("label") == label
+            for key, (label, _) in BENCHMARKS.items()
+        ):
+            latest[machine(run)] = run
+    if not latest:
+        raise ValueError("No results for the current benchmark inputs")
+
     rows = []
     for run in sorted(
         latest.values(), key=lambda run: run.get("recorded_at") or "", reverse=True
@@ -269,13 +283,14 @@ def renderMachineTable(runs):
                 parts.append(
                     f'  <rect x="{x + 1}" y="{y}" width="4" height="24" fill="{color}"/>'
                 )
+            textColor = "#24292f" if color == YELLOW else "#fff"
             parts.append(
-                f'  <text x="{x + 12}" y="{y + 16}" fill="#fff" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">{html.escape(message)}</text>'
+                f'  <text x="{x + 12}" y="{y + 16}" fill="{textColor}" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">{html.escape(message)}</text>'
             )
             x += widths[k]
         return parts
 
-    details = "Benchmark times by runner CPU"
+    details = "Benchmark times by runner CPU. Yellow indicates a change of at most 10%."
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{details}">',
         f"  <title>{details}</title>",
