@@ -11,6 +11,9 @@ use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::datatype::PartitionMut;
 use mpi::topology::{Communicator, SimpleCommunicator};
 
+// Parent/sibling imports.
+use super::interval;
+
 /// Consecutive rows of every basis column, with MPI counts in real doubles.
 pub(crate) struct ArnoldiRows {
     /// Communicator for this solve.
@@ -28,38 +31,49 @@ pub(crate) struct ArnoldiRows {
 }
 
 impl ArnoldiRows {
-    /// Split the basis across ranks, assigning the remainder to the first ranks.
+    /// Identify the rows held here before allocating basis storage.
     /// # Arguments:
     /// - `world`: Ranks participating in the solve.
-    /// - `n`: Global number of candidate rows.
+    /// - `n`: Global number of rows.
     /// - `lanes`: Doubles per entry, one for real or two for complex.
     /// # Returns:
-    /// - `Option<Self>`: Row layout, or `None` for a single rank, empty blocks or counts
-    ///   outside the MPI range.
-    pub(crate) fn new(
+    /// - `Option<Range<usize>>`: Local rows, or `None` for a replicated vector.
+    pub(crate) fn local_rows(
         world: &impl Communicator,
         n: usize,
         lanes: usize,
-    ) -> Option<Self> {
+    ) -> Option<Range<usize>> {
         let size = world.size() as usize;
         if size == 1 || n < size || n > i32::MAX as usize / lanes {
             return None;
         }
 
-        // Keep scalar pairs together when dividing complex columns into contiguous blocks.
-        let (counts, offsets): (Vec<_>, Vec<_>) = (0..size)
-            .map(|rank| {
-                let start = rank * (n / size) + rank.min(n % size);
-                let count = n / size + usize::from(rank < n % size);
+        Some(interval(n, world.rank() as usize, size))
+    }
 
-                ((lanes * count) as i32, (lanes * start) as i32)
+    /// Prepare the collective operations for all columns sharing a row distribution.
+    /// # Arguments:
+    /// - `world`: Ranks participating in the solve.
+    /// - `n`: Global number of rows.
+    /// - `lanes`: Doubles per entry, one for real or two for complex.
+    /// # Returns:
+    /// - `Option<Self>`: Row layout, or `None` for a replicated vector.
+    pub(crate) fn new(
+        world: &impl Communicator,
+        n: usize,
+        lanes: usize,
+    ) -> Option<Self> {
+        let local = Self::local_rows(world, n, lanes)?;
+        let size = world.size() as usize;
+
+        // MPI addresses real doubles, while the basis and checkpoints index whole scalars.
+        let (counts, offsets) = (0..size)
+            .map(|rank| {
+                let rows = interval(n, rank, size);
+
+                ((lanes * rows.len()) as i32, (lanes * rows.start) as i32)
             })
             .unzip();
-
-        // Basis storage is indexed by candidate, while MPI addresses the real lanes.
-        let rank = world.rank() as usize;
-        let start = offsets[rank] as usize / lanes;
-        let local = start..start + counts[rank] as usize / lanes;
 
         Some(Self {
             world: world.duplicate(),

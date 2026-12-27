@@ -13,8 +13,10 @@ use std::path::Path;
 use hdf5::File;
 use mpi::topology::Communicator;
 use mpi::traits::*;
+use num_complex::Complex64;
 
 // Crate-root imports.
+use crate::NOCIScalar;
 use crate::determinant::{NOCIIndex, NOCISpace};
 
 // Parent/sibling imports.
@@ -42,6 +44,50 @@ pub(crate) struct Restart {
     pub(crate) histogram: Option<ExcitationHist>,
 }
 
+/// Create a restart with the header shared by QMC and selected NOCI.
+/// # Arguments:
+/// - `path`: Restart file, including its optional directory.
+/// - `identity`: Method and hash of the ordered determinant space.
+/// - `state`: Three counters or flags interpreted by the method.
+/// - `shift`: Current population-control or imaginary shift.
+/// - `nranks`: Number of saved rank groups.
+/// # Returns:
+/// - `hdf5::Result<File>`: Open file ready for the rank groups.
+pub(crate) fn create(
+    path: &Path,
+    identity: (&str, [u64; 2]),
+    state: [u64; 3],
+    shift: f64,
+    nranks: usize,
+) -> hdf5::Result<File> {
+    let (kind, hash) = identity;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let file = File::create(path)?;
+    let meta = file.create_group("meta")?;
+    meta.new_dataset_builder()
+        .with_data(&[SCHEMA])
+        .create("schema")?;
+    meta.new_dataset_builder()
+        .with_data(kind.as_bytes())
+        .create("kind")?;
+    meta.new_dataset_builder().with_data(&hash).create("hash")?;
+    meta.new_dataset_builder()
+        .with_data(&state)
+        .create("state")?;
+    meta.new_dataset_builder()
+        .with_data(&[shift])
+        .create("shift")?;
+    meta.new_dataset_builder()
+        .with_data(&[nranks as u64])
+        .create("nranks")?;
+
+    Ok(file)
+}
+
 /// Write a restart, with metadata from rank zero and every rank's populations and values in its
 /// own group. The writes are serialised, since the file is not opened for parallel I/O.
 /// # Arguments:
@@ -57,37 +103,20 @@ pub(crate) fn write_restart(
     restart: &Restart,
     world: &impl Communicator,
 ) -> hdf5::Result<()> {
-    let (kind, hash) = identity;
     let irank = world.rank() as usize;
 
-    // Rank zero creates the file and writes the metadata shared by every rank.
     if irank == 0 {
-        if let Some(parent) = Path::new(path).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = fs::create_dir_all(parent);
-        }
-        let meta = File::create(path)?.create_group("meta")?;
-        meta.new_dataset_builder()
-            .with_data(&[SCHEMA])
-            .create("schema")?;
-        meta.new_dataset_builder()
-            .with_data(kind.as_bytes())
-            .create("kind")?;
-        meta.new_dataset_builder().with_data(&hash).create("hash")?;
-        meta.new_dataset_builder()
-            .with_data(&[
+        create(
+            Path::new(path),
+            identity,
+            [
                 restart.report as u64,
                 restart.seed,
                 u64::from(restart.reached),
-            ])
-            .create("state")?;
-        meta.new_dataset_builder()
-            .with_data(&[restart.shift])
-            .create("shift")?;
-        meta.new_dataset_builder()
-            .with_data(&[world.size() as u64])
-            .create("nranks")?;
+            ],
+            restart.shift,
+            world.size() as usize,
+        )?;
     }
 
     world.barrier();
@@ -254,7 +283,7 @@ pub(crate) fn restart_seed(
 /// - `hdf5::Result<()>`: Error of a failed read.
 /// # Panics
 /// - Panics if the schema, kind or hash differ from the current run's.
-fn validate(
+pub(crate) fn validate(
     meta: &hdf5::Group,
     identity: (&str, [u64; 2]),
 ) -> hdf5::Result<()> {
@@ -285,7 +314,7 @@ fn validate(
 /// - `space`: Determinant space of the run.
 /// # Returns:
 /// - `[u64; 2]`: Two-lane FNV-style hash, stable across runs and rank counts.
-pub(crate) fn basis_hash(space: &NOCISpace<f64>) -> [u64; 2] {
+pub(crate) fn basis_hash<T: NOCIScalar + Into<Complex64>>(space: &NOCISpace<T>) -> [u64; 2] {
     let mut hash = [0xcbf29ce484222325, 0x84222325cbf29ce4];
     let mut seen_parent = vec![false; space.parents.len()];
 
@@ -333,7 +362,12 @@ pub(crate) fn basis_hash(space: &NOCISpace<f64>) -> [u64; 2] {
                 mix(c.nrows() as u64);
                 mix(c.ncols() as u64);
                 for &value in c.iter() {
-                    mix(value.to_bits());
+                    // Preserve the real QMC hash, including signed zeros.
+                    let z: Complex64 = value.into();
+                    mix(z.re.to_bits());
+                    if std::mem::size_of::<T>() == std::mem::size_of::<Complex64>() {
+                        mix(z.im.to_bits());
+                    }
                 }
             }
         }

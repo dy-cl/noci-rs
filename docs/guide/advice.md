@@ -128,6 +128,10 @@ An eigenvalue at round-off level means an exact null direction, and `unshifted` 
   rank can keep its one-body operator on the GPU. Otherwise all ranks store their share of
   the basis in host memory. Allow space for the operator, preconditioner and full work vectors.
 
+- **For long solves**, set [`write.write_restart_interval`](../input/write.md#snoci-and-noci-pt2-restarts)
+  to `1` to keep the latest completed cycle. Use `touch STOP` to save a live Krylov basis before
+  ending a job. Choose a path shared by all ranks and allow time to write every column.
+
 ## Performance
 
 - **Keep Wick intermediates enabled.** They are much faster for excited determinants and are

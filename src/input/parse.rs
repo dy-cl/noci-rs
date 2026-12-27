@@ -1276,6 +1276,15 @@ pub fn load_input(path: impl AsRef<Path>) -> Result<Input> {
         }
     }
 
+    if snoci_tbl.is_some()
+        && qmc.is_none()
+        && jmqmc.is_none()
+        && write.write_restart_interval == Some(0)
+    {
+        eprintln!("write_restart_interval must be a positive number of GMRES cycles");
+        std::process::exit(1);
+    }
+
     // ResHF optimises real SCF states only, so it cannot follow holomorphic recipes. It builds its
     // determinants from a single ground state.
     let states = read_states(state_tbl);
@@ -1307,8 +1316,19 @@ pub fn load_input(path: impl AsRef<Path>) -> Result<Input> {
         std::process::exit(1);
     }
 
+    let mol = read_mol(mol_tbl);
+    if snoci_tbl.is_some()
+        && qmc.is_none()
+        && jmqmc.is_none()
+        && mol.r_list.len() > 1
+        && (write.read_restart.is_some() || write.write_restart_interval.is_some())
+    {
+        eprintln!("SNOCI restarts require a single geometry per input");
+        std::process::exit(1);
+    }
+
     Ok(Input {
-        mol: read_mol(mol_tbl),
+        mol,
         scf: read_scf(scf_tbl),
         write,
         states,

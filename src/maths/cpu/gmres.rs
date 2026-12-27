@@ -2,15 +2,18 @@
 //! Host Arnoldi basis and GMRES vector operations. Fixed chunks keep the summation
 //! order independent of the number of Rayon threads.
 
+// Standard library imports.
+use std::ops::Range;
+
 // External crate imports.
-use ndarray::{Array1, Axis, s};
+use ndarray::{Array1, Array2, Axis, s};
 use rayon::prelude::*;
 
 // Crate-root imports.
 use crate::NOCIScalar;
 
 // Parent/sibling imports.
-use super::{ArnoldiRows, CHUNK, KrylovSpace, from_lanes};
+use super::{ArnoldiRows, CHUNK, KrylovSpace, RestartSpace, from_lanes};
 
 /// Vectors on the host, replicated by default.
 #[derive(Default)]
@@ -82,6 +85,91 @@ impl HostKrylov {
         );
 
         true
+    }
+}
+
+impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
+    /// Rotate the local basis in place by `Q P` and retain the leading columns.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to rotate.
+    /// - `change`: Columns of `P` in the old basis.
+    /// # Returns:
+    /// - `()`: The new basis replaces the first columns of `q`.
+    fn rotate(
+        &self,
+        q: &mut Self::Basis,
+        change: &Array2<T>,
+    ) {
+        // Rotate one strip of candidate rows at a time. The old columns can be overwritten
+        // immediately after their strip has been read.
+        let n = q.n;
+        for start in (0..n).step_by(CHUNK) {
+            let end = (start + CHUNK).min(n);
+            let mut strip = Array2::zeros((change.nrows(), end - start));
+            for (mut row, v) in strip.rows_mut().into_iter().zip(q.q.iter()) {
+                row.assign(&v.slice(s![start..end]));
+            }
+            let rotated = change.t().dot(&strip);
+            for (v, row) in q.q.iter_mut().zip(rotated.rows()) {
+                v.slice_mut(s![start..end]).assign(&row);
+            }
+        }
+        q.q.truncate(change.ncols());
+    }
+
+    /// Identify the global rows of a basis vector resident on this rank.
+    /// # Arguments:
+    /// - `self`: Vector space with the current row distribution.
+    /// - `n`: Global length of the vector.
+    /// # Returns:
+    /// - `Range<usize>`: Rows of the local part of a column.
+    fn rows(
+        &self,
+        n: usize,
+    ) -> Range<usize> {
+        self.rows.as_ref().map_or(0..n, |rows| rows.local.clone())
+    }
+
+    /// Copy the assigned part of column `k` to the host for a restart.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to read.
+    /// - `k`: Zero-based column index.
+    /// - `rows`: Global rows assigned to this rank.
+    /// # Returns:
+    /// - Coefficients in global row order.
+    fn column(
+        &self,
+        q: &Self::Basis,
+        k: usize,
+        rows: Range<usize>,
+    ) -> Vec<T> {
+        // Checkpoint ranges are global even when the column starts on a later rank.
+        let start = self.rows.as_ref().map_or(0, |layout| layout.local.start);
+        q.q[k]
+            .slice(s![rows.start - start..rows.end - start])
+            .to_vec()
+    }
+
+    /// Restore the local part of column `k` from a checkpoint.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis to restore.
+    /// - `k`: Zero-based column index.
+    /// - `entries`: Local coefficients in global row order.
+    /// # Returns:
+    /// - `()`: The basis now contains columns zero through `k`.
+    fn restore(
+        &self,
+        q: &mut Self::Basis,
+        k: usize,
+        entries: Vec<T>,
+    ) {
+        if k == 0 {
+            q.q.clear();
+        }
+        q.q.push(Array1::from(entries));
     }
 }
 
