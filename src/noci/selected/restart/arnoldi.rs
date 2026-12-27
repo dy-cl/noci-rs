@@ -159,7 +159,7 @@ impl Pending {
             }
         }
 
-        // The current basis may be replicated or distributed over a different number of GPUs.
+        // The current basis may be replicated or distributed over a different number of ranks.
         // Intersect the new rows with the saved rows once, then transfer one column at a time.
         let local = space.rows(n);
         let mut blocks = Vec::new();

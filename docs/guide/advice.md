@@ -127,9 +127,10 @@ An eigenvalue at round-off level means an exact null direction, and `unshifted` 
   elapsed time to the same true residual tolerance.
 - **For large candidate spaces**, keep `full_m = "none"` so products are formed on demand, and move
   the factor tables and Wick cache to disk.
-- **Use one MPI rank per GPU** to split the [GMRES basis](../methods/selected.md)
-  across devices. This can leave room for a larger `snoci.gmres.restart` when all ranks
-  use the GPU operator. Allow space on each GPU for the operator and its work buffers.
+- **Split the [GMRES basis](../methods/selected.md) across MPI ranks** to make room for a
+  larger `snoci.gmres.restart` on CPUs or GPUs. Use one rank per GPU and check that every
+  rank can keep its one-body operator on the GPU. Otherwise all ranks store their share of
+  the basis in host memory. Allow space for the operator, preconditioner and full work vectors.
 
 - **For long solves**, set [`write.write_restart_interval`](../input/write.md#snoci-and-noci-pt2-restarts)
   to `1` to keep the latest completed cycle. Use `touch STOP` to save a live Krylov basis before

@@ -23,7 +23,6 @@ pub mod einsum;
 #[path = "cpu/eri.rs"]
 pub mod eri;
 pub mod gemm;
-#[path = "cpu/gmres.rs"]
 pub mod gmres;
 pub mod linalg;
 pub mod simd;
