@@ -44,6 +44,12 @@ pub(in crate::elements::nonorthogonalwicks) struct CpuWicksBuild<'a, T: NOCIScal
     h: Array2<T>,
     /// AO two-electron integrals.
     eri: &'a Array4<f64>,
+    /// Partial integral transformations reused by all spin branches.
+    scratch: ERIAO2MOScratch<T>,
+    /// Direct transformation in `[r,c,i,j]` order.
+    direct: Array4<T>,
+    /// Exchange transformation in `[r,i,c,j]` order.
+    exchange: Array4<T>,
     /// Destination matrices and tensors in evaluator order.
     slab: &'a mut [T],
     /// Factors retained for subsequent selected NOCI roots.
@@ -163,7 +169,7 @@ impl<T: NOCIScalar> FockFactors<T> {
 }
 
 impl<'a, T: NOCIScalar> CpuWicksBuild<'a, T> {
-    /// Convert the one-body operators once for all reference pairs.
+    /// Prepare the one-body operators and reusable integral transforms for all reference pairs.
     /// # Arguments:
     /// - `ao`: AO integrals.
     /// - `nmo`: Number of molecular orbitals.
@@ -182,6 +188,9 @@ impl<'a, T: NOCIScalar> CpuWicksBuild<'a, T> {
             s: real2_as(&ao.s),
             h: real2_as(&ao.h),
             eri: &ao.eri_coul,
+            scratch: ERIAO2MOScratch::new(&ao.eri_coul, nmo, nmo, nmo),
+            direct: Array4::zeros((nmo, nmo, nmo, nmo)),
+            exchange: Array4::zeros((nmo, nmo, nmo, nmo)),
             slab,
             cache,
         }
@@ -391,36 +400,30 @@ impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
         // and neither `\mathcal A` factor.
         let cx_conj: Vec<_> = factors.iter().map(|u| u.cx.mapv(|z| z.conj())).collect();
         let xc_conj: Vec<_> = factors.iter().map(|u| u.xc.mapv(|z| z.conj())).collect();
-        tensor_blocks(slab, nmo, off.j_blocks())
-            .into_par_iter()
-            .for_each_init(
-                || ERIAO2MOScratch::new(eri, nmo, nmo, nmo),
-                |scratch, (dst, (mi, mj, mk, ml))| {
-                    let mut blk = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
-                    let mut exch = Array4::<T>::zeros((nmo, nmo, nmo, nmo));
-                    // Transform the direct two-electron contribution.
-                    eri_ao2mo_hermitian_into(
-                        eri,
-                        &factors[mi].cx,
-                        &factors[mj].xc,
-                        &factors[mk].cx,
-                        &factors[ml].xc,
-                        blk.view_mut(),
-                        scratch,
-                    );
-                    // Transform the exchange contribution with the second pair of excitation indices interchanged.
-                    eri_ao2mo_hermitian_into(
-                        eri,
-                        &factors[mi].cx,
-                        &cx_conj[mk],
-                        &xc_conj[mj],
-                        &factors[ml].xc,
-                        exch.view_mut(),
-                        scratch,
-                    );
-                    write4ijrc(dst, &blk, &exch);
-                },
+
+        // Each integral transformation is parallel over the AO pairs. Complete one
+        // tensor at a time so that all assignments reuse the same work arrays.
+        for (at, (i, j, k, l)) in off.j_blocks() {
+            eri_ao2mo_hermitian_into(
+                eri,
+                &factors[i].cx,
+                &factors[j].xc,
+                &factors[k].cx,
+                &factors[l].xc,
+                self.direct.view_mut(),
+                &mut self.scratch,
             );
+            eri_ao2mo_hermitian_into(
+                eri,
+                &factors[i].cx,
+                &cx_conj[k],
+                &xc_conj[j],
+                &factors[l].xc,
+                self.exchange.view_mut(),
+                &mut self.scratch,
+            );
+            write4ijrc(&mut slab[at..at + nmo.pow(4)], &self.direct, &self.exchange);
+        }
 
         let meta = SameSpinMeta::new(pair, branch, f0h, v0);
         Ok((meta, SameSpinBuild { factors, coulomb }))
@@ -490,19 +493,21 @@ impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
         // `{}^{x\chi_z}A_{\alpha,rz}^{(m_{\alpha z})}`
         // `{}^{\chi_\xi x}D_{\beta,\xi q}^{(m_{\beta 0})}`
         // `{}^{x\chi_y}B_{\beta,sy}^{(m_{\beta y})}`. There is no different-spin exchange.
-        tensor_blocks(slab, nmo, off.iiab_blocks())
-            .into_par_iter()
-            .for_each_init(
-                || ERIAO2MOScratch::new(eri, nmo, nmo, nmo),
-                |scratch, (dst, (i, k, j, l))| {
-                    // The last product already has the evaluator's [r,c,i,j] ordering.
-                    let block = ArrayViewMut4::from_shape((nmo, nmo, nmo, nmo), dst)
-                        .expect("One complete mixed-spin tensor");
-                    eri_ao2mo_hermitian_into(
-                        eri, &a[i].cx, &a[k].xc, &b[j].cx, &b[l].xc, block, scratch,
-                    );
-                },
+        for (at, (i, k, j, l)) in off.iiab_blocks() {
+            // The last product already has the evaluator's [r,c,i,j] ordering.
+            let dst = &mut slab[at..at + nmo.pow(4)];
+            let block = ArrayViewMut4::from_shape((nmo, nmo, nmo, nmo), dst)
+                .expect("One complete mixed-spin tensor");
+            eri_ao2mo_hermitian_into(
+                eri,
+                &a[i].cx,
+                &a[k].xc,
+                &b[j].cx,
+                &b[l].xc,
+                block,
+                &mut self.scratch,
             );
+        }
 
         Ok(DiffSpinMeta { nmo, vab0, vba0 })
     }
@@ -549,29 +554,6 @@ impl<T: NOCIScalar> WicksBuild<T> for CpuWicksBuild<'_, T> {
             cache.insert(at, spin.factors);
         }
     }
-}
-
-/// Split the slab at the ordered offsets before transforming independent tensors in parallel.
-/// # Arguments:
-/// - `slab`: Host storage.
-/// - `nmo`: Number of molecular orbitals on each tensor axis.
-/// - `blocks`: Allocated offsets and their assignment labels in increasing slab order.
-/// # Returns
-/// - Non-overlapping output slices paired with their assignments.
-fn tensor_blocks<T, A>(
-    mut slab: &mut [T],
-    nmo: usize,
-    blocks: impl Iterator<Item = (usize, A)>,
-) -> Vec<(&mut [T], A)> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    for (at, assignments) in blocks {
-        let (tensor, rest) = slab[at - start..].split_at_mut(nmo.pow(4));
-        out.push((tensor, assignments));
-        slab = rest;
-        start = at + nmo.pow(4);
-    }
-    out
 }
 
 /// Copy a contiguous matrix into the tensor slab without changing its row-major ordering.
