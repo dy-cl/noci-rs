@@ -47,11 +47,13 @@ extern "C" __global__ void pack_coefficients_device(
     // Only the first occurrence writes the sum for a repeated pair.
     const auto &e = entries[k];
     if (k && entries[k - 1].spin[0] == e.spin[0] && entries[k - 1].spin[1] == e.spin[1]) return;
+
     R value = x[e.det];
     for (Index j = k + 1; j < n && entries[j].spin[0] == e.spin[0]
                                   && entries[j].spin[1] == e.spin[1]; ++j) {
         value += x[entries[j].det];
     }
+
     // The first table has the reverse orientation. Conjugating each chemistry
     // plane leaves real and imaginary components over real orbitals unchanged.
     for (int p = 0; p < PLANES; ++p) {
@@ -68,12 +70,14 @@ extern "C" __global__ void pack_coefficients_device(
 extern "C" __global__ void transform_intermediate_device(
     const T *theta, Index nt, Index ns, R lambda, T *out
 ) {
-    // Transpose padded tiles so adjacent threads both read and write contiguous values.
+    // The extra column shifts adjacent rows across shared-memory banks
+    // when the warp reads the transposed tile.
     constexpr int WIDTH = 32;
     constexpr int AREA = WIDTH * (WIDTH + 1);
     __shared__ alignas(R) unsigned char storage[2 * AREA * sizeof(R)];
     R *s = reinterpret_cast<R *>(storage);
     R *f = s + AREA;
+
     const Index tiles = (nt + WIDTH - 1) / WIDTH;
     const Index row = (blockIdx.x / tiles) * WIDTH;
     const Index col = (blockIdx.x % tiles) * WIDTH;
@@ -96,6 +100,7 @@ extern "C" __global__ void transform_intermediate_device(
     }
     __syncthreads();
 
+    // Swap the tile axes so the second product reads consecutive source strings.
     for (int k = threadIdx.y; k < WIDTH; k += blockDim.y) {
         if (col + k < nt && row + threadIdx.x < ns) {
             const Index j = threadIdx.x * (WIDTH + 1) + k;
@@ -215,6 +220,7 @@ __device__ FactorStringView factor_string(const FactorString &state, const uchar
 }
 
 /// Wick labels in the host packet's order, bra (a - nocc, i) followed by ket (nvirt + j, b).
+/// @tparam Row Select the row label when true and the column label otherwise.
 template <bool Row>
 struct FactorLabels {
     /// Canonical substitutions of the bra.
@@ -228,10 +234,12 @@ struct FactorLabels {
     /// Virtual orbitals of this spin.
     int nvirt;
     __device__ int operator[](int i) const {
+        // Bra virtuals precede ket occupied orbitals in the contraction row basis.
         if (i < rx) {
             const uchar2 p = bra[i];
             return Row ? p.y - nocc : p.x;
         }
+
         const uchar2 p = ket[i - rx];
         return Row ? nvirt + p.x : p.y;
     }
@@ -256,6 +264,7 @@ __device__ __forceinline__ void cached_spin_factor(
     const FactorStringView &bra, const FactorStringView &ket, int s, const WickScratch &w,
     T *overlap, T *fock
 ) {
+    // All near-zero branches share the same occupied and virtual dimensions.
     const auto &first = combinations[pair.start].spin[s];
     int nocc = (int)first.nocc;
     int nvirt = (int)first.nmo - nocc;
@@ -311,7 +320,7 @@ __device__ __forceinline__ void cached_spin_factor(
 /// @param pair Ordered reference pair `x * nref + w` of the factors.
 /// @param target_left Whether the target strings are the bra of the reference pair.
 /// @param s `0` for alpha, `1` for beta.
-/// @param targets Target spin strings.
+/// @param targets All target spin strings in canonical parent order.
 /// @param target_orbitals Cached orbital labels of the target strings.
 /// @param ntarget Number of target spin strings in this rank group.
 /// @param sources Source spin strings.
@@ -403,12 +412,12 @@ FACTORROWS(build_spin_one_body_factor_rows, -1, -1)
 /// @param slab Device slab of `DeviceWicks`, or null.
 /// @param parents Orthogonal integrals record of each parent.
 /// @param integrals Device array of `DeviceOrthogonal`.
-/// @param dets Every determinant, in vector order.
+/// @param dets All `ndet` determinants in the order of the device records.
 /// @param ndet Number of determinants.
 /// @param scratch Wick scratch of every thread of the grid.
 /// @param lmax Largest contraction order of either spin.
-/// @param f_diag Diagonal of `F` to write.
-/// @param s_diag Diagonal of `S` to write.
+/// @param f_diag Diagonal of `F` in device record order.
+/// @param s_diag Diagonal of `S` in the same order as `f_diag`.
 extern "C" __global__ void diagonals(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
@@ -427,8 +436,7 @@ extern "C" __global__ void diagonals(
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
 
     // This thread's slice of the Wick scratch, `11 L^2 + 2 L` entries.
-    WickScratch w = wick_scratch(
-        scratch, thread, nthread, (int)lmax);
+    WickScratch w = wick_scratch(scratch, thread, nthread, (int)lmax);
 
     // Grid-stride loop over determinants `I`.
     for (unsigned long long k = thread; k < ndet; k += nthread) {
@@ -462,6 +470,7 @@ extern "C" __global__ void diagonals(
             }
         }
 
+        // The host restores the determinant vector order for both diagonals together.
         f_diag[k] = f;
         s_diag[k] = s;
     }

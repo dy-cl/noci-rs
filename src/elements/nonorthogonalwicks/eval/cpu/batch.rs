@@ -263,6 +263,7 @@ impl<'a, const LANES: usize> Packet<'a, LANES> {
     /// the ket holes, columns `c_z` over the bra holes and then the ket particles. Entries shared
     /// by every lane are broadcast instead of gathered.
     /// # Arguments:
+    /// - `self`: Fixed and varying excitation labels and the dimensions of their orbital spaces.
     /// - `values`: Row-major contraction matrix.
     /// - `eta`: Row of the contraction determinant.
     /// - `z`: Column of the contraction determinant.

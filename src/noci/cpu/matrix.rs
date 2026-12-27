@@ -33,11 +33,12 @@ use crate::time_call;
 use crate::utils::print_array2_indexed;
 use crate::write::write_hs_matrices;
 
-/// Return the start of a row in a row-major packed upper triangle, including the diagonal.
+/// Locate row `i` in the packed upper triangle, including the diagonal.
+/// Its offset is the sum of the preceding row lengths, `\sum_{j=0}^{i-1} (n-j) = i(2n-i+1)/2`.
 /// # Arguments:
 /// - `n`: Order of the square matrix.
 /// - `row`: Row index, or `n` for the end of the packed storage.
-/// # Returns:
+/// # Returns
 /// - `usize`: Offset in scalars.
 pub(crate) fn packed_upper_row(
     n: usize,

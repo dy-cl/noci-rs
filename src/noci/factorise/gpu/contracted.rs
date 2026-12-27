@@ -30,8 +30,10 @@ use super::{ContractedPair, ContractionPoint, OCCBLOCK};
 
 /// Kernels compiled for each chemistry and Krylov scalar pairing.
 const KERNELS: Fatbins = fatbins!("noci/factorise/gpu/contracted");
+
 /// Limit concurrent pairs independently of the number of retained determinants.
 const BATCH: usize = 256;
+
 /// Maximum batch workspace in bytes. A wider single pair is budgeted in full.
 const WORKSPACE: usize = 512 * 1024 * 1024;
 

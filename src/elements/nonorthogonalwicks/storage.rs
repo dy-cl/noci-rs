@@ -83,6 +83,7 @@ impl<T: NOCIScalar> WicksShared<T> {
         match DeviceWicks::new(&self.view, &mut resident, mirrored) {
             Ok(device) => self.view.device = Some(Arc::new(device)),
             Err(e) => {
+                // A failed attachment must leave every tensor available to CPU evaluators.
                 if !mirrored && let Some(slab) = resident {
                     let nmo = self.view.meta[0].aa.nmo;
                     let ptr = self.base_mut_ptr();
@@ -104,6 +105,7 @@ impl<T: NOCIScalar> WicksShared<T> {
     #[cfg(feature = "gpu")]
     pub(super) fn update_device(&mut self) {
         if let Some(mut device) = self.view.device.take() {
+            // Updating in place is safe only when no earlier view shares the records.
             if let Some(unique) = Arc::get_mut(&mut device) {
                 match unique.update_wicks_fock(&self.view, true) {
                     Ok(()) => self.view.device = Some(device),
@@ -116,10 +118,13 @@ impl<T: NOCIScalar> WicksShared<T> {
                 }
                 return;
             }
+
+            // The replacement device copy must inherit the full set of tensors.
             if device.has_unmirrored_tensors() {
                 device.restore_host(self.view.meta[0].aa.nmo, self.backing_mut());
             }
         }
+
         self.attach_device(None, true);
     }
 

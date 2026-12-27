@@ -115,6 +115,7 @@ impl<T: NOCIScalar> SNOCIBlocks<T> {
     /// `A \leftarrow [[A, P^\dagger], [P, D]]`, where `P` holds the promoted rows against the earlier
     /// selected determinants and `D` the promoted-promoted block.
     /// # Arguments:
+    /// - `self`: Hamiltonian, overlap and spin-squared blocks before promotion.
     /// - `data`: Shared NOCI matrix-element data over the extended determinant space.
     /// - `selected`: Selected space after the promotion, ending with `promoted`.
     /// - `promoted`: Determinants promoted to the selected space in this iteration.
@@ -339,10 +340,10 @@ fn print_snoci_iteration_result<T: NOCIScalar>(
     }
 }
 
-/// Solve the state-specific NOCI-PT2 problem `M^Omega(epsilon) a(epsilon) = -V^Omega` for one
+/// Solve the state-specific NOCI-PT2 problem `M^\Omega(\epsilon) a(\epsilon) = -V^\Omega` for one
 /// NOCI state of the current space at every imaginary shift.
 /// The generalised Fock operator, `E_0`, the projector `Q = 1 - |\Psi\rangle\langle\Psi|` and
-/// `V^Omega` are all built from the chosen state, so each state needs its own Fock-dependent
+/// `V^\Omega` are all built from the chosen state, so each state needs its own Fock-dependent
 /// intermediates and GMRES solve. The selected-space blocks do not depend on the state and are
 /// passed in.
 /// # Arguments:
@@ -461,19 +462,23 @@ fn solve_pt2_state<T, R, C>(
         }
     }
 
-    // `M^Omega(epsilon) a(epsilon) = -V^Omega` is solved in scalar `R`.
-    // Chemistry-derived projection vectors and `V^Omega` cross the scalar boundary only here.
+    // `M^\Omega(\epsilon) a(\epsilon) = -V^\Omega` is solved in scalar `R`.
+    // Chemistry-derived projection vectors and `V^\Omega` cross the scalar boundary only here.
     let krylov_projection = projection.cast::<R>();
     let v_omega_krylov = v_omega.mapv(<R as From<T>>::from);
 
     // PT2's numerical plan uses dense candidate-local indices into the candidate subset.
     let operator_data =
         NOCIData::new(post.ao, candidate_basis, input, post.tol, wview).withmocache(post.mocache);
+
+    // Pair the resident Wick tensors with the same-parent integrals used by
+    // the orthogonal evaluator.
     #[cfg(feature = "gpu")]
     let operator_data = operator_data.withdevice(
         wicks.as_ref().and_then(|ws| ws.device()),
         spaces.device_mocache,
     );
+
     let op = PT2ProjectedOperator {
         data: &operator_data,
         fock: &fock,
@@ -514,16 +519,22 @@ fn solve_pt2_state<T, R, C>(
         spaces.device = None;
     }
 
+    // The explicit solver can reuse the packed triangle of `F - E_0 S` for
+    // every Krylov product and imaginary shift of this root.
     let mut m = if matches!(opts.full_m, SNOCIStorage::None) {
         None
     } else {
         if world.rank() == 0 {
             print_build_candidate_m::<T>(op.candidates.len());
         }
+
+        // Give each rank a separate mapping so a rebuild cannot truncate a
+        // file still in use on another rank.
         let path = matches!(opts.full_m, SNOCIStorage::Disk).then(|| {
             let cache = input.wicks.cachedir.as_deref().unwrap_or(".");
             std::path::Path::new(cache).join(format!("snoci_m_rank{}_iter{}.bin", world.rank(), it))
         });
+
         Some(build_candidate_m(&op, path.as_deref(), world.size() == 1))
     };
 
@@ -592,9 +603,12 @@ fn solve_pt2_state<T, R, C>(
         .as_ref()
         .map(|factorisation| factorisation.scratch());
 
-    // Factorised solves never need explicit overlap rows. Prepare them on the first explicit
-    // product and reuse them for every GMRES iteration and imaginary shift in this solve.
+    // The preconditioner has read the diagonal. The explicit product can now
+    // take ownership of any resident packed matrix.
     let mut apply_m = projected_fock(&op, &krylov_projection, m.as_mut(), world);
+
+    // Factorised solves never need explicit overlap rows. Prepare them on the
+    // first explicit overlap product and reuse them across imaginary shifts.
     let mut overlap = None;
     let mut apply_q = |x: &Array1<R>| {
         overlap.get_or_insert_with(|| projected_overlap(&op, &krylov_projection, world))(x)
@@ -660,6 +674,7 @@ fn solve_pt2_state<T, R, C>(
                 .as_mut()
                 .and_then(|scratch| scratch.device.as_mut())
                 .expect("GPU one-body buffers are allocated with the operator");
+
             let apply = |x: &CudaSlice<R::Device>| {
                 if world.size() > 1 {
                     apply_factorised_shifted_omega_m_mpi_device(
@@ -749,6 +764,7 @@ fn solve_pt2_state<T, R, C>(
                             )
                         }
                     } else {
+                        // The explicit products already reduce all rank-local rows.
                         apply_shifted_omega_m(x, imag_shift, &mut apply_m, &mut apply_q)
                     }
                 };
@@ -783,6 +799,8 @@ fn solve_pt2_state<T, R, C>(
             return;
         }
 
+        // Reapply the same shifted operator to the converged amplitudes for
+        // `a^\dagger M^\Omega(\epsilon) a` in the energy functional.
         let ma = if let (Some(one_body), Some(scratch)) =
             (one_body.as_ref(), one_body_scratch.as_mut())
         {
@@ -877,7 +895,7 @@ fn solve_pt2_state<T, R, C>(
 }
 
 /// Perform selected NOCI and solve
-/// `M^Omega(epsilon) a(epsilon) = -V^Omega`.
+/// `M^\Omega(\epsilon) a(\epsilon) = -V^\Omega`.
 /// Determinants, matrix elements, Fock data and Wick intermediates use chemistry scalar `T`.
 /// The shifted linear system and Krylov vectors use scalar `R`.
 /// # Arguments:

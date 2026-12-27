@@ -69,7 +69,7 @@ impl<T: NOCIScalar> OrthogonalElement<T> for OrthogonalOverlap {
     /// Evaluate one orthogonal overlap through the scalar fixed-rank path.
     /// # Arguments:
     /// - `self`: Overlap operator.
-    /// - `occupation`: Source alpha and beta occupation bitstrings, unused by the overlap.
+    /// - `_occupation`: Source alpha and beta occupation bitstrings, unused by the overlap.
     /// - `state`: Child data measured from the source: phases and fixed-rank excitation labels.
     /// # Returns
     /// - `T`: Orthogonal overlap matrix element.
