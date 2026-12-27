@@ -1,14 +1,11 @@
 // noci/factorise/gpu/contracted.rs
-//! `DeviceContractedPair`, the GPU counterpart of `ContractedPair` in `contracted.rs`, with its
-//! kernels in `contracted.cu`. Each type and method mirrors the host one of the same name:
-//! `DeviceContractionPoint` for `ContractionPoint`, `DeviceStringAmplitudes` for
-//! `StringAmplitudes`, and `apply` and `apply_pair` for the host methods. The host builds every
-//! contraction point, as `ContractedPair::new` does, and the device copies its matrices once,
-//! together with the rows that lower the doubles to singles.
-//! The matrix products run in cuBLAS and the elementwise stages in the kernels. Two layouts differ
-//! from the host's: the doubles of a vector are stored by hole pair, `c2[p, a, b]`, so each pair's
-//! virtual tile is contiguous for batched products, and the columns of class 3 form one batch
-//! rather than chunks for threads.
+//! `DeviceContractedPair`, the GPU counterpart of `ContractedPair` in `cpu/contracted.rs`,
+//! with kernels in `gpu/contracted.cu`. The host builds every `ContractionPoint` once.
+//! `DeviceContractionPoint` stores its matrices and the rows that lower doubles to singles.
+//!
+//! Matrix products run in cuBLAS and the elementwise stages run in CUDA kernels.
+//! `DeviceStringAmplitudes` stores doubles by hole pair, `c2[p, a, b]`, so each virtual
+//! tile is contiguous for batched products. The columns of class 3 form one batch.
 //!
 //! The points and every intermediate keep the chemistry scalar `T` of the host pair. The pipeline
 //! is linear in the source vector and combines `F c` and `S c` with `\lambda` only at the target
@@ -34,8 +31,7 @@ use super::{ContractedPair, ContractionPoint, OCCBLOCK};
 /// Kernels of `contracted.cu`, compiled by `build/build.rs`.
 const KERNELS: Fatbins = fatbins!("noci/factorise/gpu/contracted");
 
-/// A string slot, laid out as the CUDA struct of the same name in `contracted.cu`; every field is eight
-/// bytes wide.
+/// A string slot matching the CUDA struct in `contracted.cu`. Each field is eight bytes wide.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DeviceStringSlot {
@@ -253,6 +249,8 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
     /// - `point`: Host point, with its one-body operator.
     /// # Returns:
     /// - `Result<DeviceContractionPoint<T>, DriverError>`: The point on the GPU.
+    /// # Panics
+    /// - If the host point lacks its one-body operator.
     /// # Errors:
     /// - Allocation or transfer of the device data fails.
     fn new(
@@ -265,7 +263,7 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
             .as_ref()
             .expect("one-body points carry their operator");
 
-        // Occupied-virtual blocks `\bar f_{oo}`, `\bar f_{ov}`, `\bar f_{vo}` and `\bar f_{vv}` of the operator.
+        // Split the transformed operator at the occupied-virtual boundary.
         let o = alpha.nrows();
         let f_oo = f.slice(s![..o, ..o]).to_owned();
         let f_ov = f.slice(s![..o, o..]).to_owned();
@@ -275,8 +273,8 @@ impl<T: NOCIScalar> DeviceContractionPoint<T> {
         // Reference energy `\bar e_0 = \mathrm{tr} \bar f_{oo}`.
         let e0 = f_oo.diag().sum();
 
-        // `E_p` has two nonzero entries per pair. The kernel derives their positions
-        // and signs from the occupied indices, so only the two dense inputs are needed.
+        // Precompute `\bar f_{ov} Q` once for all lowering steps. The kernel derives
+        // the two signs and positions of each pair matrix `E_p` from its occupied indices.
         let f_ov_q = f_ov.dot(q);
 
         // Copy the matrices, operator blocks and lowering rows in row-major order.
