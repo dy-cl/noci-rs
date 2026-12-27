@@ -170,12 +170,10 @@ impl<T: NOCIScalar> SpinPair<T> {
         }
     }
 
-    /// Count the zero-overlap and near-zero occupied orbital pairs without constructing the Löwdin
-    /// paired orbitals.
-    /// `The singular values of {}^{xw}\mathbf S_{\mathrm{occ}} = ({}^x\mathbf C_{\mathrm{occ}})^\dagger`
-    /// `\mathbf S {}^w\mathbf C_{\mathrm{occ}} are sufficient to determine m. The singular vectors and rotated`
-    /// occupied coefficients are therefore not constructed. This is used before allocating the intermediate
-    /// `slab so that storage is reserved only for reachable \mathcal J and \mathcal{II} branches.`
+    /// Count the zero and near-zero occupied overlaps before allocating the slab.
+    /// Request the same singular vectors as the Löwdin rotation. A values-only SVD
+    /// can round differently at either threshold, changing the allocated tensor
+    /// slots or the number of near-zero branches.
     /// # Arguments:
     /// - `s_munu`: AO overlap matrix.
     /// - `g_c`: `Ket-reference MO coefficient matrix {}^w\mathbf C.`
@@ -196,7 +194,7 @@ impl<T: NOCIScalar> SpinPair<T> {
         let l_c_occ = occ_coeffs(l_c, lo);
         let g_c_occ = occ_coeffs(g_c, go);
         let xw_s = Self::occupied_overlap(s_munu, &l_c_occ, &g_c_occ);
-        let (_, s, _) = xw_s.svd(false, false).unwrap();
+        let (_, s, _) = xw_s.svd(true, true).unwrap();
         let (zeros, removed, _) = branch_pairs(&s, tol, 0);
         (zeros.len(), removed.len())
     }
