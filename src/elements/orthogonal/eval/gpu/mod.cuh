@@ -1,10 +1,10 @@
 // elements/orthogonal/eval/gpu/mod.cuh
-// Device counterparts of the orthogonal Slater-Condon evaluators in `fock.rs` and `hamiltonian.rs`
-// with the connection of `connection_data` in `pairs.rs`, one same-parent determinant pair per
-// thread in an orthonormal frame. They read the integrals that `DeviceOrthogonal` in
-// `orthogonal/gpu/integrals.rs` copies. The bra is measured from the ket, so the ket occupations are the
-// source of every sum over occupied orbitals. Integrals and elements are in the chemistry scalar
-// `T`; phases are real.
+// Each thread evaluates one same-parent determinant pair in an orthonormal frame.
+// As in `eval/cpu/fock.rs` and `eval/cpu/hamiltonian.rs`, measure the bra from the ket
+// and sum over occupied orbitals of the ket. The connection follows `cpu/pairs.rs`.
+//
+// `DeviceOrthogonal` in `orthogonal/gpu/integrals.rs` supplies the parent integrals.
+// Integrals and matrix elements use the chemistry scalar `T`. Fermionic phases are real.
 
 #pragma once
 

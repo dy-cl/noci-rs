@@ -36,8 +36,8 @@ struct DeviceOrthogonalParent {
 /// @param bra Bra determinant.
 /// @param ket Ket determinant of the same parent.
 /// @param rank Largest total excitation rank the operator couples, at most two.
-/// @param holes Hole orbitals of each spin to write, ascending.
-/// @param particles Particle orbitals of each spin to write, ascending.
+/// @param holes Ascending hole labels in `[spin, excitation]` order, at most two per spin.
+/// @param particles Ascending particle labels in the same order as `holes`.
 /// @param ranks Excitation rank of each spin to write.
 /// @param phase Fermionic phase of the excitation to write.
 /// @return The total rank, or `-1` when the operator cannot couple the pair.
@@ -53,6 +53,7 @@ __device__ int connection_data(
     // Accumulate the total rank and phase over the two spins.
     int total = 0;
     *phase = 1.0;
+
     for (int spin = 0; spin < 2; ++spin) {
         // Holes are occupied in the ket only, particles in the bra only.
         unsigned long long hole[WORDS];
@@ -63,7 +64,7 @@ __device__ int connection_data(
             particle[k] = bra.occupation[spin][k] & ~ket.occupation[spin][k];
         }
 
-        // List them; unequal counts or too high a total rank cannot couple.
+        // A nonzero element conserves each spin count and lies within the operator rank.
         int nhole = ones(hole, holes[spin], 2);
         int nparticle = ones(particle, particles[spin], 2);
         total += nhole;
@@ -72,7 +73,7 @@ __device__ int connection_data(
             return -1;
         }
 
-        // Record this spin's rank and its phase `a^\dagger_{parts} a_{holes}` on the ket.
+        // Record this spin's rank and its phase `a^\dagger_{\text{particles}} a_{\text{holes}}` on the ket.
         ranks[spin] = nhole;
         *phase *= excitation_phase_bits(
             ket.occupation[spin], holes[spin], nhole, particles[spin], nparticle);

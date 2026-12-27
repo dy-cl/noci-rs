@@ -28,6 +28,8 @@ impl DiffSpinOffset {
     /// # Returns
     /// - An iterator over the slab offset and four assignments of each stored tensor.
     pub(super) fn iiab_blocks(&self) -> impl Iterator<Item = (usize, Assignments)> {
+        // `(i,k)` labels the alpha factors and `(j,l)` the beta factors.
+        // A missing slot means that one spin exceeds its zero-overlap count.
         (0..2).flat_map(move |i| {
             (0..2).flat_map(move |k| {
                 (0..2).flat_map(move |j| {
@@ -43,12 +45,12 @@ impl DiffSpinOffset {
 
 /// Assign offsets into the contiguous tensor slab for every ordered reference pair (x,w).
 /// Rank-four tensors are allocated only when their fundamental-contraction assignments can
-/// `satisfy the corresponding m_\alpha or m_\beta constraint.` Pairs with near-zero
+/// satisfy the corresponding `m_\alpha` or `m_\beta` constraint. Pairs with near-zero
 /// occupied-orbital pairs also receive one same-spin block per additional alpha- and beta-spin
 /// corner and one different-spin block per additional corner combination, allocated after every
 /// ordinary pair.
 /// # Arguments:
-/// - `plans`: `Pair-specific values of m_\alpha and m_\beta and numbers of near-zero pairs.`
+/// - `plans`: Pair-specific values of `m_\alpha` and `m_\beta` and counts of near-zero pairs.
 /// - `nmo`: Number of molecular orbitals in one reference orbital set.
 /// - `nbas`: Dimension of the external RDM basis.
 /// # Returns
@@ -74,8 +76,8 @@ pub fn assign_offsets(
         // `\mathcal V^\beta` for every binary assignment of their three contractions.
         assign_diff_spin_columns(&mut p.ab, nmo, &mut i);
 
-        // Allocate the precombined `m_\alpha = m_\beta = 0` Hamiltonian one-column
-        // intermediates only for all-zero ordered reference pairs.
+        // With no zero-overlap pairs, each spin has just one Hamiltonian column matrix.
+        // Reserve adjacent blocks so the GPU can write both in a single launch.
         if plan.ma == 0 && plan.mb == 0 {
             p.aa.hcol0 = i;
             i += nn2;
@@ -114,6 +116,8 @@ pub fn assign_offsets(
             *offset = assign_same_spin(plan.mb, nmo, nbas, &mut i);
         }
 
+        // The ordinary pair already owns (0, 0). Append the remaining combinations
+        // in the order used by PairBranches::index.
         for (ia, &aa) in aa.iter().enumerate() {
             for (ib, &bb) in bb.iter().enumerate() {
                 if ia == 0 && ib == 0 {
@@ -177,6 +181,7 @@ fn assign_same_spin(
         o.y[mi] = *i;
         *i += nn2;
     }
+
     // Allocate the corresponding contractions in the external RDM basis.
     for mi in 0..2 {
         o.xrdm[mi] = *i;
@@ -186,6 +191,7 @@ fn assign_same_spin(
         o.yrdm[mi] = *i;
         *i += nbas2;
     }
+
     // Allocate the one-body `\mathcal F` and one-column `\mathcal V` intermediates.
     for mi in 0..2 {
         for mj in 0..2 {
@@ -207,6 +213,7 @@ fn assign_same_spin(
             }
         }
     }
+
     // Allocate only those symmetry-unique `\mathcal J` tensors whose four assignments do not
     // already exceed `m`.
     o.j.fill(usize::MAX);

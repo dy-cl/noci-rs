@@ -325,6 +325,7 @@ impl<T: NOCIScalar> ContractedPair<T> {
     ///    single-single targets the product of the single rows of `F^\alpha D^{11}` and
     ///    `S^\alpha D^{11}` with those of `S^\beta` and `F^\beta`.
     /// # Arguments:
+    /// - `self`: Target and source parents with their spin contraction points.
     /// - `spin`: Shared determinant-space factorisation.
     /// - `data`: Shared NOCI data holding the parent occupations.
     /// - `sources`: Source alpha and beta string IDs with their amplitude.
@@ -696,6 +697,8 @@ impl<T: NOCIScalar> ContractionPoint<T> {
             SpinPair::perform_ortho_and_svd_and_rotate(s, &x_occ, &w_occ);
         let st = s.mapv(T::from_real);
         let vh = adjoint(&w_tilde).dot(&st).dot(&w_occ);
+
+        // Extrapolation through k small overlaps requires k + 1 distinct nodes.
         let small = (0..o).filter(|&k| sv[k] < SINGULARTOL).collect::<Vec<_>>();
         if small.len() >= EPSNODES.len() {
             return None;
@@ -1220,6 +1223,7 @@ impl<R: NOCIScalar> StringAmplitudes<R> {
     /// Read the applied amplitude of one target string of one vector in the determinant convention
     /// of the spin strings. Double replacements are read from the target-string doubles.
     /// # Arguments:
+    /// - `self`: Applied amplitudes in reference, single and double excitation order.
     /// - `slot`: Slot of the string to read.
     /// - `k`: Vector in the batch.
     /// - `id`: Its index among the target strings.

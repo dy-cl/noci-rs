@@ -271,6 +271,7 @@ impl<T: StateScalar> NOCISpace<T> {
 
     /// Append an ordered retained determinant, interning its spin occupations once.
     /// # Arguments:
+    /// - `self`: Retained NOCI space.
     /// - `parent`: Parent orbital-frame index.
     /// - `oa`: Physical alpha occupation.
     /// - `ob`: Physical beta occupation.
@@ -317,6 +318,8 @@ impl<T: StateScalar> NOCISpace<T> {
         let reference = &self.parents[parent];
         let (aholes, aparts) = excitation_between(reference.oa, oa);
         let (bholes, bparts) = excitation_between(reference.ob, ob);
+
+        // Labels describe the excitation from the parent, even for an interned string.
         let label = format!(
             "{} {}",
             reference.label,

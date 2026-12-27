@@ -493,6 +493,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Apply `Y = (F + \lambda S)x` using cached spin factors, on the GPU when the factorisation is
     /// resident there.
     /// # Arguments:
+    /// - `self`: One-body factorisation and its parent-pair blocks.
     /// - `x`: Source vector over actual candidate determinants.
     /// - `data`: Shared NOCI data used by transient blocks.
     /// - `lambda`: Scalar shift multiplying the overlap operator.
@@ -538,7 +539,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
 
         let (worker, nworker) = partition;
 
-        // `Y = (F + lambda S)x`: `F` and `S` use chemistry scalar `T`,
+        // `Y = (F + \lambda S)x`: `F` and `S` use chemistry scalar `T`,
         // while `x`, `lambda` and `Y` use Krylov scalar `R`.
         for block in &self.blocks {
             match block {
@@ -664,6 +665,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Diagonal entries of `F + \lambda S` and `S`, `F_{II} + \lambda S_{II}` and `S_{II}`, from the
     /// diagonals fixed when the operator was built.
     /// # Arguments:
+    /// - `self`: Operator holding the unshifted Fock and overlap diagonals.
     /// - `lambda`: Scalar overlap shift in `F + \lambda S`.
     /// # Returns
     /// - `(Array1<T>, Array1<T>)`: Diagonal of `F + \lambda S` and diagonal of `S`.
@@ -683,6 +685,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Slater-Condon rules otherwise, whatever representation applies the pair. A factorisation
     /// resident on a GPU evaluates them there when it can serve every pair.
     /// # Arguments:
+    /// - `self`: Factorisation supplying the parent layout and any resident GPU operator.
     /// - `data`: Shared NOCI data, with Wick intermediates when available.
     /// - `fock`: Current generalised-Fock data.
     /// # Returns
@@ -754,6 +757,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
 
     /// Apply one cached spin-factorised parent-pair block of `F + \lambda S`.
     /// # Arguments:
+    /// - `self`: Factorisation supplying the target and source string layouts.
     /// - `block`: Cached spin-factorised one-body factors.
     /// - `x`: Source determinant vector.
     /// - `y`: Output determinant vector to accumulate.
@@ -786,6 +790,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// Apply same-parent orthogonal `Y^P += (F^{PP}+\lambda S^{PP})D^P` from the tabulated couplings.
     /// Target rows are gathered in parallel, each from the sources it connects to.
     /// # Arguments:
+    /// - `self`: Factorisation supplying the parent's target rows.
     /// - `block`: Same-parent orthogonal action data.
     /// - `vectors`: Source determinant vector and output determinant vector to accumulate.
     /// - `lambda`: Scalar overlap shift.
@@ -840,8 +845,9 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     }
 
     /// Apply alpha-first contraction for
-    /// `Y^Q += F^alpha D (S^beta)^T + S^alpha D (F^beta+\lambda S^beta)^T`.
+    /// `Y^Q += F^\alpha D (S^\beta)^T + S^\alpha D (F^\beta+\lambda S^\beta)^T`.
     /// # Arguments:
+    /// - `self`: Factorisation supplying the spin strings and the target alpha rows.
     /// - `block`: Cached parent-pair one-body factors.
     /// - `x`: Source determinant vector.
     /// - `y`: Output determinant vector to accumulate.
@@ -909,7 +915,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
 
                 let mut value = zero;
 
-                // `Y^Q = T^F (S^\beta)^T + T^S (F^\beta + lambda S^\beta)^T`.
+                // `Y^Q = T^F (S^\beta)^T + T^S (F^\beta + \lambda S^\beta)^T`.
                 for b in 0..block.nsb {
                     let s = <R as From<T>>::from(sbrow[b]);
                     let f = <R as From<T>>::from(fbrow[b]);
@@ -926,8 +932,9 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     }
 
     /// Apply beta-first contraction for
-    /// `Y^Q += S^alpha D (F^beta)^T + (F^alpha+\lambda S^alpha)D(S^beta)^T`.
+    /// `Y^Q += S^\alpha D (F^\beta)^T + (F^\alpha+\lambda S^\alpha)D(S^\beta)^T`.
     /// # Arguments:
+    /// - `self`: Factorisation supplying the spin strings and the target beta rows.
     /// - `block`: Cached parent-pair one-body factors.
     /// - `x`: Source determinant vector.
     /// - `y`: Output determinant vector to accumulate.
@@ -995,7 +1002,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
 
                 let mut value = zero;
 
-                // `Y^Q = S^\alpha U^F + (F^\alpha + lambda S^\alpha) U^S`.
+                // `Y^Q = S^\alpha U^F + (F^\alpha + \lambda S^\alpha) U^S`.
                 for a in 0..block.nsa {
                     let s = <R as From<T>>::from(sarow[a]);
                     let f = <R as From<T>>::from(farow[a]);
@@ -1016,6 +1023,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// `T^S_{\bar a b} = \sum_a S^\alpha_{\bar a a} D_{ab}` while alpha factors are generated,
     /// then generates each beta factor row once and immediately contracts it into `Y^Q`.
     /// # Arguments:
+    /// - `self`: Factorisation supplying the ordered parents and their spin strings.
     /// - `block`: Nonpersistent parent-pair metadata.
     /// - `vectors`: Source determinant vector and output determinant vector to accumulate.
     /// - `data`: Shared NOCI data containing Wick intermediates.
@@ -1159,7 +1167,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                             let ts = &scratch.first_s[ta * nsb..(ta + 1) * nsb];
                             let mut value = zero;
 
-                            // `Y^Q = T^F (S^\beta)^T + T^S (F^\beta + lambda S^\beta)^T`.
+                            // `Y^Q = T^F (S^\beta)^T + T^S (F^\beta + \lambda S^\beta)^T`.
                             for b in 0..nsb {
                                 let s = <R as From<T>>::from(srow[b]);
                                 let f = <R as From<T>>::from(frow[b]);
@@ -1185,6 +1193,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     /// `U^S_{a\bar b} = \sum_b D_{ab} S^\beta_{\bar b b}` while beta factors are generated,
     /// then generates each alpha factor row once and immediately contracts it into `Y^Q`.
     /// # Arguments:
+    /// - `self`: Factorisation supplying the ordered parents and their spin strings.
     /// - `block`: Nonpersistent parent-pair metadata.
     /// - `vectors`: Source determinant vector and output determinant vector to accumulate.
     /// - `data`: Shared NOCI data containing Wick intermediates.
@@ -1325,7 +1334,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                             let us = &scratch.first_s[tb * nsa..(tb + 1) * nsa];
                             let mut value = zero;
 
-                            // `Y^Q = S^\alpha U^F + (F^\alpha + lambda S^\alpha) U^S`.
+                            // `Y^Q = S^\alpha U^F + (F^\alpha + \lambda S^\alpha) U^S`.
                             for a in 0..nsa {
                                 let s = <R as From<T>>::from(srow[a]);
                                 let f = <R as From<T>>::from(frow[a]);
@@ -1347,7 +1356,7 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
     }
 }
 
-/// Build `S^alpha`, `F^alpha`, `S^beta` and `F^beta` tables for one parent pair `QP`.
+/// Build `S^\alpha`, `F^\alpha`, `S^\beta` and `F^\beta` tables for one parent pair `QP`.
 /// # Arguments:
 /// - `spin`: Shared determinant-space factorisation.
 /// - `data`: Shared NOCI data containing Wick intermediates.

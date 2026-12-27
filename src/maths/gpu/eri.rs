@@ -1,6 +1,6 @@
 // maths/gpu/eri.rs
 //! GPU AO integrals, Coulomb and exchange contractions and four-index transformations.
-//! The Wick builder supplies the partial transformations in the order used by cuBLAS.
+//! The Wick builder supplies the bra and ket coefficients in the order used by cuBLAS.
 //! All three operations write into device arrays.
 
 // External crate imports.
@@ -32,11 +32,11 @@ pub(crate) struct DeviceERIs<T: NOCIScalar> {
 struct DeviceERIAO2MOScratch<T: NOCIScalar> {
     /// cuBLAS handle bound to the stream of the integrals.
     blas: Blas,
-    /// `Quarter-transformed (\mu\nu\lambda|s) block of one \mu.`
+    /// Quarter-transformed block for one `\mu` in `[\nu, \lambda, s]` order.
     quarter: CudaSlice<T::Device>,
-    /// `Half-transformed (\mu\nu|rs) buffer.`
+    /// Half-transformed integrals in `[\mu, \nu, r, s]` order.
     worka: CudaSlice<T::Device>,
-    /// `Three-quarter-transformed (\mu q|rs) buffer.`
+    /// Three-quarter-transformed integrals in `[\mu, q, r, s]` order.
     workb: CudaSlice<T::Device>,
 }
 
@@ -46,7 +46,7 @@ impl<T: NOCIScalar> DeviceERIs<T> {
     /// # Arguments:
     /// - `eri`: AO basis ERIs in `[\mu, \nu, \lambda, \sigma]` order.
     /// - `nmo`: Number of MOs on each index of the transformations.
-    /// # Returns:
+    /// # Returns
     /// - `Result<DeviceERIs<T>, DriverError>`: The integrals on the GPU.
     /// # Errors
     /// - If the GPU cannot be opened or cannot hold the integrals and buffers.
@@ -62,19 +62,20 @@ impl<T: NOCIScalar> DeviceERIs<T> {
         let nbas = eri.shape()[0];
         let block = nbas * nbas * nbas;
 
-        // Copy the integrals one `\mu` block of `n^3` at a time, so the host holds a single block
-        // in the GPU layout of the chemistry scalar.
         let values = eri.as_slice().expect("contiguous AO integrals");
 
         // SAFETY: every block is written below before any product reads it.
         let mut device_eri = unsafe { stream.alloc::<T::Device>(nbas * block) }?;
+
+        // Stage one `[\nu, \lambda, \sigma]` block at a time to bound host memory
+        // when converting the real integrals to the device scalar.
         for (mu, values) in values.chunks(block).enumerate() {
             let values = values
                 .iter()
                 .map(|&x| T::from_real(x).to_device())
                 .collect::<Vec<_>>();
-            let mut target = device_eri.slice_mut(mu * block..(mu + 1) * block);
 
+            let mut target = device_eri.slice_mut(mu * block..(mu + 1) * block);
             stream.memcpy_htod(&values, &mut target)?;
         }
 
@@ -97,16 +98,17 @@ impl<T: NOCIScalar> DeviceERIs<T> {
         })
     }
 
-    /// Transform the AO integrals on the GPU in the host's three stages: the first
-    /// half-transformation of every AO pair, then `\nu \to q` for each `\mu`, then `\mu \to p`
-    /// in one product whose rows follow the `[p, q, r, s]` output order.
+    /// Transform the AO integrals into the Hermitian MO matrix elements
+    /// `(pq|rs) = \sum_{\mu\nu\lambda\sigma} C^*_{\mu p} C_{\nu q} C^*_{\lambda r} C_{\sigma s} (\mu\nu|\lambda\sigma)`.
+    /// The caller supplies conjugated bra coefficients. Both ket matrices use a plain
+    /// transpose so the same factors can be used for the direct and exchange terms.
     /// # Arguments:
     /// - `self`: Integrals on the GPU.
     /// - `coefficients`: `C_p^\dagger,C_q^T,C_r^\dagger,C_s^T` in row-major order.
     /// - `transformed`: Device destination, either scratch or a final slab slice.
     /// # Returns
     /// - `()`: Writes `(pq|rs)` in the same order as `eri_ao2mo_hermitian_into`.
-    /// # Errors:
+    /// # Errors
     /// - A coefficient matrix or the destination has the wrong dimensions.
     pub(crate) fn eri_ao2mo_hermitian_into_device(
         &mut self,
@@ -118,6 +120,8 @@ impl<T: NOCIScalar> DeviceERIs<T> {
         let [nmop, nmoq, nmor, nmos] = [self.nmo; 4];
         let nrs = nmor * nmos;
         let nqrs = nmoq * nrs;
+
+        // Check the flattened buffers before issuing any products with explicit strides.
         if transformed.len() != nmop * nqrs
             || coefficients.iter().any(|c| c.len() != nbas * self.nmo)
         {
@@ -133,9 +137,8 @@ impl<T: NOCIScalar> DeviceERIs<T> {
             workb,
         } = &mut self.scratch;
 
-        // First half-transformation of each AO pair,
-        // `(\mu\nu|rs) = [C_\lambda^\dagger (\mu\nu|\cdot\cdot) C_\sigma]_{rs}`, stored as
-        // `[\mu, \nu, r, s]`, one `\mu` at a time.
+        // Complete the first half-transformation one `\mu` at a time. Each block
+        // of `(\mu\nu|rs)` is contiguous in `[\nu, r, s]` order.
         let block = nbas * nbas * nbas;
         for mu in 0..nbas {
             // `(\mu\nu\lambda|s) = \sum_\sigma (\mu\nu|\lambda\sigma) C_{\sigma s}`, every
@@ -189,10 +192,10 @@ impl<T: NOCIScalar> DeviceERIs<T> {
         Ok(())
     }
 
-    /// Construct the Coulomb contraction on the GPU as one matrix-vector product.
+    /// Form the Coulomb matrix `J_{st} = \sum_{\mu\nu} (st|\mu\nu) M_{\mu\nu}`.
     /// # Arguments:
     /// - `self`: Integrals on the GPU.
-    /// - `m`: `AO matrix M.`
+    /// - `m`: AO matrix `M` in row-major `[\mu, \nu]` order.
     /// # Returns
     /// - `CudaSlice`: The Coulomb contraction in AO order.
     /// # Errors
@@ -203,9 +206,9 @@ impl<T: NOCIScalar> DeviceERIs<T> {
     ) -> Result<CudaSlice<T::Device>, DriverError> {
         let n = self.nbas;
         let mut j = self.device.stream.alloc_zeros::<T::Device>(n * n)?;
-        // `J_{st} = \sum_{\mu\nu} (st|\mu\nu) M_{\mu\nu}`, the row-major `n^2 x n^2` integrals
-        // applied to `M` read as a vector. cuBLAS reads them column-major as their transpose, so
-        // the adjoint restores them; the real integrals are unchanged by its conjugation.
+
+        // Flatten each AO pair into one index. cuBLAS reads the row-major integrals
+        // as their transpose. The adjoint restores the order because the ERIs are real.
         self.scratch.blas.gemv(
             true,
             (n * n, n * n),
@@ -218,10 +221,10 @@ impl<T: NOCIScalar> DeviceERIs<T> {
         Ok(j)
     }
 
-    /// Construct the exchange contraction on the GPU as one batch of products.
+    /// Form the exchange matrix `K_{st} = \sum_{\mu\nu} (s\mu|\nu t) M_{\mu\nu}`.
     /// # Arguments:
     /// - `self`: Integrals on the GPU.
-    /// - `m`: `AO matrix M.`
+    /// - `m`: AO matrix `M` in row-major `[\mu, \nu]` order.
     /// # Returns
     /// - `CudaSlice`: The exchange contraction in AO order.
     /// # Errors
@@ -232,8 +235,9 @@ impl<T: NOCIScalar> DeviceERIs<T> {
     ) -> Result<CudaSlice<T::Device>, DriverError> {
         let n = self.nbas;
         let mut k = self.device.stream.alloc_zeros::<T::Device>(n * n)?;
-        // `K_{st} = \sum_{\mu\nu} (s\mu|\nu t) M_{\mu\nu}`: for each `s`, `M` read as a `1 x n^2`
-        // row times the integrals `(s\cdot|\cdot t)` read as an `n^2 x n` matrix.
+
+        // Each batch fixes `s` and views the remaining indices as `[(\mu, \nu), t]`.
+        // A zero stride on `M` reuses the same row vector across every batch.
         self.scratch.blas.gemm(
             (false, false),
             ((1, n, n * n), (n * n, n, n)),
