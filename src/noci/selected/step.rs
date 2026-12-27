@@ -26,16 +26,15 @@ use crate::elements::{
 };
 #[cfg(feature = "gpu")]
 use crate::gpu::Device;
-use crate::input::{SNOCIPreconditioner, SNOCIStorage, StateType};
-use crate::maths::gmres::{
-    ArnoldiRows, GMRESPrint, GMRESResult, HostKrylov, deflate, gmres_with_restart,
-};
+use crate::input::{SNOCIOptions, SNOCIPreconditioner, SNOCIStorage, StateType};
+use crate::maths::davidson::general_evp_davidson;
 #[cfg(feature = "gpu")]
 use crate::maths::gmres::{DeviceKrylov, KrylovSpace};
+use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, deflate, gmres_with_restart};
 use crate::maths::{adjoint, general_evp};
 #[cfg(feature = "gpu")]
 use crate::mpiutils::unanimous;
-use crate::mpiutils::{broadcast, broadcast_array1};
+use crate::mpiutils::{DistributedRows, broadcast, broadcast_array1};
 use crate::noci::{OneBodyFactorisation, OneBodyScratch, build_noci_hs};
 use crate::scf::fock;
 use crate::time_call;
@@ -56,6 +55,9 @@ use super::{
     build_candidate_m_diag, build_candidate_s_diag, build_preconditioner, build_snoci_couplings,
     fock_variance, projected_fock, projected_overlap, select_candidates,
 };
+
+/// Minimum selected-space dimension for a ground-state Davidson solve.
+const DAVIDSONMIN: usize = 4096;
 
 /// Hamiltonian, overlap and spin-squared blocks between the selected determinants, in
 /// selected-space order.
@@ -150,6 +152,46 @@ impl<T: NOCIScalar> SNOCIBlocks<T> {
 
         self.ss_ii = border(&self.ss_ii, &ss_pi, &ss_pp);
     }
+}
+
+/// Solve `H c = E S c` in the selected space. Following states needs the full spectrum.
+/// # Arguments:
+/// - `blocks`: Variational matrices in selection order.
+/// - `opts`: Requested roots and state-following policy.
+/// - `previous`: Last variational state before promotion.
+/// - `history`: Saved state when resuming an interrupted iteration.
+/// - `tol`: Overlap cutoff.
+/// - `world`: Ranks applying the matrices.
+/// # Returns:
+/// - Eigenvalues and metric-normalised columns covering the requested roots.
+fn snoci_evp<T: NOCIScalar + Into<Complex64>>(
+    blocks: &SNOCIBlocks<T>,
+    opts: &SNOCIOptions,
+    previous: Option<&SNOCIState<T>>,
+    history: &Restart,
+    tol: f64,
+    world: &impl Communicator,
+) -> (Array1<f64>, Array2<T>) {
+    let (h, s) = (&blocks.h_ii, &blocks.s_ii);
+    if h.nrows() >= DAVIDSONMIN && opts.roots == [0] && !opts.follow {
+        // Promotions append rows, so the previous state has zero coefficients
+        // on the new determinants. A checkpoint already spans the current space.
+        let guess = previous
+            .map(|state| {
+                let mut c = Array1::zeros(h.nrows());
+                c.slice_mut(s![..state.coeffs.len()]).assign(&state.coeffs);
+                c
+            })
+            .or_else(|| history.ground_state());
+
+        if let Some(c) = guess
+            && let Some((e, c)) = general_evp_davidson(h, s, c, tol, world)
+        {
+            return (Array1::from_vec(vec![e]), c.insert_axis(Axis(1)));
+        }
+    }
+
+    general_evp(h, s, true, tol)
 }
 
 /// Return the real spin string of a scalar used for printed and stored energies.
@@ -567,7 +609,7 @@ fn solve_pt2_state<T, R, C>(
     };
 
     // The operator and preconditioner act on full vectors. Only the basis is distributed.
-    let rows = ArnoldiRows::new(world, rhs.len(), R::LANES);
+    let rows = DistributedRows::new(world, rhs.len(), R::LANES);
 
     // All ranks must enter the same collectives, including ranks without a GPU operator.
     #[cfg(feature = "gpu")]
@@ -941,8 +983,14 @@ where
         };
 
         for it in start..opts.max_iter {
-            // Solve the current-space GEVP `H c = S c E` for every NOCI state.
-            let (evals, evecs) = general_evp(&blocks.h_ii, &blocks.s_ii, true, post.tol);
+            let (evals, evecs) = snoci_evp(
+                &blocks,
+                opts,
+                final_state.as_ref(),
+                &history,
+                post.tol,
+                world,
+            );
 
             // Check both requested and restored roots after the overlap projection.
             let mut required = opts.roots.iter().chain(history.roots.iter().flatten());
@@ -1223,7 +1271,7 @@ where
         }
 
         final_state.unwrap_or_else(|| {
-            let (evals, evecs) = general_evp(&blocks.h_ii, &blocks.s_ii, true, post.tol);
+            let (evals, evecs) = snoci_evp(&blocks, opts, None, &history, post.tol, world);
             let coeffs = evecs.column(opts.roots[0]).to_owned();
             empty_state(evals[opts.roots[0]], coeffs, blocks.h_ii, blocks.s_ii)
         })

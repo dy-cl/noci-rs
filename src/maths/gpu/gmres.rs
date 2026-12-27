@@ -12,23 +12,26 @@ use std::sync::Arc;
 
 // External crate imports.
 use cudarc::driver::{CudaSlice, CudaStream, CudaView};
+use mpi::collective::Root;
+use mpi::topology::Communicator;
 use ndarray::Array2;
 
 // Crate-root imports.
 use crate::NOCIScalar;
-use crate::gpu::{Blas, Device, download, read_lanes, upload, write_lanes};
+use crate::gpu::{Blas, Device, download, download_into, read_lanes, upload, write_lanes};
+use crate::mpiutils::{DistributedRows, from_lanes};
 
 // Parent/sibling imports.
-use super::{ArnoldiRows, CHUNK, KrylovSpace, RestartSpace, from_lanes};
+use super::{CHUNK, KrylovSpace, RestartSpace};
 
 /// GMRES vectors of scalar `R` on a GPU.
 pub(crate) struct DeviceKrylov<R: NOCIScalar> {
     /// Stream on which every operation is issued, shared with the operator GMRES applies.
     stream: Arc<CudaStream>,
     /// cuBLAS handle bound to `stream`.
-    blas: Blas,
+    pub(in crate::maths) blas: Blas,
     /// Row ownership agreed by all ranks, absent for a replicated basis.
-    rows: Option<ArnoldiRows>,
+    rows: Option<DistributedRows>,
     /// Scalar of the vectors.
     scalar: PhantomData<R>,
 }
@@ -52,7 +55,7 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
     /// - `DeviceKrylov<R>`: The vector space.
     pub(crate) fn new(
         device: &Device,
-        rows: Option<ArnoldiRows>,
+        rows: Option<DistributedRows>,
     ) -> Self {
         Self {
             stream: device.stream.clone(),
@@ -92,6 +95,33 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
         download(&self.stream, v).expect("failed to copy a vector from the GPU")
     }
 
+    /// Synchronise a replicated direction before applying disjoint matrix rows.
+    /// # Arguments:
+    /// - `self`: GPU vector space.
+    /// - `rows`: Ranks sharing the product.
+    /// - `v`: Direction on rank zero, overwritten on all other ranks.
+    /// # Returns:
+    /// - `()`: Every device holds the same vector.
+    pub(in crate::maths) fn broadcast(
+        &self,
+        rows: &DistributedRows,
+        v: &mut CudaSlice<R::Device>,
+    ) {
+        // Only rank zero sends its direction. Other ranks upload the received entries.
+        let source = rows.world.rank() == 0;
+        let mut values = vec![0.0; v.len() * R::LANES];
+        if source {
+            read_lanes::<R>(v.as_view(), &mut values);
+        }
+
+        rows.world
+            .process_at_rank(0)
+            .broadcast_into(&mut values[..]);
+        if !source {
+            write_lanes::<R>(v, &values);
+        }
+    }
+
     /// Reconstruct a full direction `q_k` or solution update `Q y` before preconditioning.
     /// # Arguments:
     /// - `self`: GPU vector space.
@@ -101,9 +131,9 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
     /// - `CudaSlice<R::Device>`: Replicated vector on this GPU.
     /// # Panics
     /// - If the device allocation or either transfer fails.
-    fn gather(
+    pub(in crate::maths) fn gather(
         &self,
-        rows: &ArnoldiRows,
+        rows: &DistributedRows,
         part: CudaView<'_, R::Device>,
     ) -> CudaSlice<R::Device> {
         // Transfer only the owned rows to the send buffer. The gathered vector is already
@@ -119,6 +149,44 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
                 v
             },
         )
+    }
+
+    /// Form `Q^\dagger w` on the device and sum the contributions of distributed rows.
+    /// # Arguments:
+    /// - `self`: GPU vector space.
+    /// - `q`: Local basis.
+    /// - `w`: Local vector to project.
+    /// - `pass`: Device coefficients, one per leading column of the basis.
+    /// - `h`: Host accumulator for a distributed basis.
+    /// # Returns:
+    /// - `()`: Overwrites `pass`. Only a distributed projection also adds the result to `h`.
+    fn project_into(
+        &self,
+        q: &DeviceBasis<R>,
+        w: &CudaSlice<R::Device>,
+        pass: &mut CudaSlice<R::Device>,
+        h: &mut [R],
+    ) {
+        // Local coefficients, `h_p = Q_p^\dagger w_p`.
+        let m = pass.len();
+        let scalars = (R::from_real(1.0), R::from_real(0.0));
+        self.blas.gemv(true, (q.n, m), scalars, &q.q, w, pass);
+
+        // Sum the coefficients before the basis update and reuse the same lanes on the host.
+        if let Some(rows) = &self.rows {
+            rows.sum_product(
+                pass,
+                m * R::LANES,
+                |v, send| read_lanes::<R>(v.as_view(), send),
+                |v, recv| {
+                    write_lanes::<R>(v, recv);
+
+                    for (hj, lanes) in h.iter_mut().zip(recv.chunks_exact(R::LANES)) {
+                        *hj += from_lanes::<R>(lanes);
+                    }
+                },
+            );
+        }
     }
 
     /// Sum partial products `y = \sum_p y_p` using the basis communicator if distributed.
@@ -187,6 +255,32 @@ impl<R: NOCIScalar> DeviceKrylov<R> {
 }
 
 impl<R: NOCIScalar> RestartSpace<R> for DeviceKrylov<R> {
+    /// Form `Q^\dagger w` and return the coefficients to the host.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis of the subspace.
+    /// - `w`: Vector to project.
+    /// - `k`: Index of the last column.
+    /// # Returns:
+    /// - The first `k + 1` projection coefficients in column order.
+    fn project(
+        &self,
+        q: &Self::Basis,
+        w: &Self::Vector,
+        k: usize,
+    ) -> Vec<R> {
+        let mut pass = self.zeros(k + 1);
+        let mut h = vec![R::from_real(0.0); k + 1];
+        self.project_into(q, w, &mut pass, &mut h);
+
+        // A replicated basis has no reduction to bring the coefficients to the host.
+        if self.rows.is_none() {
+            download_into(&pass, 0, &mut h).expect("failed to download projection coefficients");
+        }
+
+        h
+    }
+
     /// Rotate the local basis in place by `Q P` and retain the leading columns.
     /// # Arguments:
     /// - `self`: Vector space holding the basis.
@@ -580,25 +674,7 @@ impl<R: NOCIScalar> KrylovSpace<R> for DeviceKrylov<R> {
 
         for _ in 0..2 {
             // `h = Q^\dagger w`, then `w \leftarrow w - Q h`.
-            self.blas
-                .gemv(true, (n, m), (one, zero), &q.q, &*w, &mut pass);
-
-            // Sum `h = \sum_p Q_p^\dagger w_p` before the subtraction. Accumulate the
-            // Hessenberg column from the same host lanes used to update the device.
-            if let Some(rows) = &self.rows {
-                rows.sum_product(
-                    &mut pass,
-                    m * R::LANES,
-                    |v, send| read_lanes::<R>(v.as_view(), send),
-                    |v, recv| {
-                        write_lanes::<R>(v, recv);
-
-                        for (hj, lanes) in h.iter_mut().zip(recv.chunks_exact(R::LANES)) {
-                            *hj += from_lanes::<R>(lanes);
-                        }
-                    },
-                );
-            }
+            self.project_into(q, w, &mut pass, &mut h);
 
             // Without MPI both cuBLAS products run before the first host synchronisation.
             self.blas.gemv(false, (n, m), (-one, one), &q.q, &pass, w);

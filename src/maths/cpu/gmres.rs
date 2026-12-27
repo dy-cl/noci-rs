@@ -11,15 +11,16 @@ use rayon::prelude::*;
 
 // Crate-root imports.
 use crate::NOCIScalar;
+use crate::mpiutils::{DistributedRows, from_lanes, read_lanes};
 
 // Parent/sibling imports.
-use super::{ArnoldiRows, CHUNK, KrylovSpace, RestartSpace, from_lanes};
+use super::{CHUNK, KrylovSpace, RestartSpace};
 
 /// Vectors on the host, replicated by default.
 #[derive(Default)]
 pub struct HostKrylov {
     /// Row ownership agreed by all ranks, absent for a replicated basis.
-    rows: Option<ArnoldiRows>,
+    rows: Option<DistributedRows>,
 }
 
 /// Arnoldi basis of one restart cycle on the host.
@@ -36,26 +37,8 @@ impl HostKrylov {
     /// - `rows`: Local rows and communicator of a distributed solve, if any.
     /// # Returns:
     /// - `Self`: Host vector space.
-    pub(crate) fn new(rows: Option<ArnoldiRows>) -> Self {
+    pub(crate) fn new(rows: Option<DistributedRows>) -> Self {
         Self { rows }
-    }
-
-    /// Reconstruct a full direction `q_k` or solution update `Q y` before preconditioning.
-    /// # Arguments:
-    /// - `self`: Host vector space.
-    /// - `rows`: Ranks and row intervals sharing the basis.
-    /// - `part`: Local entries of the vector.
-    /// # Returns:
-    /// - `Array1<T>`: Replicated vector on this rank.
-    fn gather<T: NOCIScalar>(
-        &self,
-        rows: &ArnoldiRows,
-        part: &Array1<T>,
-    ) -> Array1<T> {
-        rows.gather(
-            |send| read_lanes(part, send),
-            |full| Array1::from_iter(full.chunks_exact(T::LANES).map(from_lanes::<T>)),
-        )
     }
 
     /// Sum partial products `y = \sum_p y_p` using the basis communicator if distributed.
@@ -89,6 +72,50 @@ impl HostKrylov {
 }
 
 impl<T: NOCIScalar> RestartSpace<T> for HostKrylov {
+    /// Form `Q^\dagger w` in a single pass over the vector.
+    /// # Arguments:
+    /// - `self`: Vector space holding the basis.
+    /// - `q`: Basis of the subspace.
+    /// - `w`: Vector to project.
+    /// - `k`: Index of the last column.
+    /// # Returns:
+    /// - The first `k + 1` projection coefficients in column order.
+    fn project(
+        &self,
+        q: &Self::Basis,
+        w: &Self::Vector,
+        k: usize,
+    ) -> Vec<T> {
+        // `h = Q^\dagger w` in one sweep over fixed chunks of `w`, each read once against the
+        // same chunk of every basis vector, `p_{cj} = (\sum_{i \in c} q_{ji} w_i^*)^*`.
+        let parts = w
+            .axis_chunks_iter(Axis(0), CHUNK)
+            .into_par_iter()
+            .enumerate()
+            .map(|(c, wc)| {
+                let start = c * CHUNK;
+                let wc = wc.mapv(|wi| wi.conj());
+                q.q[..=k]
+                    .iter()
+                    .map(|qj| qj.slice(s![start..start + wc.len()]).dot(&wc).conj())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+
+        // `h_j = \sum_c p_{cj}`, summed in chunk order whatever the thread count.
+        let mut hk = vec![T::from_real(0.0); k + 1];
+        for part in parts {
+            for (hj, pj) in hk.iter_mut().zip(part) {
+                *hj += pj;
+            }
+        }
+
+        // Each block contributes to every coefficient of the projection.
+        self.sum_product(&mut hk);
+
+        hk
+    }
+
     /// Rotate the local basis in place by `Q P` and retain the leading columns.
     /// # Arguments:
     /// - `self`: Vector space holding the basis.
@@ -399,7 +426,7 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
     {
         // The right preconditioner acts on a complete column.
         if let Some(rows) = &self.rows {
-            return precondition(&self.gather(rows, &q.q[k]));
+            return precondition(&rows.gather_array1(&q.q[k]));
         }
 
         precondition(&q.q[k])
@@ -429,32 +456,7 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
         let mut h = vec![T::from_real(0.0); k + 1];
 
         for _ in 0..2 {
-            // `h = Q^\dagger w` in one sweep over fixed chunks of `w`, each read once against the
-            // same chunk of every basis vector, `p_{cj} = (\sum_{i \in c} q_{ji} w_i^*)^*`.
-            let parts = w
-                .axis_chunks_iter(Axis(0), CHUNK)
-                .into_par_iter()
-                .enumerate()
-                .map(|(c, wc)| {
-                    let start = c * CHUNK;
-                    let wc = wc.mapv(|wi| wi.conj());
-                    q.q[..=k]
-                        .iter()
-                        .map(|qj| qj.slice(s![start..start + wc.len()]).dot(&wc).conj())
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-
-            // `h_j = \sum_c p_{cj}`, summed in chunk order whatever the thread count.
-            let mut hk = vec![T::from_real(0.0); k + 1];
-            for part in parts {
-                for (hj, pj) in hk.iter_mut().zip(part) {
-                    *hj += pj;
-                }
-            }
-
-            // Each block contributes to every coefficient of the projection.
-            self.sum_product(&mut hk);
+            let hk = self.project(q, w, k);
 
             // `w \leftarrow w - Q h` in a second sweep, each chunk of `w` updated in place by the
             // same chunk of every basis vector.
@@ -506,24 +508,9 @@ impl<T: NOCIScalar> KrylovSpace<T> for HostKrylov {
 
         // Gather the correction once, after combining all local columns.
         if let Some(rows) = &self.rows {
-            return self.gather(rows, &u);
+            return rows.gather_array1(&u);
         }
 
         u
-    }
-}
-
-/// Pack host entries into the real or interleaved complex MPI buffer.
-/// # Arguments:
-/// - `v`: Scalar entries in candidate order.
-/// - `send`: Send buffer of one or two doubles per scalar.
-/// # Returns:
-/// - `()`: Fills the send buffer.
-fn read_lanes<'a, T: NOCIScalar + 'a>(
-    v: impl IntoIterator<Item = &'a T>,
-    send: &mut [f64],
-) {
-    for (x, lanes) in v.into_iter().zip(send.chunks_exact_mut(T::LANES)) {
-        lanes.copy_from_slice(&[x.re(), x.im()][..T::LANES]);
     }
 }

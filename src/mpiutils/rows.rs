@@ -1,6 +1,5 @@
-// maths/gmres/distributed.rs
-//! MPI row ownership and communication shared by the host and device Arnoldi bases.
-//! Only the active direction and the correction need all rows at once.
+// mpiutils/rows.rs
+//! MPI row ownership and communication for distributed matrices and Krylov bases.
 
 // Standard library imports.
 use std::cell::RefCell;
@@ -10,16 +9,17 @@ use std::ops::Range;
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::datatype::PartitionMut;
 use mpi::topology::{Communicator, SimpleCommunicator};
+use ndarray::Array1;
 
-// Parent/sibling imports.
-use super::interval;
+// Crate-root imports.
+use crate::NOCIScalar;
 
-/// Consecutive rows of every basis column, with MPI counts in real doubles.
-pub(crate) struct ArnoldiRows {
+/// Consecutive rows of every column, with MPI counts in real doubles.
+pub(crate) struct DistributedRows {
     /// Communicator for this solve.
-    world: SimpleCommunicator,
+    pub(crate) world: SimpleCommunicator,
     /// Candidate indices owned by this rank.
-    pub(super) local: Range<usize>,
+    pub(crate) local: Range<usize>,
     /// Number of doubles in one complete column.
     len: usize,
     /// Number of doubles owned by each rank.
@@ -30,7 +30,7 @@ pub(crate) struct ArnoldiRows {
     scratch: RefCell<(Vec<f64>, Vec<f64>)>,
 }
 
-impl ArnoldiRows {
+impl DistributedRows {
     /// Identify the rows held here before allocating basis storage.
     /// # Arguments:
     /// - `world`: Ranks participating in the solve.
@@ -85,6 +85,22 @@ impl ArnoldiRows {
         })
     }
 
+    /// Gather disjoint segments of a real or complex host vector.
+    /// # Arguments:
+    /// - `self`: Row layout.
+    /// - `part`: Entries owned by this rank.
+    /// # Returns:
+    /// - `Array1<T>`: All entries in determinant order.
+    pub(crate) fn gather_array1<T: NOCIScalar>(
+        &self,
+        part: &Array1<T>,
+    ) -> Array1<T> {
+        self.gather(
+            |send| read_lanes(part, send),
+            |full| Array1::from_iter(full.chunks_exact(T::LANES).map(from_lanes::<T>)),
+        )
+    }
+
     /// Reconstruct a full direction or correction in candidate order.
     /// # Arguments:
     /// - `self`: Layout shared by all columns of the basis.
@@ -92,7 +108,7 @@ impl ArnoldiRows {
     /// - `write`: Read the gathered entries into the target vector.
     /// # Returns:
     /// - `V`: Replicated vector on the host or device.
-    pub(super) fn gather<V>(
+    pub(crate) fn gather<V>(
         &self,
         read: impl FnOnce(&mut [f64]),
         write: impl FnOnce(&[f64]) -> V,
@@ -123,7 +139,7 @@ impl ArnoldiRows {
     /// - `write`: Copy the global sum back and optionally accumulate its coefficients.
     /// # Returns:
     /// - `()`: Overwrites the product with its sum across ranks.
-    pub(super) fn sum_product<V: ?Sized>(
+    pub(crate) fn sum_product<V: ?Sized>(
         &self,
         v: &mut V,
         len: usize,
@@ -153,7 +169,7 @@ impl ArnoldiRows {
     /// - `local`: Norm of the local part of the orthogonalised direction.
     /// # Returns:
     /// - `f64`: Global norm for the next basis column.
-    pub(super) fn norm(
+    pub(crate) fn norm(
         &self,
         local: f64,
     ) -> f64 {
@@ -170,7 +186,7 @@ impl ArnoldiRows {
     /// - `norm`: Norm of the full residual on this rank.
     /// # Returns:
     /// - `f64`: Common norm for convergence testing and the initial basis column.
-    pub(super) fn residual_norm(
+    pub(crate) fn residual_norm(
         &self,
         norm: f64,
     ) -> f64 {
@@ -180,4 +196,46 @@ impl ArnoldiRows {
 
         largest
     }
+}
+
+/// Distribute the remainder over the first ranks, one extra row each.
+/// # Arguments:
+/// - `n`: Number of rows.
+/// - `rank`: Zero-based rank.
+/// - `size`: Number of ranks.
+/// # Returns:
+/// - `Range<usize>`: Consecutive rows owned by `rank`.
+pub(crate) fn interval(
+    n: usize,
+    rank: usize,
+    size: usize,
+) -> Range<usize> {
+    let start = rank * (n / size) + rank.min(n % size);
+    start..start + n / size + usize::from(rank < n % size)
+}
+
+/// Pack host entries into the real or interleaved complex MPI buffer.
+/// # Arguments:
+/// - `v`: Scalar entries in candidate order.
+/// - `send`: Send buffer of one or two doubles per scalar.
+/// # Returns:
+/// - `()`: Fills the send buffer.
+pub(crate) fn read_lanes<'a, T: NOCIScalar + 'a>(
+    v: impl IntoIterator<Item = &'a T>,
+    send: &mut [f64],
+) {
+    for (x, lanes) in v.into_iter().zip(send.chunks_exact_mut(T::LANES)) {
+        lanes.copy_from_slice(&[x.re(), x.im()][..T::LANES]);
+    }
+}
+
+/// Recover one real or complex entry from an MPI buffer.
+/// # Arguments:
+/// - `lanes`: Real part followed by the imaginary part for a complex scalar.
+/// # Returns:
+/// - `T`: Corresponding scalar.
+/// # Panics
+/// - If the scalar has no real component.
+pub(crate) fn from_lanes<T: NOCIScalar>(lanes: &[f64]) -> T {
+    T::from_real(lanes[0]) + T::from_imag(lanes.get(1).copied().unwrap_or(0.0))
 }

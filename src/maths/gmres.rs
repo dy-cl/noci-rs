@@ -9,7 +9,6 @@
 #[path = "cpu/gmres.rs"]
 mod cpu;
 mod deflate;
-mod distributed;
 #[cfg(feature = "gpu")]
 #[path = "gpu/gmres.rs"]
 mod gpu;
@@ -18,7 +17,6 @@ mod gpu;
 pub use cpu::{HostBasis, HostKrylov};
 
 // Restricted type re-exports.
-pub(crate) use distributed::ArnoldiRows;
 #[cfg(feature = "gpu")]
 pub(crate) use gpu::DeviceKrylov;
 
@@ -263,8 +261,23 @@ pub trait KrylovSpace<T: NOCIScalar> {
     ) -> Self::Vector;
 }
 
-/// Access one column of the local Arnoldi basis at a time without replicating the basis.
+/// Projections, rotations and checkpoint access for restarted Krylov bases.
 pub(crate) trait RestartSpace<T: NOCIScalar>: KrylovSpace<T> {
+    /// Project onto the leading columns, `h = Q^\dagger w`, without changing `w`.
+    /// # Arguments:
+    /// - `self`: Host or device vector space.
+    /// - `q`: Basis of the subspace.
+    /// - `w`: Vector in the same row layout as the basis.
+    /// - `k`: Index of the last column.
+    /// # Returns:
+    /// - `Vec<T>`: The first `k + 1` projection coefficients.
+    fn project(
+        &self,
+        q: &Self::Basis,
+        w: &Self::Vector,
+        k: usize,
+    ) -> Vec<T>;
+
     /// Rotate the basis in place, `Q_{m+1} P_{k+1}`, retaining only its first `k+1` columns.
     /// # Arguments:
     /// - `self`: Vector space holding the basis.
@@ -391,22 +404,6 @@ impl<T: NOCIScalar, S: KrylovSpace<T>> ArnoldiCycle<T, S> {
     pub(crate) fn retained(&self) -> usize {
         self.leading.nrows().saturating_sub(1)
     }
-}
-
-/// Distribute the remainder over the first ranks, one extra row each.
-/// # Arguments:
-/// - `n`: Number of rows.
-/// - `rank`: Zero-based rank.
-/// - `size`: Number of ranks.
-/// # Returns:
-/// - `Range<usize>`: Consecutive rows owned by `rank`.
-pub(crate) fn interval(
-    n: usize,
-    rank: usize,
-    size: usize,
-) -> Range<usize> {
-    let start = rank * (n / size) + rank.min(n % size);
-    start..start + n / size + usize::from(rank < n % size)
 }
 
 /// Print the GMRES iteration table header.
@@ -1087,15 +1084,4 @@ where
         iterations: total_iter,
         converged: residual_rms <= tol,
     }
-}
-
-/// Recover one real or complex entry from an MPI buffer.
-/// # Arguments:
-/// - `lanes`: Real part followed by the imaginary part for a complex scalar.
-/// # Returns:
-/// - `T`: Corresponding scalar.
-/// # Panics
-/// - If the scalar has no real component.
-fn from_lanes<T: NOCIScalar>(lanes: &[f64]) -> T {
-    T::from_real(lanes[0]) + T::from_imag(lanes.get(1).copied().unwrap_or(0.0))
 }

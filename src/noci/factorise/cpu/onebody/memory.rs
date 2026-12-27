@@ -17,16 +17,15 @@ use crate::determinant::{Bits, SpinStringData};
 use crate::elements::NOCIData;
 use crate::elements::nonorthogonalwicks::{SINGULARTOL, SpinPair};
 #[cfg(feature = "gpu")]
-use crate::gpu::Device;
+use crate::gpu::{STAGING, available_memory_device};
 use crate::hash::FastMap;
 use crate::input::SNOCIStorage;
-use crate::maths::gmres::ArnoldiRows;
-use crate::mpiutils::unanimous;
+use crate::mpiutils::{DistributedRows, unanimous};
 
 // Parent/sibling imports.
-use super::super::contracted::{ContractedPair, ContractionPoint, EPSNODES};
 #[cfg(feature = "gpu")]
-use super::super::contracted::{ContractionSize, STAGING};
+use super::super::contracted::ContractionSize;
+use super::super::contracted::{ContractedPair, ContractionPoint, EPSNODES};
 use super::super::{FactorEntry, ParentSpinSpace, SpinFactorisation, StringSlot};
 use super::generators::GeneratorPairs;
 use super::{OneBodyBlock, OneBodyContraction, TransientOneBodyBlock};
@@ -260,7 +259,7 @@ impl OneBodyMemory {
         let mut host = usable(free).saturating_sub(work);
 
         // Both backends store only their share of each Arnoldi column.
-        let rows = ArnoldiRows::local_rows(world, n, R::LANES).map_or(n, |rows| rows.len());
+        let rows = DistributedRows::local_rows(world, n, R::LANES).map_or(n, |rows| rows.len());
         let mut device =
             device.map(|bytes| usable(bytes).saturating_sub(work + column * rows as u128));
         if let Some(bytes) = device.as_mut() {
@@ -702,27 +701,6 @@ fn available_memory(node: &impl Communicator) -> u128 {
         free = free.min(limit.saturating_sub(used));
     }
     free
-}
-
-/// Share free device memory only among ranks using this GPU. Ordinals can be remapped
-/// independently by the scheduler, so compare UUIDs within the shared-memory domain.
-/// # Arguments:
-/// - `node`: Ranks on this node, including those without a CUDA context.
-/// # Returns:
-/// - Free bytes per rank and the multiprocessor count of the selected GPU.
-#[cfg(feature = "gpu")]
-fn available_memory_device(node: &impl Communicator) -> Option<(u128, usize)> {
-    let info = Device::new().ok().and_then(|device| {
-        let context = device.stream.context();
-        let uuid = context.uuid().ok()?.bytes.map(|b| b as u8);
-        Some((uuid, context.mem_get_info().ok()?.0, device.sms))
-    });
-    let (id, _, _) = info.unwrap_or_default();
-    let mut ids = vec![0u8; id.len() * node.size() as usize];
-    node.all_gather_into(&id[..], &mut ids[..]);
-    let sharers = ids.chunks_exact(id.len()).filter(|&gpu| gpu == id).count();
-    let (_, bytes, sms) = info?;
-    Some(((bytes / sharers) as u128, sms))
 }
 
 /// Count the determinant entries, spin slots, single rows and empty-array sentinels.

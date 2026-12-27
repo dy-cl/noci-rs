@@ -1,5 +1,13 @@
 // mpiutils.rs
 
+mod rows;
+
+// Restricted type re-exports.
+pub(crate) use rows::DistributedRows;
+
+// Restricted function re-exports.
+pub(crate) use rows::{from_lanes, interval, read_lanes};
+
 // Standard library imports.
 use std::{ffi::c_void, ptr};
 

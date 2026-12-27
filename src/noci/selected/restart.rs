@@ -21,8 +21,8 @@ use num_complex::Complex64;
 use crate::NOCIScalar;
 use crate::determinant::{NOCIIndex, NOCISpace};
 use crate::input::Input;
-use crate::maths::gmres::{GMRESStage, RestartSpace, interval};
-use crate::mpiutils::broadcast;
+use crate::maths::gmres::{GMRESStage, RestartSpace};
+use crate::mpiutils::{broadcast, interval};
 use crate::qmc::{basis_hash, restart, stop_requested};
 
 // Parent/sibling imports.
@@ -80,6 +80,18 @@ pub(super) struct Iteration<'a, T: NOCIScalar> {
 }
 
 impl Restart {
+    /// Initial vector for the interrupted ground-state solve.
+    /// # Arguments:
+    /// - `self`: State saved by the interrupted iteration.
+    /// # Returns:
+    /// - The saved state in the current determinant order, if present.
+    pub(super) fn ground_state<T: NOCIScalar>(&self) -> Option<Array1<T>> {
+        if self.roots.as_deref() != Some(&[0]) {
+            return None;
+        }
+        self.coeffs.first().map(|c| c.mapv(T::from_complex))
+    }
+
     /// Replay the promotions, validate the regenerated pool, then read every saved rank group.
     /// # Arguments:
     /// - `input`: Current calculation options.
