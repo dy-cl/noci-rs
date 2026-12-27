@@ -122,7 +122,7 @@ even this way; a smaller `MAXEXCIT`, such as `MAXEXCIT=2`, shrinks them at some 
 :::
 
 For production SNOCI calculations that regenerate spin factors, keep full
-compiler optimisation for `src/noci/factorise/onebody/device.cu`. Applying
+compiler optimisation for `src/noci/factorise/gpu/onebody.cu`. Applying
 `--Ofast-compile=mid` to this file can substantially slow down each GMRES
 application. The default build uses full optimisation.
 

@@ -8,7 +8,8 @@ use rayon::prelude::*;
 use crate::NOCIScalar;
 
 // Parent/sibling imports.
-use super::build::{DiffSpinBuild, SAMESPINJBRANCHES, SameSpinBuild};
+use super::cpu::build::{DiffSpinBuild, SameSpinBuild};
+use super::pairing::SAMESPINJBRANCHES;
 use super::types::{DiffSpinOffset, PairBranches, PairOffset, PairZeroCounts, SameSpinOffset};
 
 /// Assign offsets into the contiguous tensor slab for every ordered reference pair (x,w).
@@ -282,11 +283,11 @@ pub fn write_same_spin<T: NOCIScalar>(
             write2t(slab, o.fh[mi][mj], &w.fh[mi][mj]);
         }
     }
-    for mi in 0..2 {
-        for mj in 0..2 {
-            write2t(slab, o.ff[mi][mj], &w.ff[mi][mj]);
-        }
-    }
+
+    // The initial slab precedes any root-specific Fock update.
+    let at = o.ff[0][0];
+    slab[at..at + 4 * w.nmo * w.nmo].fill(T::zero());
+
     for mi in 0..2 {
         for mj in 0..2 {
             for mk in 0..2 {
