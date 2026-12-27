@@ -10,11 +10,11 @@ Organise methods by family first and approach second, above three shared layers:
    `DeterminantData`; `NOCISpinStringIndex`, `SpinStringState` and `SpinStringData`. A connection
    (`ConnectionState`) yields the `DeterminantData` of its child measured from its source.
 2. `elements/`: every matrix element and reduced density matrix between determinants.
-   `operator.rs` defines each operator by its evaluation in every engine, and `pairs.rs`
+   `operator.rs` defines each operator by its evaluation in every engine, and `cpu/pairs.rs`
    dispatches each `DetPair` to one engine: `orthogonal/`, `naive/` (generalised Slater-Condon)
    or `nonorthogonalwicks/`. Both SIMD engines have one evaluator file per operator family in
-   their `eval/` folder: the orthogonal families implement `OrthogonalElement` and the Wick
-   families implement `SpinFactor`, each supplying only its scalar and packed fixed-rank
+   `eval/cpu/`. The orthogonal families implement `OrthogonalElement` and the Wick families
+   implement `SpinFactor`, each supplying only its scalar and packed fixed-rank
    evaluators. A Wick fixed-rank formula is written once over `V: Simd<N>`: a single element
    evaluates it with one lane (`T::Packed1`), so no family keeps a separate scalar copy. Every packed evaluator, orthogonal connections, same-spin factor rows, two-spin
    Wick pairs and RDMs, implements `LaneBatch` in `elements/batch.rs`, which owns the width
@@ -41,6 +41,19 @@ A method subfolder may depend only on its own family's shared layer and on modul
 such as `elements`, `determinant`, `qmc`, `maths` and `scf`. It never depends on a sibling method
 subfolder. `nocc/` may use the `noci/` shared layer but never `noci/`'s method subfolders. `qmc/`
 never depends on a method family.
+
+## CPU and GPU implementations
+
+Within each family, put host implementations in `cpu/` and their CUDA counterparts in `gpu/`.
+Use matching file stems, for example `cpu/build.rs`, `gpu/build.rs` and `gpu/build.cu`.
+Keep shared types, layout, storage and numerical conventions at the family root. In an evaluator,
+keep the operator split in both directories, for example `eval/cpu/onebody.rs` and
+`eval/gpu/onebody.cuh`. The crate-wide `src/gpu/` module owns common CUDA infrastructure.
+
+Use the same mathematical operations, branch ordering and names on both backends. Document
+any changed matrix orientation or conjugation at the point of use. Keep CUDA-specific kernels
+for work such as tiled storage and reductions, and explain why the operation is separate.
+Document each field and every CUDA parameter, including dimensions and index order.
 
 ## Rust Module Headers
 

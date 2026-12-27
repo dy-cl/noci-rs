@@ -17,10 +17,11 @@ use crate::NOCIScalar;
 use crate::mpiutils::Sharedffi;
 
 // Parent/sibling imports.
-use super::types::{PairBranches, PairMeta, PairOffset};
+use super::cpu::view::WicksView;
 #[cfg(feature = "gpu")]
-use super::view::DeviceWicks;
-use super::view::WicksView;
+use super::gpu::view::DeviceWicks;
+use super::shared::FockCache;
+use super::types::{PairBranches, PairMeta, PairOffset};
 
 /// Current Wick disk-cache metadata and slab-layout version.
 pub(crate) const WICKSDISKCACHEVERSION: u32 = 4;
@@ -41,7 +42,9 @@ pub struct WicksShared<T: NOCIScalar> {
     /// Backing allocation for the contiguous Wick tensor slab.
     backing: WicksBacking<T>,
     /// View over the tensor slab and per-reference-pair metadata.
-    view: WicksView<T>,
+    pub(super) view: WicksView<T>,
+    /// Root-independent factors retained for subsequent generalised Fock updates.
+    pub(super) factors: FockCache<T>,
 }
 
 impl<T: NOCIScalar> WicksShared<T> {
@@ -105,13 +108,17 @@ impl<T: NOCIScalar> WicksShared<T> {
                 match unique.update_wicks_fock(&self.view, true) {
                     Ok(()) => self.view.device = Some(device),
                     Err(e) => {
-                        device.restore_host(self.view.meta[0].aa.nmo, self.columns_mut());
+                        if device.has_unmirrored_tensors() {
+                            device.restore_host(self.view.meta[0].aa.nmo, self.backing_mut());
+                        }
                         println!("  GPU unavailable for the Wick update ({e}). Using the host.");
                     }
                 }
                 return;
             }
-            device.restore_host(self.view.meta[0].aa.nmo, self.columns_mut());
+            if device.has_unmirrored_tensors() {
+                device.restore_host(self.view.meta[0].aa.nmo, self.backing_mut());
+            }
         }
         self.attach_device(None, true);
     }
@@ -125,27 +132,27 @@ impl<T: NOCIScalar> WicksShared<T> {
         &mut self.view
     }
 
-    /// Return a mutable slice over the full contiguous tensor slab. This is used when initially
-    /// writing intermediates or when overwriting generalised-Fock intermediates in place.
+    /// Return the full tensor slab for initialisation before the view is published.
     /// # Arguments:
     /// - `self`: Writable Wick storage and associated view.
     /// # Returns
     /// - `&mut [T]`: Mutable slice over the full tensor slab.
     pub fn slab_mut(&mut self) -> &mut [T] {
         #[cfg(feature = "gpu")]
-        if let Some(device) = self.view.device.take() {
-            device.restore_host(self.view.meta[0].aa.nmo, self.columns_mut());
+        if let Some(device) = self.view.device.take()
+            && device.has_unmirrored_tensors()
+        {
+            device.restore_host(self.view.meta[0].aa.nmo, self.backing_mut());
         }
-        self.columns_mut()
+        self.backing_mut()
     }
 
-    /// Borrow the backing slab for writes to host columns only, preserving
-    /// device-resident two-column tensors for the following Fock update.
+    /// Borrow the backing slab during initialisation or single-rank tensor recovery.
     /// # Arguments:
     /// - `self`: Writable Wick storage.
     /// # Returns
     /// - `&mut [T]`: Slab addressed by the existing column offsets.
-    pub(super) fn columns_mut(&mut self) -> &mut [T] {
+    fn backing_mut(&mut self) -> &mut [T] {
         let ptr = self.base_mut_ptr();
         let len = self.view.slab_len;
         unsafe { std::slice::from_raw_parts_mut(ptr, len) }
@@ -191,6 +198,7 @@ impl<T: NOCIScalar> WicksShared<T> {
         Self {
             backing: WicksBacking::Shared(rma),
             view,
+            factors: FockCache::default(),
         }
     }
 
@@ -207,6 +215,7 @@ impl<T: NOCIScalar> WicksShared<T> {
         Self {
             backing: WicksBacking::MmapCow(mmap),
             view,
+            factors: FockCache::default(),
         }
     }
 }
@@ -274,6 +283,7 @@ pub(crate) fn create_wicks_mmap<T: NOCIScalar>(
 
     let meta = vec![PairMeta::<T>::default(); off.len()];
     let view = WicksView {
+        fock: Default::default(),
         #[cfg(feature = "gpu")]
         device: None,
         slab: NonNull::new(ptr).unwrap(),
@@ -319,6 +329,7 @@ pub(crate) fn load_wicks_mmap<T: NOCIScalar>(
     let ptr = mmap.as_mut_ptr() as *mut T;
 
     let view = WicksView {
+        fock: Default::default(),
         #[cfg(feature = "gpu")]
         device: None,
         slab: NonNull::new(ptr).unwrap(),

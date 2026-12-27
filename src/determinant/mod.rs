@@ -11,7 +11,9 @@ pub(crate) mod auxiliary;
 pub(crate) mod bits;
 pub(crate) mod connection;
 pub(crate) mod parent;
+#[path = "cpu/space.rs"]
 pub(crate) mod space;
+#[path = "cpu/state.rs"]
 pub(crate) mod state;
 
 // Public type re-exports.
