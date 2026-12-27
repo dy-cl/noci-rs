@@ -23,6 +23,7 @@ use crate::NOCIScalar;
 use crate::determinant::{NOCIIndex, NOCISpace};
 use crate::elements::{FockData, NOCIData};
 use crate::hash::FastMap;
+use crate::mpiutils::unanimous;
 
 // Parent/sibling imports.
 use super::super::contracted::{CONTRACTRANK, ContractedPair, ContractionCache, contractible};
@@ -440,7 +441,7 @@ impl<T: NOCIScalar> GeneratorContractions<T> {
                 rows[t].truncate(n);
             }
             let changed = rows.iter().map(Vec::len).sum::<usize>() < local;
-            if super::memory::unanimous(world, !changed) {
+            if unanimous(world, !changed) {
                 return None;
             }
         }

@@ -20,6 +20,8 @@ use crate::elements::nonorthogonalwicks::{SINGULARTOL, SpinPair};
 use crate::gpu::Device;
 use crate::hash::FastMap;
 use crate::input::SNOCIStorage;
+use crate::maths::gmres::ArnoldiRows;
+use crate::mpiutils::unanimous;
 
 // Parent/sibling imports.
 use super::super::contracted::{ContractedPair, ContractionPoint, EPSNODES};
@@ -256,12 +258,9 @@ impl OneBodyMemory {
         let work = 24 * size_of::<R>() as u128 * n as u128;
         let usable = |bytes: u128| bytes * (100 - RESERVEPERCENT) / 100;
         let mut host = usable(free).saturating_sub(work);
-        #[cfg(feature = "gpu")]
-        let rows =
-            crate::maths::gmres::ArnoldiRows::local_rows(world, device.is_some(), n, R::LANES)
-                .map_or(n, |rows| rows.len());
-        #[cfg(not(feature = "gpu"))]
-        let rows = n;
+
+        // Both backends store only their share of each Arnoldi column.
+        let rows = ArnoldiRows::local_rows(world, n, R::LANES).map_or(n, |rows| rows.len());
         let mut device =
             device.map(|bytes| usable(bytes).saturating_sub(work + column * rows as u128));
         if let Some(bytes) = device.as_mut() {
@@ -322,7 +321,7 @@ impl OneBodyMemory {
             }
             host = host.saturating_sub(staging);
         } else {
-            host = host.saturating_sub(column * n as u128);
+            host = host.saturating_sub(column * rows as u128);
         }
 
         Self {
@@ -644,21 +643,6 @@ impl OneBodyMemory {
             (local == mode).then(|| (workers(world.rank() as usize), workers(ranks.len())));
         Some((storage, partition))
     }
-}
-
-/// Require the same decision on all ranks, including ranks with no local pairs.
-/// # Arguments:
-/// - `world`: Ranks sharing the product.
-/// - `local`: Whether this rank can use the proposed representation.
-/// # Returns:
-/// - `bool`: Whether every rank can use it.
-pub(super) fn unanimous(
-    world: &impl Communicator,
-    local: bool,
-) -> bool {
-    let mut all = 0;
-    world.all_reduce_into(&i32::from(local), &mut all, SystemOperation::min());
-    all != 0
 }
 
 /// Read a Linux memory counter in KiB and return bytes.

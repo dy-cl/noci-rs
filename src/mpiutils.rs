@@ -256,3 +256,18 @@ where
 
     Array1::from_vec(out)
 }
+
+/// Require the same decision on all ranks, including ranks with no local pairs.
+/// # Arguments:
+/// - `world`: Ranks sharing the product.
+/// - `local`: Whether this rank can use the proposed representation.
+/// # Returns:
+/// - `bool`: Whether every rank can use it.
+pub(crate) fn unanimous(
+    world: &impl Communicator,
+    local: bool,
+) -> bool {
+    let mut all = 0;
+    world.all_reduce_into(&i32::from(local), &mut all, SystemOperation::min());
+    all != 0
+}

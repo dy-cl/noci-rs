@@ -32,13 +32,14 @@ macro_rules! fatbins {
 pub(crate) use fatbins;
 
 // Standard library imports.
+use std::any::TypeId;
 use std::sync::{Arc, OnceLock};
 
 // External crate imports.
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
-    CudaContext, CudaModule, CudaSlice, CudaStream, DeviceRepr, DriverError, LaunchConfig,
-    ValidAsZeroBits,
+    CudaContext, CudaModule, CudaSlice, CudaStream, CudaView, DeviceRepr, DeviceSlice, DriverError,
+    LaunchConfig, ValidAsZeroBits,
 };
 use cudarc::nvrtc::Ptx;
 use mpi::topology::Communicator;
@@ -268,4 +269,66 @@ pub(crate) fn download_into<S: NOCIScalar>(
     }
 
     Ok(())
+}
+
+/// Read a GPU vector into a host buffer of real values or interleaved real and imaginary parts.
+/// # Arguments:
+/// - `v`: Device vector or column of a matrix.
+/// - `values`: Host buffer with `S::LANES` doubles per entry of `v`.
+/// # Returns:
+/// - `()`: Overwrites `values` in device order.
+/// # Panics
+/// - If the lengths or layouts disagree or the transfer fails.
+pub(crate) fn read_lanes<S: NOCIScalar>(
+    v: CudaView<'_, S::Device>,
+    values: &mut [f64],
+) {
+    // SAFETY: the checked layout holds one or two aligned doubles per scalar without padding.
+    let view = device_lanes::<S>(v.len())
+        .filter(|&len| len == values.len())
+        .and_then(|len| unsafe { v.transmute::<f64>(len) })
+        .expect("invalid GPU layout");
+
+    view.stream()
+        .memcpy_dtoh(&view, values)
+        .expect("failed to download GPU vector");
+}
+
+/// Write a host buffer of real values or interleaved real and imaginary parts to a GPU vector.
+/// # Arguments:
+/// - `v`: Device vector to overwrite.
+/// - `values`: Host buffer with `S::LANES` doubles per entry of `v`.
+/// # Returns:
+/// - `()`: Overwrites `v` in device order.
+/// # Panics
+/// - If the lengths or layouts disagree or the transfer fails.
+pub(crate) fn write_lanes<S: NOCIScalar>(
+    v: &mut CudaSlice<S::Device>,
+    values: &[f64],
+) {
+    // SAFETY: each scalar of the checked layout is overwritten in full, including both
+    // components of every complex value.
+    let stream = v.stream().clone();
+    let mut view = device_lanes::<S>(v.len())
+        .filter(|&len| len == values.len())
+        .and_then(|len| unsafe { v.transmute_mut::<f64>(len) })
+        .expect("invalid GPU layout");
+
+    stream
+        .memcpy_htod(values, &mut view)
+        .expect("failed to upload GPU vector");
+}
+
+/// Count the real lanes in a device vector before viewing its memory as doubles.
+/// # Arguments:
+/// - `n`: Number of device scalars.
+/// # Returns:
+/// - `Option<usize>`: Length in doubles, or `None` for an unsupported layout or overflow.
+fn device_lanes<S: NOCIScalar>(n: usize) -> Option<usize> {
+    let layout = TypeId::of::<S::Device>();
+    match S::LANES {
+        1 if layout == TypeId::of::<f64>() => Some(n),
+        2 if layout == TypeId::of::<DeviceComplex>() => n.checked_mul(2),
+        _ => None,
+    }
 }
