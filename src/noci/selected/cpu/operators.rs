@@ -678,7 +678,7 @@ pub(in crate::noci::selected) fn apply_factorised_shifted_omega_m<T, R>(
     op: &PT2ProjectedOperator<'_, '_, '_, T>,
     p: &PT2Projection<R>,
     one_body: &OneBodyFactorisation<T>,
-    scratch: &mut OneBodyScratch<R>,
+    scratch: &mut OneBodyScratch<T, R>,
     x: &Array1<R>,
     imag_shift: f64,
 ) -> Array1<R>
@@ -720,7 +720,7 @@ pub(in crate::noci::selected) fn apply_factorised_shifted_omega_m_mpi<T, R>(
     op: &PT2ProjectedOperator<'_, '_, '_, T>,
     p: &PT2Projection<R>,
     one_body: &OneBodyFactorisation<T>,
-    scratch: &mut OneBodyScratch<R>,
+    scratch: &mut OneBodyScratch<T, R>,
     x: &Array1<R>,
     mpi: (&HostKrylov, &impl Communicator),
     imag_shift: f64,
@@ -845,7 +845,7 @@ pub(in crate::noci::selected) fn apply_factorised_omega_s<T, R>(
     op: &PT2ProjectedOperator<'_, '_, '_, T>,
     p: &PT2Projection<R>,
     one_body: &OneBodyFactorisation<T>,
-    scratch: &mut OneBodyScratch<R>,
+    scratch: &mut OneBodyScratch<T, R>,
     x: &Array1<R>,
     world: &impl Communicator,
 ) -> Array1<R>

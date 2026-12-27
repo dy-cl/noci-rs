@@ -263,7 +263,6 @@ where
 /// - `local`: Whether this rank can use the proposed representation.
 /// # Returns:
 /// - `bool`: Whether every rank can use it.
-#[cfg(feature = "gpu")]
 pub(crate) fn unanimous(
     world: &impl Communicator,
     local: bool,

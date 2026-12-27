@@ -64,7 +64,7 @@ pub(in crate::noci::selected) fn apply_factorised_shifted_omega_m_device<T, R>(
     p: &DevicePT2Projection<R>,
     one_body: &DeviceOneBodyFactorisation<T>,
     wicks: Option<&DeviceWicks<T>>,
-    scratch: &mut DeviceOneBodyScratch<R>,
+    scratch: &mut DeviceOneBodyScratch<T, R>,
     x: &CudaSlice<R::Device>,
     imag_shift: f64,
 ) -> CudaSlice<R::Device>
@@ -80,7 +80,7 @@ where
     // `(F + \lambda S) x` with `\lambda = -E_0 + i \epsilon`.
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
     let mut y = one_body
-        .apply_one_body(wicks, x, lambda, scratch, (0, 1))
+        .apply_one_body_device(wicks, x, lambda, scratch, (0, 1))
         .expect("GPU one-body product failed");
 
     // Projection terms with the contractions taken before the product.
@@ -112,7 +112,7 @@ pub(in crate::noci::selected) fn apply_factorised_shifted_omega_m_mpi_device<T, 
     p: &DevicePT2Projection<R>,
     one_body: &DeviceOneBodyFactorisation<T>,
     wicks: Option<&DeviceWicks<T>>,
-    scratch: &mut DeviceOneBodyScratch<R>,
+    scratch: &mut DeviceOneBodyScratch<T, R>,
     x: &CudaSlice<R::Device>,
     world: &impl Communicator,
     imag_shift: f64,
@@ -130,7 +130,7 @@ where
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
     let partition = (world.rank() as usize, world.size() as usize);
     let mut y = one_body
-        .apply_one_body(wicks, x, lambda, scratch, partition)
+        .apply_one_body_device(wicks, x, lambda, scratch, partition)
         .expect("GPU one-body product failed");
 
     // `y = \sum_{\text{ranks}} y_{\text{rank}}`, reduced on the host and copied back.
