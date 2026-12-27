@@ -53,7 +53,7 @@ snoci = {
 | `gmres.res_tol` | number | `1e-8` | GMRES residual RMS tolerance. |
 
 Each `Apply / s` entry covers the right preconditioner and the operator product
-for that GMRES step. On multiple GPUs this includes gathering the basis vector.
+for that GMRES step. With a distributed basis this includes gathering the basis vector.
 `Elapsed / s` also includes orthogonalisation, cycle updates and true residual checks.
 
 Disk files for `full_m` and `factor_tables` are written to [`wicks.cachedir`](wicks.md). SNOCI

@@ -32,6 +32,8 @@ use crate::maths::davidson::general_evp_davidson;
 use crate::maths::gmres::{DeviceKrylov, KrylovSpace};
 use crate::maths::gmres::{GMRESPrint, GMRESResult, HostKrylov, deflate, gmres_with_restart};
 use crate::maths::{adjoint, general_evp};
+#[cfg(feature = "gpu")]
+use crate::mpiutils::unanimous;
 use crate::mpiutils::{DistributedRows, broadcast, broadcast_array1};
 use crate::noci::{OneBodyFactorisation, OneBodyScratch, build_noci_hs};
 use crate::scf::fock;
@@ -614,20 +616,29 @@ fn solve_pt2_state<T, R, C>(
         overlap.get_or_insert_with(|| projected_overlap(&op, &krylov_projection, world))(x)
     };
 
-    // Only the basis is distributed. The operator and preconditioner see replicated vectors.
+    // The operator and preconditioner act on full vectors. Only the basis is distributed.
+    let rows = DistributedRows::new(world, rhs.len(), R::LANES);
+
+    // All ranks must enter the same collectives, including ranks without a GPU operator.
     #[cfg(feature = "gpu")]
-    let device = {
+    let (device, rows) = {
         let gpu = one_body
             .as_ref()
             .and_then(|one_body| one_body.device.as_ref());
-        let rows = DistributedRows::new(world, gpu.is_some(), rhs.len(), R::LANES);
-        gpu.map(|one_body| {
+
+        // Keep the basis and projection on the device only if every rank can do so.
+        if let (true, Some(one_body)) = (unanimous(world, gpu.is_some()), gpu) {
             let space = DeviceKrylov::<R>::new(&one_body.device, rows);
             let projection = DevicePT2Projection::new(&space, &krylov_projection);
 
-            (space, projection, one_body)
-        })
+            (Some((space, projection, one_body)), None)
+        } else {
+            (None, rows)
+        }
     };
+
+    // Mixed runs share the host basis and can still offload individual one-body products.
+    let host = HostKrylov::new(rows);
 
     // Evaluate NOCI-PT2 energies, scores and diagnostics for each imaginary shift.
     for &imag_shift in &shifts {
@@ -658,7 +669,7 @@ fn solve_pt2_state<T, R, C>(
             GMRESPrint::Silent
         };
 
-        // The GPU solves the amplitude equation whenever it holds the operator.
+        // Solve the amplitude equation on the GPUs when every rank holds its operator there.
         #[cfg(feature = "gpu")]
         let solved = device.as_ref().map(|(space, projection, one_body)| {
             // The right-hand side, the initial guess and the preconditioner on the GPU.
@@ -750,7 +761,7 @@ fn solve_pt2_state<T, R, C>(
                                 one_body,
                                 scratch,
                                 x,
-                                world,
+                                (&host, world),
                                 imag_shift,
                             )
                         } else {
@@ -772,7 +783,7 @@ fn solve_pt2_state<T, R, C>(
                 // GMRES on host vectors, with the chosen preconditioner or none.
                 time_call!(crate::timers::selected::add_gmres, {
                     gmres_with_restart(
-                        &HostKrylov,
+                        &host,
                         &mut apply,
                         |x| match &prec {
                             Some(prec) => prec.apply(x),
@@ -784,9 +795,9 @@ fn solve_pt2_state<T, R, C>(
                         g.res_tol,
                         print,
                         start,
-                        |cycle, r| deflate(&HostKrylov, cycle, r, world),
+                        |cycle, r| deflate(&host, cycle, r, world),
                         |n, k, rms, x, stage| {
-                            iteration.checkpoint(world, &HostKrylov, (n, k, rms), stage, || {
+                            iteration.checkpoint(world, &host, (n, k, rms), stage, || {
                                 x.as_slice().unwrap()
                             })
                         },
@@ -811,7 +822,7 @@ fn solve_pt2_state<T, R, C>(
                     one_body,
                     scratch,
                     &a.x,
-                    world,
+                    (&host, world),
                     imag_shift,
                 )
             } else {
@@ -1001,7 +1012,7 @@ where
             }
 
             // Use the same candidate partition for every root, on the host or the GPU.
-            let rows = DistributedRows::new(world, true, pool.candidates.len(), T::LANES);
+            let rows = DistributedRows::new(world, pool.candidates.len(), T::LANES);
 
             // Correct the listed roots, or give each state corrected before the remaining
             // eigenvector of largest overlap `|c^{\text{prev}\dagger} S c_j|`.
