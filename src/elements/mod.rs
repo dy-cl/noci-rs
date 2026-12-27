@@ -23,6 +23,7 @@ mod cache;
 mod naive;
 mod operator;
 mod orthogonal;
+#[path = "cpu/pairs.rs"]
 mod pairs;
 mod rdm;
 mod types;

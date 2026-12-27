@@ -71,13 +71,20 @@ struct SNOCIBlocks<T: NOCIScalar> {
 /// Selected and candidate spaces shared by every root of one iteration. The operator
 /// acts on dense candidate indices, while coupling rows use indices in the full space.
 struct SNOCISpaces<'a, T: NOCIScalar> {
+    /// Full determinant space used for Hamiltonian couplings.
     space: &'a NOCISpace<T>,
+    /// Current variational determinants in the full space.
     selected: &'a [NOCIIndex],
+    /// External determinants in the full space.
     candidates: &'a [NOCIIndex],
+    /// Candidate subset used by the projected operator.
     basis: NOCISpace<T>,
+    /// Dense indices into the candidate subset.
     indices: Vec<NOCIIndex>,
+    /// Parent integrals shared by the orthogonal GPU evaluations.
     #[cfg(feature = "gpu")]
     device_mocache: Option<&'a DeviceOrthogonal<T>>,
+    /// Resident selected and candidate determinant spaces.
     #[cfg(feature = "gpu")]
     device: Option<(DeviceNOCISpace, DeviceNOCISpace)>,
 }
