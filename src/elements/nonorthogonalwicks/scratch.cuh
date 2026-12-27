@@ -34,22 +34,34 @@ struct WickScratch {
 /// @param thread Index of this thread in the grid.
 /// @param nthread Number of threads in the grid.
 /// @param lmax Largest contraction order of either spin.
-/// @return The scratch.
+/// @param spin Single spin for a factor row using `6 L^2` entries, or -1 for both spins.
+/// @return The scratch views for this thread, empty when fixed ranks use local arrays.
 __device__ WickScratch wick_scratch(
-    T *scratch, unsigned long long thread, unsigned long long nthread, int lmax
+    T *scratch, unsigned long long thread, unsigned long long nthread, int lmax, int spin = -1
 ) {
+    WickScratch w{};
+    if (lmax == 0) return w;
+
     // This thread's view of the matrix part, `L^2` entries per matrix.
     unsigned long long area = (unsigned long long)lmax * lmax;
     Interleaved<T> slice = {scratch + thread, nthread};
-    WickScratch w;
 
-    // Four matrices of each spin, then the minor and the `2 L^2` LU work area.
-    for (int s = 0; s < 2; ++s) {
-        w.d0[s] = slice + (4 * s + 0) * area;
-        w.d1[s] = slice + (4 * s + 1) * area;
-        w.mixed[s] = slice + (4 * s + 2) * area;
-        w.cof[s] = slice + (4 * s + 3) * area;
+    // A factor row supplies its own orbital labels and uses one WickScratch.
+    // Two-spin elements also need the opposite spin and a minor matrix.
+    const int count = spin < 0 ? 2 : 1;
+    for (int k = 0; k < count; ++k) {
+        const int s = spin < 0 ? k : spin;
+        w.d0[s] = slice + (4 * k + 0) * area;
+        w.d1[s] = slice + (4 * k + 1) * area;
+        w.mixed[s] = slice + (4 * k + 2) * area;
+        w.cof[s] = slice + (4 * k + 3) * area;
     }
+
+    if (spin >= 0) {
+        w.work = slice + 4 * area;
+        return w;
+    }
+
     w.minor = slice + 8 * area;
     w.work = slice + 9 * area;
 

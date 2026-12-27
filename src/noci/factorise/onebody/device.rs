@@ -85,8 +85,11 @@ struct DeviceFactorisedOneBodyBlock<T: NOCIScalar> {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct FactorString {
+    /// First (hole, particle) pair in the shared orbital array.
     offset: u64,
+    /// Number of substitutions relative to the parent.
     rank: u64,
+    /// Fermionic phase of the canonical excitation order.
     phase: f64,
 }
 
@@ -95,6 +98,7 @@ unsafe impl DeviceRepr for FactorString {}
 
 /// Excitation descriptors shared by all transient pairs using one spin of one parent.
 struct DeviceFactorStrings {
+    /// String descriptors in canonical parent order.
     states: CudaSlice<FactorString>,
     /// Ascending (hole, particle) labels of every string, starting at its offset.
     orbitals: CudaSlice<[u8; 2]>,
@@ -104,8 +108,11 @@ struct DeviceFactorStrings {
 
 /// Strings for one spin contraction and the order needed by its runtime-rank evaluator.
 struct DeviceTransientSpin {
+    /// Spin strings labelling the factor rows.
     targets: Arc<DeviceFactorStrings>,
+    /// Spin strings labelling the factor columns.
     sources: Arc<DeviceFactorStrings>,
+    /// Largest runtime contraction order, zero for fixed ranks.
     scratch_order: u64,
 }
 
@@ -173,8 +180,9 @@ pub(crate) struct DeviceOneBodyScratch<R: NOCIScalar> {
 
 /// Workspace shared by all row batches and both spin contractions of one application.
 struct DeviceTransientRows<T: NOCIScalar> {
-    /// Fock and overlap factors for the current batch, in local row order.
+    /// Fock factors for the current batch in local row order.
     f: CudaSlice<T::Device>,
+    /// Overlap factors in the same row order as the Fock factors.
     s: CudaSlice<T::Device>,
     /// Wick scratch of every thread of the factor-row grid.
     wick: CudaSlice<T::Device>,

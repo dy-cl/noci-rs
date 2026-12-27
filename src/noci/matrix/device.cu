@@ -156,6 +156,26 @@ __device__ __forceinline__ void fock_rows(
 }
 
 /// @brief Contract generalised-Fock rows, `y_l = \sum_r (F_{lr} - shift S_{lr}) c_r`.
+/// @param pairs Locations of the ordered reference-pair combinations.
+/// @param combinations Wick metadata of each near-zero corner.
+/// @param nref Number of reference determinants.
+/// @param slab Resident Wick matrices and tensors.
+/// @param parents Orthogonal integral offsets by parent.
+/// @param integrals Packed one- and two-body parent integrals.
+/// @param scratch Interleaved Wick workspace for the grid.
+/// @param lmax Maximum contraction order of either spin.
+/// @param left Bra determinants in output row order.
+/// @param nleft Number of bra determinants.
+/// @param right Ket determinants in coefficient order.
+/// @param c Ket coefficients being contracted.
+/// @param nright Number of ket determinants.
+/// @param strings Distinct ket spin strings with alpha strings first.
+/// @param nalpha Number of distinct alpha strings.
+/// @param nstring Total number of distinct spin strings.
+/// @param slots Alpha and beta string indices for each ket.
+/// @param factors Per-block storage for the spin factor rows.
+/// @param shift Coefficient subtracted from the Fock operator in units of the overlap.
+/// @param y Shifted Fock product in bra order.
 extern "C" __global__ void contract_fock_rows(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
@@ -185,6 +205,25 @@ extern "C" __global__ void contract_fock_rows(
 /// @brief Build a band of the row-major packed upper triangle of `F - shift S`.
 /// The candidates stay in caller order. The destination begins at the diagonal of row `first`,
 /// and the band ends before row `end`. Each thread writes its own elements, including zeros.
+/// @param pairs Locations of the ordered reference-pair combinations.
+/// @param combinations Wick metadata of each near-zero corner.
+/// @param nref Number of reference determinants.
+/// @param slab Resident Wick matrices and tensors.
+/// @param parents Orthogonal integral offsets by parent.
+/// @param integrals Packed one- and two-body parent integrals.
+/// @param scratch Interleaved Wick workspace for the grid.
+/// @param lmax Maximum contraction order of either spin.
+/// @param candidates Candidate determinants in Krylov vector order.
+/// @param n Number of candidates.
+/// @param first First owned candidate row.
+/// @param end Exclusive end of the packed row band.
+/// @param strings Distinct ket spin strings with alpha strings first.
+/// @param nalpha Number of distinct alpha strings.
+/// @param nstring Total number of distinct spin strings.
+/// @param slots Alpha and beta string indices for each ket.
+/// @param factors Per-block storage for the spin factor rows.
+/// @param shift Coefficient subtracted from the Fock operator in units of the overlap.
+/// @param y Packed band beginning at the diagonal of the first owned row.
 extern "C" __global__ void build_packed_fock_rows(
     const DeviceWicksPair *pairs,
     const DeviceWicksCombination *combinations,
@@ -214,6 +253,24 @@ extern "C" __global__ void build_packed_fock_rows(
 /// @brief Apply the rank-owned upper triangle of the candidate overlap. Each block has its
 /// own partial vector, so the conjugate update needs no atomics. Only the final vector leaves
 /// the GPU. The spin factors include the same excitation phases as the packed Fock build.
+/// @param pairs Locations of the ordered reference-pair combinations.
+/// @param combinations Wick metadata of each near-zero corner.
+/// @param nref Number of reference determinants.
+/// @param slab Resident Wick matrices and tensors.
+/// @param orthogonal Flags for orthonormal parent frames.
+/// @param scratch Interleaved Wick workspace for the grid.
+/// @param lmax Maximum contraction order of either spin.
+/// @param candidates Candidate determinants in Krylov vector order.
+/// @param n Number of candidates.
+/// @param first First owned candidate row.
+/// @param stride Row stride between candidates owned by this rank.
+/// @param strings Distinct ket spin strings with alpha strings first.
+/// @param nalpha Number of distinct alpha strings.
+/// @param nstring Total number of distinct spin strings.
+/// @param slots Alpha and beta string indices for each ket.
+/// @param factors Per-block storage for the spin factor rows.
+/// @param x Input Krylov vector in candidate order.
+/// @param partial One private result vector per block.
 extern "C" __global__ void contract_symmetric_overlap_rows(
     const DeviceWicksPair *pairs, const DeviceWicksCombination *combinations,
     unsigned long long nref, const T *slab, const unsigned char *orthogonal,
@@ -224,6 +281,9 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
 ) {
     __shared__ alignas(R) unsigned char storage[THREADS / WARP * sizeof(R)];
     R *shared = reinterpret_cast<R *>(storage);
+
+    // Each block owns a private product so different bra rows can contribute
+    // to the same ket without an atomic update.
     unsigned long long thread = blockIdx.x * (unsigned long long)THREADS + threadIdx.x;
     WickScratch w = wick_scratch(scratch, thread, (unsigned long long)gridDim.x * THREADS, lmax);
     T *row = factors + blockIdx.x * nstring;
@@ -238,11 +298,15 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
         const DeviceDeterminant bra = candidates[a];
         const bool ortho = orthogonal[bra.parent];
         const DeviceSpinString bras[2] = {spin_string(bra, 0), spin_string(bra, 1)};
+
+        // Evaluate the Wick overlap once per distinct ket string. Orthogonal
+        // pairs use the identity directly in the contraction below.
         for (unsigned long long j = threadIdx.x; j < nstring; j += THREADS) {
             const DeviceSpinString ket = strings[j];
             if (ortho && bra.parent == ket.parent) {
                 continue;
             }
+
             const int spin = j < nalpha ? 0 : 1;
             T overlap, fock;
             xw_spin_factor(pairs[bra.parent * nref + ket.parent], combinations, slab,
@@ -251,6 +315,8 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
         }
         __syncthreads();
 
+        // Visit the upper triangle only. S_ab updates row a and its complex
+        // conjugate updates row b, except on the diagonal.
         R sum = 0.0;
         const R xa = x[a];
         for (unsigned long long b = a + threadIdx.x; b < n; b += THREADS) {
@@ -258,6 +324,7 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
             if (xa == R(0.0) && xb == R(0.0)) {
                 continue;
             }
+
             T element;
             switch (route(bra, candidates[b], 0, ortho)) {
                 case RouteZero:
@@ -269,6 +336,7 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
                     element = row[slots[2 * b]] * row[slots[2 * b + 1]];
                     break;
             }
+
             if (xb != R(0.0)) {
                 sum = multiply_add(element, xb, sum);
             }
@@ -276,6 +344,8 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
                 y[b] = multiply_add(conjugate(element), xa, y[b]);
             }
         }
+
+        // Finish the current row before reusing its factors and reduction space.
         const R total = block_sum(sum, shared);
         if (threadIdx.x == 0) {
             y[a] += total;
@@ -285,15 +355,22 @@ extern "C" __global__ void contract_symmetric_overlap_rows(
 }
 
 /// @brief Sum the private vectors in block order to give this rank's partial product.
+/// @param partial One private result vector per block.
+/// @param n Number of candidates.
+/// @param blocks Number of independent block contributions.
+/// @param y Rank-local output vector before the MPI reduction.
 extern "C" __global__ void sum_overlap_rows(
     const R *partial, unsigned long long n, unsigned int blocks, R *y
 ) {
     unsigned long long b = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+
+    // A single writer sums the block contributions in deterministic order.
     if (b < n) {
         R sum = 0.0;
         for (unsigned int k = 0; k < blocks; ++k) {
             sum += partial[k * n + b];
         }
+
         y[b] = sum;
     }
 }

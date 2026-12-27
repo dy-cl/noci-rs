@@ -26,7 +26,7 @@ use crate::determinant::ParentDeterminant;
 use crate::gpu::{Device, Fatbins, fatbins, upload};
 
 // Parent/sibling imports.
-use super::super::build::contraction_orbitals;
+use super::super::pairing::contraction_orbitals;
 use super::super::types::PairOffset;
 use super::WicksView;
 
@@ -165,6 +165,15 @@ unsafe impl<S: DeviceRepr> DeviceRepr for DeviceWicksCombination<S> {}
 unsafe impl DeviceRepr for DeviceWicksPair {}
 
 impl<T: NOCIScalar> DeviceWicks<T> {
+    /// Determine whether recovery needs exclusive access to the host slab.
+    /// # Arguments:
+    /// - `self`: Resident Wick evaluator.
+    /// # Returns
+    /// - `bool`: True only for device-only tensors on a single local rank.
+    pub(in crate::elements::nonorthogonalwicks) fn has_unmirrored_tensors(&self) -> bool {
+        !self.host.is_empty()
+    }
+
     /// Locate the distinct `\mathcal J` and `\mathcal{II}` tensors, in slab order.
     /// # Arguments:
     /// - `off`: Offsets including all near-zero branch combinations.
@@ -283,7 +292,10 @@ impl<T: NOCIScalar> DeviceWicks<T> {
         host: &mut [T],
     ) {
         for (&at, cell) in &self.host {
+            // A CPU evaluation may already have materialised this exact block.
+            // Restore it at the same offset used by a host build.
             let target = &mut host[at..at + nmo.pow(4)];
+
             if let Some(block) = cell.get() {
                 target.copy_from_slice(block);
             } else {
@@ -401,8 +413,15 @@ impl<T: NOCIScalar> DeviceWicks<T> {
                 stream.memcpy_htod(&staging, &mut slab.slice_mut(start..end))?;
                 start = end;
             }
+            // Fock columns belong to the rank and root. Reattach them when a
+            // previously cloned view keeps its own device slab.
+            for (&at, columns) in view.fock.iter() {
+                let values: Vec<_> = columns.iter().map(|v| v.to_device()).collect();
+                stream.memcpy_htod(&values, &mut slab.slice_mut(at..at + values.len()))?;
+            }
             slab
         };
+
         Ok(Self {
             nref,
             pairs,
@@ -498,12 +517,18 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
         next: &mut usize,
     ) -> Result<u64, DriverError> {
         let (nmo, nao) = shape;
+
+        // Reserve the extended square matrix before taking the input views.
         let len = (nmo + nao).pow(2);
         let start = *next;
         *next += len;
         let mut out = slab.slice_mut(start..*next);
+
+        // Compact and AO blocks share the original slab. The kernel fills the
+        // cross blocks from the row and column orbitals, as in `extend_rdm_d`.
         let d = wicks.slab.slice(offsets.0..offsets.0 + nmo * nmo);
         let ao = wicks.slab.slice(offsets.1..offsets.1 + nao * nao);
+
         let (nmo, nao) = (nmo as u32, nao as u32);
         let mut launch = wicks.device.stream.launch_builder(kernel);
         launch
@@ -514,6 +539,7 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
             .arg(&nmo)
             .arg(&nao)
             .arg(&mut out);
+
         // SAFETY: the kernel bounds-checks each entry of the extended square matrix.
         unsafe {
             launch.launch(LaunchConfig::for_num_elems(len as u32))?;

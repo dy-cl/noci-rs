@@ -8,9 +8,9 @@ mod device;
 pub(crate) use device::{DeviceRdmFundamentals, DeviceWicks};
 
 // Standard library imports.
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::ptr::NonNull;
-#[cfg(feature = "gpu")]
 use std::sync::Arc;
 
 // External crate imports.
@@ -40,6 +40,9 @@ pub struct WicksView<T: NOCIScalar> {
     pub(crate) meta: Vec<PairMeta<T>>,
     /// Location of the near-zero branch combinations of every ordered reference pair.
     pub(crate) branches: Vec<PairBranches>,
+    /// Rank-local Fock columns keyed by the first of four consecutive slab offsets.
+    /// A cloned view retains its root when another view updates the Fock operator.
+    pub(super) fock: Arc<HashMap<usize, Vec<T>>>,
     /// Device storage shared by views, including any two-column tensors that have
     /// never been requested by a host evaluator.
     #[cfg(feature = "gpu")]
@@ -388,7 +391,16 @@ impl<'a, T: NOCIScalar> SameSpinView<'a, T> {
         mi: usize,
         mj: usize,
     ) -> &[T] {
-        self.w.slice2(self.off.ff[mi][mj], self.n())
+        let base = self.off.ff[0][0];
+        let at = self.off.ff[mi][mj];
+
+        // Before the first Fock build the slab supplies the initial zero columns.
+        if let Some(columns) = self.w.fock.get(&base) {
+            let start = at - base;
+            &columns[start..start + self.n().pow(2)]
+        } else {
+            self.w.slice2(at, self.n())
+        }
     }
 
     /// Return the transposed same-spin one-column intermediate

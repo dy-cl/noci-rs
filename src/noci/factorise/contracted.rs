@@ -26,7 +26,7 @@ use rayon::prelude::*;
 // Crate-root imports.
 use crate::NOCIScalar;
 use crate::determinant::Bits;
-use crate::elements::nonorthogonalwicks::{SINGULARTOL, SameSpinBuild};
+use crate::elements::nonorthogonalwicks::{SINGULARTOL, SpinPair};
 use crate::elements::{FockData, NOCIData};
 use crate::maths::adjoint;
 
@@ -596,7 +596,7 @@ impl<T: NOCIScalar> ContractionPoint<T> {
         // The shared SVD returns the paired ket before the paired bra.
         // `V^\dagger = ({}^w\tilde C_o)^\dagger S {}^w C_o` for orthonormal ket orbitals.
         let (sv, w_tilde, x_tilde, _) =
-            SameSpinBuild::perform_ortho_and_svd_and_rotate(s, &x_occ, &w_occ);
+            SpinPair::perform_ortho_and_svd_and_rotate(s, &x_occ, &w_occ);
         let st = s.mapv(T::from_real);
         let vh = adjoint(&w_tilde).dot(&st).dot(&w_occ);
         let small = (0..o).filter(|&k| sv[k] < SINGULARTOL).collect::<Vec<_>>();

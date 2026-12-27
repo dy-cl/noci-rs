@@ -86,19 +86,33 @@ pub(crate) struct DeviceNOCIRows<T: NOCIScalar> {
 
 /// Candidate records and per-block workspaces reused across explicit overlap applications.
 pub(crate) struct DeviceOverlapRows<'a, T: NOCIScalar, R: NOCIScalar> {
+    /// GPU and stream of this rank.
     device: Device,
+    /// Resident Wick contractions shared by all overlap applications.
     wicks: &'a DeviceWicks<T>,
+    /// Kernel applying the rank-owned upper triangle.
     contract: CudaFunction,
+    /// Kernel reducing private contributions in a fixed order.
     sum: CudaFunction,
+    /// Candidates in Krylov vector order.
     determinants: CudaSlice<DeviceDeterminant>,
+    /// Whether each parent permits orthogonal Slater-Condon evaluation.
     orthogonal: CudaSlice<u8>,
+    /// Distinct spin strings, ket slots and per-block overlap factors.
     rows: DeviceSpinRows<T>,
+    /// Interleaved Wick workspace for runtime excitation ranks.
     scratch: CudaSlice<T::Device>,
+    /// One private candidate vector per block for the Hermitian updates.
     partial: CudaSlice<R::Device>,
+    /// Rank-local product before the MPI reduction.
     result: CudaSlice<R::Device>,
+    /// Grid used for the partial vectors and their scratch allocation.
     config: LaunchConfig,
+    /// Largest contraction order over the candidate pairs.
     lmax: u64,
+    /// First candidate row owned by this MPI rank.
     first: u64,
+    /// Spacing between rows owned by this rank.
     stride: u64,
 }
 

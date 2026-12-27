@@ -224,38 +224,30 @@ extern "C" __global__ void apply_one_body_orthogonal(
     y[targets[k]] += value;
 }
 
-/// One spin uses four Wick matrices and two LU work matrices at runtime ranks.
-/// Fixed ranks keep their matrices local.
-__device__ WickScratch factor_row_scratch(
-    T *scratch, unsigned long long thread, unsigned long long nthread, int lmax, int spin
-) {
-    WickScratch w{};
-    if (lmax == 0) {
-        return w;
-    }
-    unsigned long long area = (unsigned long long)lmax * lmax;
-    Interleaved<T> base{scratch + thread, nthread};
-    w.d0[spin] = base;
-    w.d1[spin] = base + area;
-    w.mixed[spin] = base + 2 * area;
-    w.cof[spin] = base + 3 * area;
-    w.work = base + 4 * area;
-    return w;
-}
-
 /// One string in the host's canonical order. Each orbital pair is (hole, particle).
 struct FactorString {
+    /// First (hole, particle) pair in the shared orbital array.
     unsigned long long offset;
+    /// Number of substitutions relative to the parent.
     unsigned long long rank;
+    /// Fermionic phase of the canonical excitation order.
     double phase;
 };
 
+/// One spin string with its orbital offset resolved for the current row.
 struct FactorStringView {
+    /// First (hole, particle) pair of this string.
     const uchar2 *orbitals;
+    /// Number of substitutions relative to the parent.
     int rank;
+    /// Fermionic phase of the canonical excitation order.
     double phase;
 };
 
+/// @brief Resolve a canonical spin string in the shared orbital array.
+/// @param state Offset, rank and excitation phase of the string.
+/// @param orbitals Contiguous orbital pairs for this parent and spin.
+/// @return The string with its first orbital pair accessible directly.
 __device__ FactorStringView factor_string(const FactorString &state, const uchar2 *orbitals) {
     return {orbitals + state.offset, (int)state.rank, state.phase};
 }
@@ -263,11 +255,20 @@ __device__ FactorStringView factor_string(const FactorString &state, const uchar
 /// Wick labels in the host packet's order, bra (a - nocc, i) followed by ket (nvirt + j, b).
 template <bool Row>
 struct FactorLabels {
+    /// Canonical substitutions of the bra.
     const uchar2 *bra;
+    /// Canonical substitutions of the ket.
     const uchar2 *ket;
+    /// Number of substitutions belonging to the bra.
     int rx;
+    /// Occupied orbitals of this spin.
     int nocc;
+    /// Virtual orbitals of this spin.
     int nvirt;
+
+    /// @brief Map a substitution to a contraction row or column as in the CPU packet.
+    /// @param i Bra-first substitution index.
+    /// @return Orbital label in the contraction basis.
     __device__ int operator[](int i) const {
         if (i < rx) {
             const uchar2 p = bra[i];
@@ -278,6 +279,16 @@ struct FactorLabels {
     }
 };
 
+/// @brief Evaluate the overlap and Fock factors for one entry of a spin factor row.
+/// @param pair Location of the ordered pair in the near-zero expansion.
+/// @param combinations Branch metadata and contraction offsets.
+/// @param slab Resident Wick matrices.
+/// @param bra Bra substitutions in canonical order.
+/// @param ket Ket substitutions in canonical order.
+/// @param s Spin sector, zero for alpha and one for beta.
+/// @param w Per-thread workspace for runtime ranks.
+/// @param overlap Resulting overlap including both excitation phases.
+/// @param fock Generalised Fock element with the same phases.
 __device__ void cached_spin_factor(
     const DeviceWicksPair &pair, const DeviceWicksCombination *combinations, const T *slab,
     const FactorStringView &bra, const FactorStringView &ket, int s, const WickScratch &w,
@@ -286,10 +297,14 @@ __device__ void cached_spin_factor(
     const auto &first = combinations[pair.start].spin[s];
     int nocc = (int)first.nocc;
     int nvirt = (int)first.nmo - nocc;
+
+    // Both backends list the bra substitutions before the ket substitutions.
     FactorLabels<true> rows{bra.orbitals, ket.orbitals, bra.rank, nocc, nvirt};
     FactorLabels<false> cols{bra.orbitals, ket.orbitals, bra.rank, nocc, nvirt};
     int l = bra.rank + ket.rank;
     double phase = bra.phase * ket.phase;
+
+    // Fixed ranks use local labels. Runtime ranks access the same labels lazily.
     if (bra.rank <= MAXEXCIT && ket.rank <= MAXEXCIT) {
         int fixed_rows[MAXL], fixed_cols[MAXL];
         for (int i = 0; i < l; ++i) {
@@ -356,7 +371,7 @@ extern "C" __global__ void build_spin_one_body_factor_rows(
     unsigned long long thread = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     unsigned long long nthread = (unsigned long long)gridDim.x * blockDim.x;
 
-    WickScratch w = factor_row_scratch(scratch, thread, nthread, (int)lmax, s);
+    WickScratch w = wick_scratch(scratch, thread, nthread, (int)lmax, s);
 
     // Grid-stride loop over table entries `k = t \cdot nsource + s` of this worker's rows.
     for (unsigned long long k = thread; k < ntarget * nsource; k += nthread) {

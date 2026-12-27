@@ -8,6 +8,12 @@ constexpr int WARPS = THREADS / WARP;
 
 /// @brief Contract one upper-triangular tile. Each warp accumulates rows and their
 /// conjugate column contributions from the same loads. Each tile owns its output slots.
+/// @param matrix Packed upper triangle of the rank-owned shifted Fock rows.
+/// @param x Input Krylov vector in candidate order.
+/// @param n Number of candidates.
+/// @param first First owned candidate row.
+/// @param stride Row stride between candidates owned by this rank.
+/// @param partial One private candidate vector per tile index.
 extern "C" __global__ void apply_packed_fock_tiles(
     const T *matrix, const R *x, unsigned long long n,
     unsigned long long first, unsigned long long stride, R *partial
@@ -78,6 +84,10 @@ extern "C" __global__ void apply_packed_fock_tiles(
 }
 
 /// @brief Sum each output component's tile contributions in candidate order.
+/// @param partial Tile contributions in candidate order.
+/// @param n Number of candidates.
+/// @param tiles Number of tiles on each candidate axis.
+/// @param y Rank-local output vector before the MPI reduction.
 extern "C" __global__ void sum_packed_fock_tiles(
     const R *partial, unsigned long long n, unsigned int tiles, R *y
 ) {

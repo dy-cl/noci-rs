@@ -34,6 +34,7 @@
 mod build;
 mod eval;
 mod layout;
+mod pairing;
 mod pairs;
 #[cfg(feature = "gnocc")]
 mod rdm;
@@ -51,8 +52,9 @@ pub use view::WicksView;
 pub use shared::build_wicks_shared;
 
 // Crate-visible type re-exports.
-pub(crate) use build::{DiffSpinBuild, SINGULARTOL, SameSpinBuild};
+pub(crate) use build::{DiffSpinBuild, SameSpinBuild};
 pub(crate) use eval::{OneBodyFactor, OverlapFactor, SpinFactor, SpinFactorRow, SpinStringSources};
+pub(crate) use pairing::{SINGULARTOL, SpinPair};
 #[cfg(feature = "gnocc")]
 pub(crate) use scratch::WickScratch;
 pub(crate) use scratch::WickScratchSpin;

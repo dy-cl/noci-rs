@@ -11,97 +11,95 @@ extern "C" __global__ void write4ijrc_device(
 ) {
     // A tile transposes the two composite indices. Adjacent threads read consecutive
     // j indices of both transforms and write consecutive c indices of the result.
-    constexpr int WIDTH = 32;
-    __shared__ T tile[WIDTH][WIDTH + 1];
+    // The extra element shifts consecutive tile rows by one scalar across
+    // the shared-memory banks when a warp reads a column.
+    __shared__ T tile[WARP][WARP + 1];
+
     const auto nn = n * n;
-    const auto rc = blockIdx.y * WIDTH + threadIdx.y;
-    const auto ij = blockIdx.x * WIDTH + threadIdx.x;
-    for (int k = 0; k < WIDTH; k += blockDim.y) {
+    const auto rc = blockIdx.y * WARP + threadIdx.y;
+    const auto ij = blockIdx.x * WARP + threadIdx.x;
+    const auto i = ij / n, j = ij % n;
+
+    for (int k = 0; k < WARP; k += blockDim.y) {
         if (rc + k < nn && ij < nn) {
             const auto r = (rc + k) / n, c = (rc + k) % n;
-            const auto i = ij / n, j = ij % n;
             tile[threadIdx.y + k][threadIdx.x] =
                 direct[(rc + k) * nn + ij] - exchange[((r * n + i) * n + c) * n + j];
         }
     }
     __syncthreads();
 
-    const auto row = blockIdx.x * WIDTH + threadIdx.y;
-    const auto col = blockIdx.y * WIDTH + threadIdx.x;
-    for (int k = 0; k < WIDTH; k += blockDim.y) {
+    const auto row = blockIdx.x * WARP + threadIdx.y;
+    const auto col = blockIdx.y * WARP + threadIdx.x;
+    for (int k = 0; k < WARP; k += blockDim.y) {
         if (row + k < nn && col < nn) {
             out[(row + k) * nn + col] = tile[threadIdx.x][threadIdx.y + k];
         }
     }
 }
 
-/// @brief Form the two AO contractions `M^{(0)}` and `M^{(1)}` of one spin branch.
-/// @param ket Paired occupied ket orbitals.
-/// @param bra Paired occupied bra orbitals.
-/// @param weights Inverse singular values, zero for removed pairs, negative for exact zeros.
-/// @param n AO dimension.
-/// @param o Number of occupied orbitals.
-/// @param m0 `{}^{xw}W+{}^{ww}P+{}^{xw}P`.
-/// @param m1 `{}^{xw}P`.
-extern "C" __global__ void construct_m_device(
-    const T *ket, const T *bra, const double *weights, unsigned n, unsigned o, T *m0, T *m1
+/// @brief Store `M^T` and `X_C^T` for traces and transformed integrals.
+/// @param m AO contraction, row-major `n \times n`.
+/// @param col Column orbitals `(O_x,V_w)`.
+/// @param n Number of AOs.
+/// @param v Number of MOs.
+/// @param first First virtual column to subtract, or `v` for `m_i=1`.
+/// @param xc Product `M S C_{\text{col}}`, corrected in place for `Y^{(0)}`.
+/// @param mt Transpose of `M` without complex conjugation.
+/// @param xc_t Transpose of the corrected `X_C`.
+extern "C" __global__ void store_factors_device(
+    const T *m, const T *col, unsigned n, unsigned v, unsigned first,
+    T *xc, T *mt, T *xc_t
 ) {
-    unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n * n) return;
-    const auto mu = t / n, nu = t % n;
-    T w = T(0.), p = T(0.), pp = T(0.);
-    for (unsigned k = 0; k < o; ++k) {
-        const T g = ket[mu * o + k], l = conjugate(bra[nu * o + k]);
-        if (weights[k] < 0.) {
-            pp = multiply_add(g, conjugate(ket[nu * o + k]), pp);
-            p = multiply_add(g, l, p);
-        } else {
-            w = multiply_add(g * weights[k], l, w);
+    // Each plane handles one matrix. A padded pitch separates the shared-memory
+    // banks used by consecutive lanes on the transposed read.
+    __shared__ T tile[WARP][WARP + 1];
+    const bool orbital = blockIdx.z == 1;
+    const unsigned width = orbital ? v : n;
+    const unsigned row = blockIdx.y * WARP;
+    const unsigned column = blockIdx.x * WARP;
+    const unsigned j = column + threadIdx.x;
+
+    // Consecutive lanes read adjacent columns. Only the virtual part of X_C
+    // needs the direct orbital subtraction, before either layout is consumed.
+    for (unsigned k = threadIdx.y; k < WARP; k += blockDim.y) {
+        if (row + k < n && j < width) {
+            const auto t = (row + k) * width + j;
+            if (orbital && j >= first) xc[t] -= col[t];
+
+            tile[k][threadIdx.x] = orbital ? xc[t] : m[t];
         }
     }
-    m0[t] = w + pp + p;
-    m1[t] = p;
+    __syncthreads();
+
+    // Swap the tile coordinates so global stores are contiguous too.
+    T *out = orbital ? xc_t : mt;
+    const unsigned i = row + threadIdx.x;
+    for (unsigned k = threadIdx.y; k < WARP; k += blockDim.y) {
+        if (column + k < width && i < n) {
+            out[(column + k) * n + i] = tile[threadIdx.x][k];
+        }
+    }
 }
 
-/// @brief Transpose the input, with optional complex conjugation.
-/// @param a Row-major matrix.
-/// @param rows Row count.
-/// @param cols Column count.
-/// @param adjoint Take the adjoint instead of the ordinary transpose.
-/// @param out Row-major result.
-extern "C" __global__ void transpose_device(
-    const T *a, unsigned rows, unsigned cols, unsigned adjoint, T *out
-) {
-    unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t < rows * cols)
-        out[(t % cols) * rows + t / cols] = adjoint ? conjugate(a[t]) : a[t];
-}
-
-/// @brief Subtract the direct orbital term of `Y^{(0)}` on the virtual columns.
-/// @param orbitals Row or column orbitals of the contraction determinant.
-/// @param first First virtual column.
-/// @param last End of virtual columns.
-/// @param nmo Column count.
-/// @param len Number of elements in the matrix.
-/// @param product Partially transformed coefficient matrix.
-extern "C" __global__ void build_cx_xc_device(
-    const T *orbitals, unsigned first, unsigned last, unsigned nmo, unsigned len, T *product
-) {
-    unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t < len && first <= t % nmo && t % nmo < last) product[t] -= orbitals[t];
-}
-
-/// @brief Combine the three one-column terms when both zero-overlap counts vanish.
-/// @param slab Wick intermediates in the shared layout.
-/// @param fh One-electron column offset.
-/// @param v Same-spin column offset.
-/// @param vab Mixed-spin column offset.
-/// @param out Combined column offset.
-/// @param len Number of entries per column matrix.
+/// @brief Combine both Hamiltonian columns when `m_\alpha=m_\beta=0`.
+/// @param slab Wick intermediates in the common layout.
+/// @param ha Alpha one-electron offset.
+/// @param va Alpha same-spin offset.
+/// @param ab Alpha mixed-spin offset.
+/// @param hb Beta one-electron offset.
+/// @param vb Beta same-spin offset.
+/// @param ba Beta mixed-spin offset.
+/// @param out First of the consecutive alpha and beta result offsets.
+/// @param len Entries per column matrix.
 extern "C" __global__ void write_hcol0_device(
-    T *slab, unsigned long long fh, unsigned long long v, unsigned long long vab,
+    T *slab, unsigned long long ha, unsigned long long va, unsigned long long ab,
+    unsigned long long hb, unsigned long long vb, unsigned long long ba,
     unsigned long long out, unsigned len
 ) {
-    unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t < len) slab[out+t] = slab[fh+t] + slab[v+t] + slab[vab+t];
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= len) return;
+
+    slab[out + t] = slab[ha + t] + slab[va + t] + slab[ab + t];
+    slab[out + len + t] = slab[hb + t] + slab[vb + t] + slab[ba + t];
 }

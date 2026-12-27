@@ -53,7 +53,9 @@ const TIETOL: f64 = 1e-4;
 
 /// Host storage and any complete matrix retained by the CUDA builder.
 pub(in crate::noci::selected) struct CandidateM<T: NOCIScalar> {
+    /// Packed upper triangle in RAM or on disk.
     host: PackedStorage<T>,
+    /// Complete device triangle retained when a single rank built the matrix.
     #[cfg(feature = "gpu")]
     resident: Option<CudaSlice<T::Device>>,
 }

@@ -16,14 +16,23 @@ const TILE: usize = 128;
 
 /// The rank's packed rows and reusable output buffers for all Krylov products.
 pub(super) struct DevicePackedFock<T: NOCIScalar, R: NOCIScalar> {
+    /// GPU and stream of this rank.
     device: Device,
+    /// Kernel applying the rank-owned upper triangle.
     contract: CudaFunction,
+    /// Kernel reducing private contributions in a fixed order.
     sum: CudaFunction,
+    /// Upper triangle of the shifted Fock matrix in cyclic row order.
     matrix: CudaSlice<T::Device>,
+    /// One contribution per tile and candidate, including the conjugate update.
     partial: CudaSlice<R::Device>,
+    /// Rank-local product before the MPI reduction.
     result: CudaSlice<R::Device>,
+    /// First candidate row owned by this MPI rank.
     first: u64,
+    /// Spacing between rows owned by this rank.
     stride: u64,
+    /// Number of tiles along each candidate axis.
     tiles: u32,
 }
 

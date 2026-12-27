@@ -15,6 +15,8 @@ extern "C" __global__ void extend_rdm_d_device(
     const unsigned n = nmo + nao;
     const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n * n) return;
+
+    // The original contractions occupy the two diagonal blocks.
     const unsigned i = t / n, j = t % n;
     if (i < nmo && j < nmo) {
         out[t] = d[i * nmo + j];
@@ -24,6 +26,7 @@ extern "C" __global__ void extend_rdm_d_device(
         // Assemble the two cross blocks in place, without allocating or copying
         // the individual products `D_AO C_col` and `C_row^\dagger D_AO`.
         T value = T(0.);
+
         if (i >= nmo) {
             for (unsigned k = 0; k < nao; ++k)
                 value = multiply_add(ao[(i - nmo) * nao + k], col[k * nmo + j], value);
@@ -31,6 +34,7 @@ extern "C" __global__ void extend_rdm_d_device(
             for (unsigned k = 0; k < nao; ++k)
                 value = multiply_add(conjugate(row[k * nmo + i]), ao[k * nao + (j - nmo)], value);
         }
+
         out[t] = value;
     }
 }
