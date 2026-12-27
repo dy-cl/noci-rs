@@ -38,18 +38,21 @@ extern "C" __global__ void write4ijrc_device(
     }
 }
 
-/// @brief Store `M^T` and `X_C^T` for traces and transformed integrals.
+/// @brief Finish `C_X^\dagger` and `X_C^T` and store `M^T` for the traces.
+/// Both virtual corrections share the tiled transpose to avoid separate passes over the factors.
 /// @param m AO contraction, row-major `n \times n`.
+/// @param row_adj Adjoint row orbitals `(V_x,O_w)^\dagger` in `[v,n]` order.
 /// @param col Column orbitals `(O_x,V_w)`.
 /// @param n Number of AOs.
 /// @param v Number of MOs.
 /// @param first First virtual column to subtract, or `v` for `m_i=1`.
-/// @param xc Product `M S C_{\text{col}}`, corrected in place for `Y^{(0)}`.
+/// @param xc Product `M S C_{\text{col}}`, before the virtual correction.
+/// @param cx_adj Product `C_{\text{row}}^\dagger S M`, corrected in place for `Y^{(0)}`.
 /// @param mt Transpose of `M` without complex conjugation.
 /// @param xc_t Transpose of the corrected `X_C`.
-extern "C" __global__ void store_factors_device(
-    const T *m, const T *col, unsigned n, unsigned v, unsigned first,
-    T *xc, T *mt, T *xc_t
+extern "C" __global__ void build_cx_xc_device(
+    const T *m, const T *row_adj, const T *col, unsigned n, unsigned v, unsigned first,
+    const T *xc, T *cx_adj, T *mt, T *xc_t
 ) {
     // Each plane handles one matrix. A padded pitch separates the shared-memory
     // banks used by consecutive lanes on the transposed read.
@@ -60,14 +63,13 @@ extern "C" __global__ void store_factors_device(
     const unsigned column = blockIdx.x * WARP;
     const unsigned j = column + threadIdx.x;
 
-    // Consecutive lanes read adjacent columns. Only the virtual part of X_C
-    // needs the direct orbital subtraction, before either layout is consumed.
+    // The ket virtuals are the last v - first columns of X_C.
     for (unsigned k = threadIdx.y; k < WARP; k += blockDim.y) {
         if (row + k < n && j < width) {
             const auto t = (row + k) * width + j;
-            if (orbital && j >= first) xc[t] -= col[t];
-
-            tile[k][threadIdx.x] = orbital ? xc[t] : m[t];
+            T value = orbital ? xc[t] : m[t];
+            if (orbital && j >= first) value -= col[t];
+            tile[k][threadIdx.x] = value;
         }
     }
     __syncthreads();
@@ -77,7 +79,11 @@ extern "C" __global__ void store_factors_device(
     const unsigned i = row + threadIdx.x;
     for (unsigned k = threadIdx.y; k < WARP; k += blockDim.y) {
         if (column + k < width && i < n) {
-            out[(column + k) * n + i] = tile[threadIdx.x][k];
+            const auto t = (column + k) * n + i;
+            out[t] = tile[threadIdx.x][k];
+
+            // The bra virtuals are the first v - first rows of the adjoint.
+            if (orbital && column + k < v - first) cx_adj[t] -= row_adj[t];
         }
     }
 }
