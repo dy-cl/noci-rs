@@ -241,7 +241,7 @@ pub(crate) fn finite_difference_newton_step(
 
     let rhs = g0.mapv(|z| -z);
     let result = gmres(
-        &HostKrylov,
+        &HostKrylov::default(),
         hessian,
         precondition,
         (&rhs, None),

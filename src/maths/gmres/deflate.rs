@@ -1,4 +1,4 @@
-// maths/cpu/gmres/deflate.rs
+// maths/gmres/deflate.rs
 //! Harmonic Ritz deflation for right-preconditioned GMRES. All spectral work uses the small
 //! least-squares problem on rank zero. Only the basis rotation acts on the candidate space.
 //!
@@ -214,7 +214,7 @@ where
     // Project the true residual, including the global reductions on a distributed basis.
     let mut tail = space.copy(residual);
     let rhs = Array1::from(space.orthogonalise(&cycle.q, &mut tail, k));
-    let beta = space.vector_norm(residual);
+    let beta = space.residual_norm(residual);
     let projected = rhs.iter().map(|z| z.abs().powi(2)).sum::<f64>().sqrt();
     if !projected.is_finite() || (projected - beta).abs() > 1e-8 * beta {
         return false;

@@ -37,6 +37,7 @@ use crate::elements::nonorthogonalwicks::WickScratchSpin;
 use crate::elements::{
     DetPair, Fock, FockData, HamiltonianOverlap, NOCIData, Overlap, PairOperator,
 };
+use crate::maths::gmres::HostKrylov;
 use crate::mpiutils::all_reduce_array1;
 #[cfg(feature = "gpu")]
 use crate::noci::DeviceNOCIRows;
@@ -709,17 +710,19 @@ where
 /// - `one_body`: Cached spin-factorised one-body operator.
 /// - `scratch`: Reusable one-body contraction buffers in scalar `R`.
 /// - `x`: Replicated Krylov vector to apply shifted operator to.
-/// - `world`: MPI communicator.
+/// - `mpi`: Host vector space and MPI communicator.
 /// - `imag_shift`: Imaginary shift strength `\epsilon`.
 /// # Returns:
 /// - `Array1<R>`: Globally reduced matrix-vector product `(M^\Omega + i \epsilon Q)x`.
+/// # Panics
+/// - If the one-body product is not contiguous.
 pub(in crate::noci::selected) fn apply_factorised_shifted_omega_m_mpi<T, R>(
     op: &PT2ProjectedOperator<'_, '_, '_, T>,
     p: &PT2Projection<R>,
     one_body: &OneBodyFactorisation<T>,
     scratch: &mut OneBodyScratch<R>,
     x: &Array1<R>,
-    world: &impl Communicator,
+    mpi: (&HostKrylov, &impl Communicator),
     imag_shift: f64,
 ) -> Array1<R>
 where
@@ -738,7 +741,8 @@ where
 
     // Form the unprojected action with `\lambda = -E_0 + i \epsilon`.
     let lambda = R::from_real(-p.e0) + R::from_imag(imag_shift);
-    let partial = one_body.apply_one_body(
+    let (space, world) = mpi;
+    let mut y = one_body.apply_one_body(
         x,
         op.data,
         lambda,
@@ -747,7 +751,9 @@ where
     );
 
     // The projection uses the complete product and the replicated input.
-    let mut y = all_reduce_array1(world, partial);
+    if !space.sum_product(y.as_slice_mut().expect("one-body product is contiguous")) {
+        y = all_reduce_array1(world, y);
+    }
     apply_projection_correction(&mut y, p, sx, fx, R::from_imag(imag_shift));
     y
 }

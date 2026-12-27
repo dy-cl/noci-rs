@@ -134,8 +134,8 @@ where
         .expect("GPU one-body product failed");
 
     // `y = \sum_{\text{ranks}} y_{\text{rank}}`, reduced on the host and copied back.
-    if space.sum_product(&mut y).is_none() {
-        // A mixed CPU/GPU solve uses the existing two-lane host reduction on every rank.
+    if !space.sum_product(&mut y) {
+        // A replicated basis uses the same fallback reduction as the host operator.
         let partial = Array1::from_vec(space.download(&y));
         let full = all_reduce_array1(world, partial);
         y = space.upload(full.as_slice().expect("reduced vector is contiguous"));
