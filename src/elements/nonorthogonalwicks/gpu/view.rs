@@ -203,6 +203,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
         nmo: usize,
         host: &mut [T],
     ) {
+        // The intervals between successive four-index tensors contain only matrices.
+        // Include the end of the slab to catch the final interval.
         let mut start = 0;
         for end in Self::tensor_offsets(off)
             .into_iter()
@@ -371,6 +373,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
         let pairs = stream.clone_htod(&pairs)?;
         let records = combinations;
         let combinations = stream.clone_htod(&records)?;
+
+        // Defer host allocation for unmirrored tensors until the first CPU read.
         let host = if mirrored {
             BTreeMap::new()
         } else {
@@ -379,12 +383,16 @@ impl<T: NOCIScalar> DeviceWicks<T> {
                 .map(|off| (off, OnceLock::new()))
                 .collect()
         };
+
+        // A successful device build already wrote the tensors at their final offsets.
         let slab = if let Some(slab) = resident.take() {
             slab
         } else {
             // SAFETY: a host build or a shared-memory peer supplies a complete slab.
             let mut slab = unsafe { stream.alloc(view.slab_len)? };
             let src = unsafe { std::slice::from_raw_parts(view.slab_ptr(), view.slab_len) };
+
+            // Bound the host workspace even when the full slab spans many large tensors.
             let mut start = 0;
             let mut staging = Vec::new();
             for chunk in src.chunks(TRANSFERBYTES / size_of::<T::Device>()) {
@@ -425,6 +433,8 @@ impl<T: NOCIScalar> DeviceWicks<T> {
     ) -> Result<(), DriverError> {
         let stream = slab.stream().clone();
         let mut staging = Vec::new();
+
+        // Reuse the conversion buffer across branches of both spins.
         for (&at, columns) in view.fock.iter() {
             staging.clear();
             staging.extend(columns.iter().map(|v| v.to_device()));
@@ -547,6 +557,9 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
             .device
             .load(KERNELS.select::<T, T>())?
             .load_function("extend_rdm_d_device")?;
+
+        // Every active assignment needs one extended X and Y. Only spins with
+        // zero-overlap pairs contribute the projector assignment `m_i=1`.
         let nao = parents[0].ca.nrows();
         let len = view
             .meta
@@ -554,10 +567,13 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
             .flat_map(|pair| [&pair.aa, &pair.bb])
             .map(|spin| 2 * (1 + usize::from(spin.m > 0)) * (spin.nmo + nao).pow(2))
             .sum();
-        // SAFETY: the loops below write both matrices of every allocated endpoint.
+
+        // SAFETY: the loops below write both matrices of every allocated assignment.
         let mut slab = unsafe { stream.alloc(len)? };
         let mut next = 0;
         let mut records = Vec::with_capacity(2 * view.meta.len());
+
+        // Follow the device combination order, with alpha immediately before beta.
         for (x, bra) in parents.iter().enumerate() {
             for (w, ket) in parents.iter().enumerate() {
                 let idx = x * view.nref + w;
@@ -571,10 +587,14 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
                             let (row, col) = contraction_orbitals(left, right, spin.nocc);
                             let row = upload_matrix(stream, &row)?;
                             let col = upload_matrix(stream, &col)?;
+
+                            // Store offsets into the extended slab, preserving the compact
+                            // orbital ordering in the upper left block.
                             let mut record = DeviceRdmFundamental {
                                 n: (spin.nmo + nao) as u64,
                                 ..Default::default()
                             };
+
                             let mut extend = |d, ao| {
                                 Self::extend_rdm_d_device(
                                     &kernel,
@@ -586,6 +606,7 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
                                     &mut next,
                                 )
                             };
+
                             for mi in 0..1 + usize::from(spin.m > 0) {
                                 record.x[mi] = extend(spin.off.x[mi], spin.off.xrdm[mi])?;
                                 record.y[mi] = extend(spin.off.y[mi], spin.off.yrdm[mi])?;
@@ -597,9 +618,11 @@ impl<T: NOCIScalar> DeviceRdmFundamentals<T> {
             }
         }
 
+        // Publish the offsets only after the kernel launches cover the allocation.
         if next != len {
             return Err(DriverError(CUresult::CUDA_ERROR_INVALID_VALUE));
         }
+
         Ok(Self {
             records: stream.clone_htod(&records)?,
             slab,

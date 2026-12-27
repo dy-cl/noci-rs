@@ -183,6 +183,7 @@ impl<T: NOCIScalar> DeviceColumns<T> {
     ) -> [T; 2] {
         self.contract_columns(factors, f, |i, j| off[i][j], slab);
 
+        // The trace contracts `M_{ba} F_{ab}` without conjugating the density.
         let mut scalar = [T::zero(); 2];
         for (i, left) in factors.iter().enumerate() {
             scalar[i] = self.blas.dot(&left.mt, f, f.len(), false);
@@ -222,7 +223,8 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         })
     }
 
-    /// Construct `W` and any exact-zero projectors with the same products as the CPU.
+    /// Construct `W = C_w \operatorname{diag}(w) C_x^\dagger` and add the exact-zero
+    /// projectors to obtain `M^{(0)}=W+{}^{ww}P+{}^{xw}P` and `M^{(1)}={}^{xw}P`.
     /// # Arguments:
     /// - `self`: Stream, overlap and matrix workspace.
     /// - `pair`: Paired occupied orbitals.
@@ -241,8 +243,8 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         let blas = &self.columns.blas;
         let mut m0 = self.stream.alloc_zeros(n * n)?;
 
-        // Scale before upload. The ordinary contraction is a single GEMM, including
-        // for complex orbitals where the bra must be conjugated.
+        // The branch has already scaled the ket. Upload the adjoint of the bra
+        // so the same matrix product handles real and complex orbitals.
         if o != 0 {
             let scaled = upload_matrix(&self.stream, &branch.scaled)?;
             let bra = upload_matrix(&self.stream, &adjoint(&pair.l_tilde_c_occ))?;
@@ -253,7 +255,7 @@ impl<T: NOCIScalar> DeviceContractions<T> {
             return Ok(vec![m0]);
         };
 
-        // Accumulate the ket projector into W and retain the transition projector as M1.
+        // Both projectors share the ket columns of the zero-overlap pairs.
         let ket_adj = upload_matrix(&self.stream, &adjoint(ket))?;
         let bra_adj = upload_matrix(&self.stream, &adjoint(bra))?;
         let ket = upload_matrix(&self.stream, ket)?;
@@ -261,6 +263,8 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         let k = branch.m;
 
         blas.product::<T>(&ket, &bra_adj, (n, n, k), &mut m1);
+
+        // Accumulate `{}^{ww}P` into W in place, then add the transition projector.
         blas.gemm(
             (false, false),
             ((n, n, k), (k, n, n)),
@@ -273,7 +277,10 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         Ok(vec![m0, m1])
     }
 
-    /// Store `X=S M S` and `Y=X-\delta_{m_i,0} S` in both bases.
+    /// Form `X_{\text{AO}} = S M^{(m_i)} S` and
+    /// `Y_{\text{AO}} = X_{\text{AO}} - \delta_{m_i,0} S`.
+    /// In the contraction basis, each matrix becomes
+    /// `D = C_{\text{row}}^\dagger D_{\text{AO}} C_{\text{col}}` for `D = X,Y`.
     /// # Arguments:
     /// - `self`: Reusable AO product buffers.
     /// - `m`: AO fundamental contraction.
@@ -302,6 +309,7 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         blas.product::<T>(&self.s, m, (n, n, n), partial);
         blas.product::<T>(partial, &self.s, (n, n, n), x);
 
+        // Store X first. Its AO buffer can then be reused for Y.
         for (ao, mo) in [(off.xrdm[mi], off.x[mi]), (off.yrdm[mi], off.y[mi])] {
             if ao == off.yrdm[mi] {
                 if mi == 1 {
@@ -314,7 +322,9 @@ impl<T: NOCIScalar> DeviceContractions<T> {
                 blas.axpy(-T::one(), &self.s, x, n * n);
             }
 
+            // Preserve the AO block for densities before transforming into the orbital basis.
             write2(&mut slab.as_view_mut(), ao, x)?;
+
             let partial = &mut self.columns.partial;
             blas.product::<T>(orbitals.0, x, (v, n, n), partial);
             blas.product::<T>(
@@ -383,6 +393,8 @@ impl<T: NOCIScalar> DeviceContractions<T> {
                 shared_mem_bytes: 0,
             };
 
+            // One grid plane stores `M^T` for traces. The other stores `X_C^T` for
+            // column contractions and applies both corrections while the tile is resident.
             let mut args = self.stream.launch_builder(&self.build_cx_xc);
             args.arg(density)
                 .arg(&row)
@@ -455,6 +467,7 @@ impl<T: NOCIScalar> DeviceWicksBuild<T> {
         let n = self.contractions.columns.nmo;
         let mut out = self.slab.slice_mut(offset..offset + n.pow(4));
 
+        // Tile the two composite indices `(r,c)` and `(i,j)` of the integral transform.
         let tiles = ((n * n) as u32).div_ceil(WARP);
         let config = LaunchConfig {
             grid_dim: (tiles, tiles, 1),
@@ -484,7 +497,11 @@ impl<T: NOCIScalar> WicksBuild<T> for DeviceWicksBuild<T> {
     type Spin = SameSpinBuild<DeviceFockFactors<T>, CudaSlice<T::Device>>;
     type Error = DriverError;
 
-    /// Form and store all same-spin intermediates for a branch.
+    /// Build the same-spin one- and two-body intermediates for one Löwdin branch.
+    /// The fundamental contractions `X^{(m_i)}` and `Y^{(m_i)}` use `m_i = 0` and, when
+    /// `m > 0`, also `m_i = 1`. The one-body columns use the core Hamiltonian, while
+    /// the same-spin two-body columns use `J^{(m_k)} - K^{(m_k)}`. The evaluator reads
+    /// only two-column tensors `\mathcal J` with `m_1 + m_2 + m_3 + m_4 \leq m`.
     /// # Arguments:
     /// - `self`: AO integrals, scratch and destination.
     /// - `pair`: Shared Löwdin pairing.
@@ -500,6 +517,7 @@ impl<T: NOCIScalar> WicksBuild<T> for DeviceWicksBuild<T> {
         branch: &SpinBranch<T>,
         off: &SameSpinOffset,
     ) -> Result<(SameSpinMeta<T>, Self::Spin), DriverError> {
+        // The same factors enter the Hamiltonian and every later Fock update.
         let densities = self.contractions.construct_m(pair, branch)?;
         let factors = self.contractions.build_cx_xc(
             pair,
@@ -507,13 +525,15 @@ impl<T: NOCIScalar> WicksBuild<T> for DeviceWicksBuild<T> {
             &densities,
             Some((off, &mut self.slab)),
         )?;
+
         let c = &mut self.contractions.columns;
         let f0h = c.construct_f_scalar(&self.h, &factors, off.fh, &mut self.slab);
 
-        // Keep J for the opposite spin. Only the same-spin operator contains exchange.
+        // Keep `J` for the opposite spin. Only the same-spin terms require exchange.
         let m = branch.m;
         let mut coulomb = Vec::with_capacity(factors.len());
         let mut v0 = [T::zero(); 3];
+
         for (k, density) in densities.iter().enumerate() {
             let j = self.eri.build_j_coulomb_device(density)?;
             let mut jk = self.eri.build_k_exchange_device(density)?;
@@ -544,6 +564,8 @@ impl<T: NOCIScalar> WicksBuild<T> for DeviceWicksBuild<T> {
                 ],
                 &mut self.direct,
             )?;
+
+            // Exchange the middle factors to form `K_{ricj}` before subtracting it from `D_{rcij}`.
             self.eri.eri_ao2mo_hermitian_into_device(
                 [
                     &factors[i].cx_adj,
@@ -582,6 +604,7 @@ impl<T: NOCIScalar> WicksBuild<T> for DeviceWicksBuild<T> {
         // Unconjugated traces of each spin density with the other Coulomb matrix.
         let mut vab0 = [[T::zero(); 2]; 2];
         let mut vba0 = [[T::zero(); 2]; 2];
+
         for (i, ai) in a.iter().enumerate() {
             for (j, bj) in b.iter().enumerate() {
                 vab0[i][j] = c.blas.dot(&bj.mt, &aa.coulomb[i], bj.mt.len(), false);
@@ -593,6 +616,7 @@ impl<T: NOCIScalar> WicksBuild<T> for DeviceWicksBuild<T> {
         for (j, op) in bb.coulomb.iter().enumerate() {
             c.contract_columns(a, op, |i, k| off.vab[i][j][k], &mut self.slab);
         }
+
         for (i, op) in aa.coulomb.iter().enumerate() {
             c.contract_columns(b, op, |j, k| off.vba[j][i][k], &mut self.slab);
         }
@@ -715,12 +739,15 @@ pub(in crate::elements::nonorthogonalwicks) fn update_wicks_fock_device<T: NOCIS
     let Some(mut shared) = wicks.view_mut().device.take() else {
         return Ok(false);
     };
+
     // Keep the device attached even on failure, so the host path can refresh
     // every Fock column or recover a missing tensor before dropping the device.
     let result = (|| {
         let Some(device) = Arc::get_mut(&mut shared) else {
             return Ok(false);
         };
+
+        // Only the Fock operators depend on the current root.
         let nmo = parents[0].ca.ncols();
         let gpu = Device::new()?;
         let stream = &gpu.stream;
@@ -741,6 +768,7 @@ pub(in crate::elements::nonorthogonalwicks) fn update_wicks_fock_device<T: NOCIS
                 if peer.is_none() {
                     peer = Some(DeviceContractions::<T>::new(&gpu, s, nmo)?);
                 }
+
                 let c = peer.as_mut().expect("Initialised the peer workspace");
                 let densities = c.construct_m(pair, branch)?;
                 c.build_cx_xc(pair, branch.scaled.ncols(), &densities, None)
@@ -760,6 +788,7 @@ pub(in crate::elements::nonorthogonalwicks) fn update_wicks_fock_device<T: NOCIS
         device.update_wicks_fock(wicks.view(), false)?;
         Ok(true)
     })();
+
     wicks.view_mut().device = Some(shared);
     result
 }

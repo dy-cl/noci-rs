@@ -24,7 +24,9 @@ pub(super) struct SameSpinBuild<F, M> {
 }
 
 /// Construct the Wick intermediates at the offsets assigned to each spin branch.
-/// Both backends write the large tensors directly into their evaluator storage.
+/// For an ordered pair, the same-spin contractions depend only on their own branch.
+/// Each mixed-spin contraction combines one branch from each spin. Both implementations
+/// write their tensors at the offsets assigned to that combination by `assign_offsets`.
 pub(super) trait WicksBuild<T: NOCIScalar> {
     /// Factors and Coulomb matrices reused by the opposite spin.
     type Spin;
@@ -99,7 +101,7 @@ pub(super) trait WicksBuild<T: NOCIScalar> {
     /// - `layout`: Offsets and near-zero branch counts in the common slab layout.
     /// - `rank`: MPI world rank reporting progress.
     /// # Returns
-    /// - `Vec<PairMeta<T>>`: Scalar metadata indexed by the same offsets as the tensors.
+    /// - `Vec<PairMeta<T>>`: One scalar record per entry of the pair offset table.
     /// # Errors
     /// - Propagates the first failed contraction so the caller can rebuild the entire slab.
     fn build_pairs(
@@ -112,6 +114,8 @@ pub(super) trait WicksBuild<T: NOCIScalar> {
     ) -> Result<Vec<PairMeta<T>>, Self::Error> {
         let (off, branches) = layout;
         let mut meta = vec![PairMeta::default(); off.len()];
+
+        // The outer index selects the bra and the inner index selects the ket.
         for (idx, branch) in branches.iter().enumerate() {
             let (i, j) = (idx / parents.len(), idx % parents.len());
             println!(
@@ -119,12 +123,16 @@ pub(super) trait WicksBuild<T: NOCIScalar> {
                 i, j, rank
             );
 
-            // One Löwdin rotation supplies every near-zero corner of a spin sector.
+            // Each spin shares its offsets with every branch of the opposite spin.
+            // Its first combination therefore locates all the same-spin matrices.
             let alpha = |ia| &off[branch.index(idx, ia, 0)].aa;
             let beta = |ib| &off[branch.index(idx, 0, ib)].bb;
+
+            // One Löwdin rotation supplies every near-zero corner of a spin sector.
             let mut build = |is_alpha, count| {
                 let spin = if is_alpha { Spin::Alpha } else { Spin::Beta };
                 let pair = SpinPair::new(s, &parents[j], &parents[i], spin, tol);
+
                 (0..count)
                     .map(|k| {
                         let at = if is_alpha { alpha(k) } else { beta(k) };
@@ -132,6 +140,7 @@ pub(super) trait WicksBuild<T: NOCIScalar> {
                     })
                     .collect::<Result<Vec<_>, _>>()
             };
+
             let aa = build(true, branch.na)?;
             let bb = build(false, branch.nb)?;
 
@@ -140,9 +149,12 @@ pub(super) trait WicksBuild<T: NOCIScalar> {
                 for (ib, (b, right)) in bb.iter().enumerate() {
                     let k = branch.index(idx, ia, ib);
                     let ab = self.write_diff_spin(left, right, &off[k].ab)?;
+
+                    // Only `m_\alpha = m_\beta = 0` admits a single combined column per spin.
                     if off[k].aa.hcol0 != usize::MAX {
                         self.write_hcol0(&off[k])?;
                     }
+
                     meta[k] = PairMeta {
                         aa: a.clone(),
                         bb: b.clone(),
@@ -151,6 +163,8 @@ pub(super) trait WicksBuild<T: NOCIScalar> {
                 }
             }
 
+            // Both mixed-spin orders have now consumed the Coulomb matrices.
+            // Retain only the factors keyed by the first Fock column of each branch.
             for (ia, (_, spin)) in aa.into_iter().enumerate() {
                 self.cache_factors(alpha(ia).ff[0][0], spin);
             }
@@ -158,12 +172,14 @@ pub(super) trait WicksBuild<T: NOCIScalar> {
                 self.cache_factors(beta(ib).ff[0][0], spin);
             }
         }
+
         Ok(meta)
     }
 }
 
 impl<T: NOCIScalar> SameSpinMeta<T> {
-    /// Combine the reduced overlap with the reference Hamiltonian terms of one branch.
+    /// Store the reduced overlap and Hamiltonian terms of one branch. The evaluator applies
+    /// the pairing phase `\phi^{xw}` to the overlap when it forms the matrix element.
     /// # Arguments:
     /// - `pair`: Paired orbitals and phase.
     /// - `branch`: Near-zero weights and exact zero count.
