@@ -36,8 +36,10 @@
 
 mod candidate;
 mod guess;
+#[path = "cpu/operators.rs"]
 mod operators;
 mod step;
+#[path = "cpu/types.rs"]
 mod types;
 
 // Public type re-exports.

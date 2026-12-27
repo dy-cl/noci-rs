@@ -29,8 +29,8 @@ use crate::hash::FastMap;
 use crate::{NOCIScalar, StateScalar};
 
 // Parent/sibling imports.
-use super::scratch::WickScratch;
-use super::view::SameSpinView;
+use super::cpu::scratch::WickScratch;
+use super::cpu::view::SameSpinView;
 use super::{
     OneBodyFactor, OverlapFactor, SpinFactor, SpinFactorRow, SpinStringSources, WickScratchSpin,
     WicksPairView, xw_overlap_prepared, xw_rdmk_same_prepared_batched, xw_spin_factor_row,
