@@ -9,14 +9,13 @@ use std::sync::Arc;
 
 // External crate imports.
 use cudarc::driver::{
-    CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DriverError, LaunchConfig,
-    PushKernelArg,
+    CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
 };
 use ndarray::Array2;
 
 // Crate-root imports.
 use crate::determinant::ParentDeterminant;
-use crate::gpu::{Blas, Device, Fatbins, WARP, fatbins, upload};
+use crate::gpu::{Blas, Device, Fatbins, WARP, download_into, fatbins, upload_matrix};
 use crate::input::Spin;
 use crate::maths::{adjoint, eri::DeviceERIs, real2_as};
 use crate::{AoData, NOCIScalar};
@@ -174,14 +173,8 @@ impl<T: NOCIScalar> DeviceColumns<T> {
         let (v, n) = (self.nmo, self.nao);
         for (i, left) in u.iter().enumerate() {
             // Reuse the left transformation for every right assignment.
-            self.blas.gemm(
-                (false, false),
-                ((v, n, n), (n, n, n)),
-                (&left.cx_adj, op),
-                (T::one(), T::zero()),
-                (1, [0; 3]),
-                &mut self.partial,
-            );
+            self.blas
+                .product::<T>(&left.cx_adj, op, (v, n, n), &mut self.partial);
 
             for (j, right) in u.iter().enumerate() {
                 let at = offset(i, j);
@@ -245,59 +238,13 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         // Products sharing the stream can reuse these two buffers across all pairs.
         Ok(Self {
             columns: DeviceColumns::new(&stream, n, nmo)?,
-            s: Self::upload_matrix(&stream, &real2_as::<T>(s))?,
+            s: upload_matrix(&stream, &real2_as::<T>(s))?,
             work: [stream.alloc_zeros(n * n)?, stream.alloc_zeros(n * n)?],
             stream,
             store_factors: module.load_function("store_factors_device")?,
             write4ijrc: module.load_function("write4ijrc_device")?,
             write_hcol0: module.load_function("write_hcol0_device")?,
         })
-    }
-
-    /// Copy a matrix to the device in row-major order.
-    /// # Arguments:
-    /// - `stream`: Stream of the Wick build.
-    /// - `a`: Host matrix.
-    /// # Returns
-    /// - `CudaSlice`: Row-major device matrix.
-    /// # Errors
-    /// - If the upload fails.
-    fn upload_matrix(
-        stream: &Arc<CudaStream>,
-        a: &Array2<T>,
-    ) -> Result<CudaSlice<T::Device>, DriverError> {
-        upload(
-            stream,
-            a.as_standard_layout()
-                .as_slice()
-                .expect("Standard matrix layout"),
-        )
-    }
-
-    /// Multiply two row-major matrices into a caller-owned buffer.
-    /// # Arguments:
-    /// - `blas`: Handle on the build stream.
-    /// - `a`, `b`: Matrices with shapes `m \times k` and `k \times n`.
-    /// - `shape`: Product dimensions `(m,n,k)`.
-    /// - `out`: Reusable workspace or final destination.
-    /// # Returns
-    /// - `()`: Overwrites the product without conjugating either factor.
-    fn product(
-        blas: &Blas,
-        a: &impl DevicePtr<T::Device>,
-        b: &impl DevicePtr<T::Device>,
-        shape: (usize, usize, usize),
-        out: &mut impl DevicePtrMut<T::Device>,
-    ) {
-        let (_, n, k) = shape;
-        blas.gemm(
-            (false, false),
-            (shape, (k, n, n)),
-            (a, b),
-            (T::one(), T::zero()),
-            (1, [0; 3]),
-            out,
-        );
     }
 
     /// Construct `W` and any exact-zero projectors with the same products as the CPU.
@@ -322,9 +269,9 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         // Scale before upload. The ordinary contraction is a single GEMM, including
         // for complex orbitals where the bra must be conjugated.
         if o != 0 {
-            let scaled = Self::upload_matrix(&self.stream, &branch.scaled)?;
-            let bra = Self::upload_matrix(&self.stream, &adjoint(&pair.l_tilde_c_occ))?;
-            Self::product(blas, &scaled, &bra, (n, n, o), &mut m0);
+            let scaled = upload_matrix(&self.stream, &branch.scaled)?;
+            let bra = upload_matrix(&self.stream, &adjoint(&pair.l_tilde_c_occ))?;
+            blas.product::<T>(&scaled, &bra, (n, n, o), &mut m0);
         }
 
         let Some((ket, bra)) = &branch.projectors else {
@@ -332,13 +279,13 @@ impl<T: NOCIScalar> DeviceContractions<T> {
         };
 
         // Accumulate the ket projector into W and retain the transition projector as M1.
-        let ket_adj = Self::upload_matrix(&self.stream, &adjoint(ket))?;
-        let bra_adj = Self::upload_matrix(&self.stream, &adjoint(bra))?;
-        let ket = Self::upload_matrix(&self.stream, ket)?;
+        let ket_adj = upload_matrix(&self.stream, &adjoint(ket))?;
+        let bra_adj = upload_matrix(&self.stream, &adjoint(bra))?;
+        let ket = upload_matrix(&self.stream, ket)?;
         let mut m1 = self.stream.alloc_zeros(n * n)?;
         let k = branch.m;
 
-        Self::product(blas, &ket, &bra_adj, (n, n, k), &mut m1);
+        blas.product::<T>(&ket, &bra_adj, (n, n, k), &mut m1);
         blas.gemm(
             (false, false),
             ((n, n, k), (k, n, n)),
@@ -377,8 +324,8 @@ impl<T: NOCIScalar> DeviceContractions<T> {
 
         // Apply both AO overlaps once. The first work buffer then becomes
         // the partial transformation into the contraction row basis.
-        Self::product(blas, &self.s, m, (n, n, n), partial);
-        Self::product(blas, partial, &self.s, (n, n, n), x);
+        blas.product::<T>(&self.s, m, (n, n, n), partial);
+        blas.product::<T>(partial, &self.s, (n, n, n), x);
 
         for (ao, mo) in [(off.xrdm[mi], off.x[mi]), (off.yrdm[mi], off.y[mi])] {
             if ao == off.yrdm[mi] {
@@ -398,9 +345,8 @@ impl<T: NOCIScalar> DeviceContractions<T> {
 
             self.stream
                 .memcpy_dtod(x, &mut slab.slice_mut(ao..ao + n * n))?;
-            Self::product(blas, orbitals.0, x, (v, n, n), partial);
-            Self::product(
-                blas,
+            blas.product::<T>(orbitals.0, x, (v, n, n), partial);
+            blas.product::<T>(
                 partial,
                 orbitals.1,
                 (v, v, n),
@@ -432,8 +378,8 @@ impl<T: NOCIScalar> DeviceContractions<T> {
 
         // The bra is conjugated once before upload. Multiplying on the left
         // produces the adjoint of the CPU's C_X without an extra transpose.
-        let row = Self::upload_matrix(&self.stream, &adjoint(&pair.rowc))?;
-        let col = Self::upload_matrix(&self.stream, &pair.colc)?;
+        let row = upload_matrix(&self.stream, &adjoint(&pair.rowc))?;
+        let col = upload_matrix(&self.stream, &pair.colc)?;
         let mut xc = Vec::with_capacity(m.len());
         let mut factors = Vec::with_capacity(m.len());
 
@@ -449,10 +395,10 @@ impl<T: NOCIScalar> DeviceContractions<T> {
             let mut cx_adj = self.stream.alloc_zeros(n * v)?;
             let mut right = self.stream.alloc_zeros(n * v)?;
 
-            Self::product(blas, &row, &self.s, (v, n, n), tmp);
-            Self::product(blas, tmp, density, (v, n, n), &mut cx_adj);
-            Self::product(blas, density, &self.s, (n, n, n), tmp);
-            Self::product(blas, tmp, &col, (n, v, n), &mut right);
+            blas.product::<T>(&row, &self.s, (v, n, n), tmp);
+            blas.product::<T>(tmp, density, (v, n, n), &mut cx_adj);
+            blas.product::<T>(density, &self.s, (n, n, n), tmp);
+            blas.product::<T>(tmp, &col, (n, v, n), &mut right);
 
             // The bra virtuals occupy contiguous rows after conjugate transpose.
             // The ket virtuals are strided and are corrected during the tiled store.
@@ -522,7 +468,7 @@ impl<T: NOCIScalar> DeviceWicksBuild<T> {
         let contractions = DeviceContractions::<T>::new(&eri.device, &ao.s, nmo)?;
         let stream = &contractions.stream;
         let mut build = Self {
-            h: DeviceContractions::<T>::upload_matrix(stream, &real2_as::<T>(&ao.h))?,
+            h: upload_matrix(stream, &real2_as::<T>(&ao.h))?,
             // SAFETY: each transform overwrites the complete output before use.
             direct: unsafe { stream.alloc(nmo.pow(4))? },
             exchange: unsafe { stream.alloc(nmo.pow(4))? },
@@ -905,8 +851,8 @@ pub(in crate::elements::nonorthogonalwicks) fn update_wicks_fock_device<T: NOCIS
         let gpu = Device::new()?;
         let stream = &gpu.stream;
         let mut columns = DeviceColumns::<T>::new(stream, s.nrows(), nmo)?;
-        let fa = DeviceContractions::<T>::upload_matrix(stream, fa)?;
-        let fb = DeviceContractions::<T>::upload_matrix(stream, fb)?;
+        let fa = upload_matrix(stream, fa)?;
+        let fb = upload_matrix(stream, fb)?;
 
         // A rank with resident factors needs neither the AO overlap nor the build
         // kernels. A peer that inherited the host slab initialises these once.
@@ -931,10 +877,7 @@ pub(in crate::elements::nonorthogonalwicks) fn update_wicks_fock_device<T: NOCIS
                 // The four consecutive columns belong to this rank's root.
                 // Copy them into the private view, leaving the MPI window immutable.
                 let at = off.ff[0][0];
-                let values = stream.clone_dtoh(&device.slab.slice(at..at + target.len()))?;
-                for (x, value) in target.iter_mut().zip(values) {
-                    *x = T::from_device(value);
-                }
+                download_into(&device.slab, at, target)?;
                 Ok(f0)
             },
         )?;
