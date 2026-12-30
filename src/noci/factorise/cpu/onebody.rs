@@ -260,9 +260,6 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
         }
 
         let mut memory = OneBodyMemory::new::<T, R>(data, &spin, &blocks, world);
-        // A single pair of original frames can cover many selected determinants.
-        // Keep the original SD transformations above. For higher excitations use
-        // shared Wick factors whenever the group buffers fit on a worker.
         let wicks = unanimous(world, data.input.wicks.enabled && data.wicks.is_some());
         let mut groups = Vec::new();
         let mut generators = None;
@@ -276,9 +273,13 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
             None
         };
 
-        // Selected determinants still supply local SD references if Wick rows
-        // are unavailable or if no rank has room for the original-frame product.
-        if !layouts.is_empty() && allocation.is_none() {
+        // Both backends use the same plan. Try local SD references when the grouped
+        // product cannot fit or when its padded matrices require more arithmetic.
+        if !layouts.is_empty()
+            && (allocation.is_none()
+                || GeneratorContractions::cheaper(&spin, &layouts, &groups, selected))
+        {
+            let total = orbitals.total;
             spin.parents.truncate(nparent);
             if let Some((local, uncovered)) = GeneratorContractions::new::<R>(
                 data,
@@ -296,6 +297,11 @@ impl<T: NOCIScalar> OneBodyFactorisation<T> {
                     allocation = memory
                         .factor_storage::<T, R>(&cost, &spin, nparent, &groups, storage, world);
                 }
+            } else if allocation.is_some() {
+                // Restore the compact layouts referenced by the original allocation.
+                spin.parents.truncate(nparent);
+                groups = memory.group_factors::<T, R>(&mut spin, &layouts, world);
+                orbitals.total = total;
             } else {
                 groups = layouts;
             }

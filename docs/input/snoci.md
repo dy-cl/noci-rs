@@ -60,12 +60,14 @@ Disk files for `full_m` and `factor_tables` are written to [`wicks.cachedir`](wi
 runs with real and holomorphic references; holomorphic references always use complex arithmetic.
 
 With `full_m = "none"`, CPU and GPU solves retain biorthogonal contractions for
-eligible singles and doubles blocks. Higher excitations use grouped products
-in the original frames when Wick intermediates and workspace are available.
+eligible singles and doubles blocks. For higher excitations SNOCI compares the
+estimated work per application for grouped products in the original frames and
+[biorthogonal contractions about selected determinants](../methods/selected.md#selected-determinants-as-local-references).
+Both choices use the same candidates and precision.
 If the requested tables do not fit, SNOCI can regenerate the factors for each
 pair during the product. Even `"none"` needs space for the GMRES basis and
-operator work arrays. [Selected determinants as local references](../methods/selected.md#selected-determinants-as-local-references)
-provide an alternative when grouped products cannot be used.
+operator work arrays. SNOCI also tries local references if grouped products
+cannot be used.
 
 For a solve with multiple orbital frames, `Biorthogonalised all orbitals` is `true`
 when every required pair uses biorthogonal occupied and virtual orbitals. A `false`

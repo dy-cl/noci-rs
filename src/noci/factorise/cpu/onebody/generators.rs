@@ -26,7 +26,9 @@ use crate::hash::FastMap;
 use crate::mpiutils::unanimous;
 
 // Parent/sibling imports.
-use super::super::contracted::{CONTRACTRANK, ContractedPair, ContractionCache, contractible};
+use super::super::contracted::{
+    CONTRACTRANK, ContractedPair, ContractionCache, EPSNODES, contractible,
+};
 use super::super::{SpinFactorisation, ordered_parent_pair};
 use super::memory::OneBodyMemory;
 use super::{OneBodyLayout, OrbitalPairs};
@@ -211,6 +213,65 @@ impl GeneratorPairs {
 }
 
 impl<T: NOCIScalar> GeneratorContractions<T> {
+    /// Compare the main matrix products per application before constructing local references.
+    /// # Arguments:
+    /// - `spin`: Original frames and compact spin layouts.
+    /// - `blocks`: Ordered products outside the fixed part of the operator.
+    /// - `groups`: Grouped products after choosing the contraction order and splitting for memory.
+    /// - `selected`: Determinants that can supply local singles and doubles.
+    /// # Returns:
+    /// - `bool`: Whether local references have a lower estimated cost on the CPU or GPU.
+    pub(super) fn cheaper(
+        spin: &SpinFactorisation,
+        blocks: &[OneBodyLayout],
+        groups: &[OneBodyLayout],
+        selected: (&NOCISpace<T>, &[NOCIIndex]),
+    ) -> bool {
+        let (space, indices) = selected;
+        let mut counts = vec![0u128; space.parents().len()];
+        for &i in indices {
+            counts[space.parent(i)] += 1;
+        }
+
+        // Count every selected determinant, even if all its candidates were already generated.
+        let sd = (0..counts.len())
+            .map(|p| contractible(spin, (p, p)))
+            .collect::<Vec<_>>();
+        let eligible = |t: usize, s: usize| t != s && !(sd[t] && sd[s]);
+        let pairs = blocks
+            .iter()
+            .filter(|b| eligible(b.target_parent, b.source_parent))
+            .map(|b| counts[b.target_parent] * counts[b.source_parent])
+            .sum::<u128>();
+        if pairs == 0 {
+            return false;
+        }
+
+        // For q = max(o v), the mixed singles require three products of order q^3.
+        // Per spin and interpolation point, allow (2q + 5) q n for singles and
+        // 5 q^2 n / 2 for doubles, including the successive occupied transformations.
+        let parent = &space.parents()[0];
+        let n = parent.ca.ncols() as u128;
+        let [a, b] = [parent.oa, parent.ob].map(|occ| {
+            let o = occ.count_ones() as u128;
+            o * (n - o)
+        });
+        let q = a.max(b);
+        let contracted = 3 * q.pow(3) + EPSNODES.len() as u128 * (9 * q + 10) * q * n;
+
+        // Count both S and F products in the chosen spin order. Reciprocal blocks
+        // share Wick factors but apply the matrices in both directions.
+        let grouped = groups
+            .iter()
+            .filter(|g| eligible(g.wick.0, g.wick.1))
+            .map(|g| {
+                let [s1, s2, t1, t2] = g.dimensions(spin).map(|d| d as u128);
+                2 * (1 + u128::from(g.paired)) * t1 * s2 * (s1 + t2)
+            })
+            .sum::<u128>();
+        pairs * contracted < grouped
+    }
+
     /// Partition the candidate vector into consecutive groups in first-generation order.
     /// # Arguments:
     /// - `data`: Original candidate basis and requested excitation orders.

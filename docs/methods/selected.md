@@ -197,9 +197,29 @@ assigned to it by the $\alpha$ spin string. Each row can still couple to any
 source in that frame. The CPU and GPU use the same assignment. GPU uploads
 use a bounded host buffer for one field at a time.
 
-For the other blocks, SNOCI first tries the [grouped spin products](#grouped-spin-products)
-in the original orbital frames. This lets many selected determinants share one pair
-of spin factors.
+For the remaining cross-frame blocks, the CPU and GPU share a choice between
+[grouped spin products](#grouped-spin-products) in the original frames and
+biorthogonal contractions about the selected determinants. SNOCI makes this
+choice once per operator, before constructing any local transformations.
+
+For grouped products, sum $2 t_1 s_2 (s_1 + t_2)$ per direction using the
+actual padded dimensions after splitting and choosing the spin order. The two
+terms use the overlap and one-body factors. Reciprocal products share factors
+but both directions contribute to the work.
+
+For local references, let $n$ be the number of orbitals and
+$q = \max_\sigma o_\sigma v_\sigma$ the larger number of possible singles
+in one spin. Estimate the work per ordered pair as
+$3q^3 + p(9q+10)qn$. The three mixed-spin products contribute $3q^3$.
+For each spin and interpolation point, allow $(2q+5)qn$ for singles and
+$5q^2n/2$ for doubles. Use the maximum supported number of interpolation
+points $p$ and count every selected determinant in each participating frame,
+even if it generates no new candidates. This favours grouped products when
+the local spaces are sparse. The estimate compares arithmetic per application
+and omits setup, Wick factor generation and data movement.
+
+SNOCI tries local references when this estimate is lower. Ties favour grouped
+products. Memory checks still apply to either choice.
 
 If the requested tables exceed the memory budget, the planner first tries
 regenerating them one group pair at a time. It limits the size of each dense
@@ -208,8 +228,8 @@ spin layouts. A large number of distinct spin strings can still make a single
 pair too large. The planner limits further splitting to avoid an excessive
 number of small products.
 
-When Wick intermediates are unavailable or no worker can fit even the temporary
-grouped product, SNOCI can use selected determinants as local references.
+SNOCI also tries local references when Wick intermediates are unavailable
+or no worker can fit even the temporary grouped product.
 The transformations for a few local references can take less space than the
 padded spin products in the original frames. Each candidate belongs to
 the first selected determinant that generated it. Its occupation defines a local
