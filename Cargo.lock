@@ -1260,6 +1260,7 @@ name = "noci-rs"
 version = "0.1.1"
 dependencies = [
  "bincode",
+ "cblas-sys",
  "cudarc",
  "hdf5",
  "itertools 0.13.0",

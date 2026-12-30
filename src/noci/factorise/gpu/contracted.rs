@@ -230,7 +230,7 @@ struct DeviceStringAmplitudes<S> {
 /// Kernels and strided matrix products of one scalar pairing.
 pub(in crate::noci::factorise) struct DeviceContractedKernels {
     /// cuBLAS handle for products on the application stream.
-    blas: Blas,
+    pub(in crate::noci::factorise) blas: Blas,
     /// Gather the three classes of source amplitudes.
     gather: CudaFunction,
     /// Pack the current interpolation point of each target.
