@@ -214,8 +214,8 @@ pub fn broadcast_array1<T>(
     world.process_at_rank(0).broadcast_into(&mut lanes[..]);
 
     // Rebuild `x = \Re x + i \Im x` from each pair of lanes.
-    for (x, lane) in values.iter_mut().zip(lanes.chunks_exact(2)) {
-        *x = T::from_real(lane[0]) + T::from_imag(lane[1]);
+    for (x, &[re, im]) in values.iter_mut().zip(lanes.as_chunks::<2>().0) {
+        *x = T::from_real(re) + T::from_imag(im);
     }
 }
 

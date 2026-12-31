@@ -174,7 +174,7 @@ pub fn optimal_contraction_steps(
         if set & (set - 1) == 0 {
             continue;
         }
-        let low = set & set.wrapping_neg();
+        let low = set.isolate_lowest_one();
         let mut best = f64::INFINITY;
         let mut part = (set - 1) & set;
         while part != 0 {

@@ -138,9 +138,7 @@ pub fn run_real_post_reference(
     }
 
     // Select real or complex PT2 arithmetic according to the requested imaginary shifts.
-    if input.snoci.is_some() {
-        let snoci = input.snoci.as_ref().unwrap();
-
+    if let Some(snoci) = &input.snoci {
         let (e_snoci, e_pt2, guess) = if snoci.imag_shifts.iter().any(|&x| x != 0.0) {
             run_snoci::<f64, Complex64>(
                 &post,

@@ -116,7 +116,7 @@ impl Iterator for MCombinations {
         }
 
         // Gosper's successor keeps `\operatorname{popcount}(x)=m` while increasing the mask.
-        let c = x & x.wrapping_neg();
+        let c = x.isolate_lowest_one();
         // At full width the final carry wraps to zero.
         let r = x.wrapping_add(c);
         let successor = (((r ^ x) >> 2) / c) | r;

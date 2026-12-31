@@ -6,8 +6,8 @@ build = "build/build.rs"
 
 [build-dependencies]
 wick-build = {path = "build/wick", optional = true}
-bincode = {version = "1"}
-serde = {version = "1", features = ["derive", "rc"]}
+bincode = {version = "1", optional = true}
+serde = {version = "1", features = ["derive", "rc"], optional = true}
 
 [dependencies]
 cudarc = {version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cusparse", "cuda-version-from-build-system", "dynamic-loading"]}
@@ -24,7 +24,6 @@ rayon = {version = "1", default-features = false}
 num-complex = {version = "0.4", features = ["serde"]}
 hdf5 = {version = "0.8.1", default-features = false}
 bincode = {version = "1"}
-rand_distr = {version = "0.4"}
 memmap2 = {version = "0.9.10"} 
 itertools = {version = "0.13"}
 thiserror = {version = "1"}
@@ -57,7 +56,7 @@ default = []
 timings = []
 # Orbital bitstrings of 256 rather than 128 orbitals.
 wide = []
-gnocc = ["dep:wick-build"]
+gnocc = ["dep:wick-build", "dep:bincode", "dep:serde"]
 # CUDA kernels and cuBLAS/cuSPARSE products on an NVIDIA GPU.
 gpu = ["dep:cudarc"]
 

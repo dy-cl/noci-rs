@@ -173,45 +173,25 @@ fn assign_same_spin(
     };
 
     // Allocate the `X^{(m_i)}` and `Y^{(m_i)}` fundamental contractions.
-    for mi in 0..2 {
-        o.x[mi] = *i;
-        *i += nn2;
-    }
-    for mi in 0..2 {
-        o.y[mi] = *i;
+    for slot in o.x.iter_mut().chain(&mut o.y) {
+        *slot = *i;
         *i += nn2;
     }
 
     // Allocate the corresponding contractions in the external RDM basis.
-    for mi in 0..2 {
-        o.xrdm[mi] = *i;
-        *i += nbas2;
-    }
-    for mi in 0..2 {
-        o.yrdm[mi] = *i;
+    for slot in o.xrdm.iter_mut().chain(&mut o.yrdm) {
+        *slot = *i;
         *i += nbas2;
     }
 
     // Allocate the one-body `\mathcal F` and one-column `\mathcal V` intermediates.
-    for mi in 0..2 {
-        for mj in 0..2 {
-            o.fh[mi][mj] = *i;
-            *i += nn2;
-        }
+    for slot in o.fh.iter_mut().chain(&mut o.ff).flatten() {
+        *slot = *i;
+        *i += nn2;
     }
-    for mi in 0..2 {
-        for mj in 0..2 {
-            o.ff[mi][mj] = *i;
-            *i += nn2;
-        }
-    }
-    for mi in 0..2 {
-        for mj in 0..2 {
-            for mk in 0..2 {
-                o.v[mi][mj][mk] = *i;
-                *i += nn2;
-            }
-        }
+    for slot in o.v.iter_mut().flatten().flatten() {
+        *slot = *i;
+        *i += nn2;
     }
 
     // Allocate only those symmetry-unique `\mathcal J` tensors whose four assignments do not
@@ -240,21 +220,9 @@ fn assign_diff_spin_columns(
     i: &mut usize,
 ) {
     let nn2 = nmo * nmo;
-    for ma0 in 0..2 {
-        for mb0 in 0..2 {
-            for mk in 0..2 {
-                o.vab[ma0][mb0][mk] = *i;
-                *i += nn2;
-            }
-        }
-    }
-    for mb0 in 0..2 {
-        for ma0 in 0..2 {
-            for mk in 0..2 {
-                o.vba[mb0][ma0][mk] = *i;
-                *i += nn2;
-            }
-        }
+    for slot in o.vab.iter_mut().chain(&mut o.vba).flatten().flatten() {
+        *slot = *i;
+        *i += nn2;
     }
 }
 
@@ -277,12 +245,12 @@ fn assign_diff_spin_ii(
 ) {
     let nn4 = nmo * nmo * nmo * nmo;
     o.iiab = [[[[usize::MAX; 2]; 2]; 2]; 2];
-    for ma0 in 0..2 {
-        for maj in 0..2 {
-            for mb0 in 0..2 {
-                for mbj in 0..2 {
+    for (ma0, alpha) in o.iiab.iter_mut().enumerate() {
+        for (maj, beta) in alpha.iter_mut().enumerate() {
+            for (mb0, row) in beta.iter_mut().enumerate() {
+                for (mbj, slot) in row.iter_mut().enumerate() {
                     if ma0 + maj <= ma && mb0 + mbj <= mb {
-                        o.iiab[ma0][maj][mb0][mbj] = *i;
+                        *slot = *i;
                         *i += nn4;
                     }
                 }

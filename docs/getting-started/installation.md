@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Rust 1.90.0 with Cargo. The repository's `rust-toolchain.toml` selects this toolchain
+- Rust 1.101.0 with Cargo. The repository's `rust-toolchain.toml` selects this toolchain
   automatically when you use `rustup`.
 - HDF5 development libraries compatible with the `hdf5` Rust crate.
 - OpenBLAS and LAPACK. On Linux with glibc, `liblapacke64.so.3` (Ubuntu package

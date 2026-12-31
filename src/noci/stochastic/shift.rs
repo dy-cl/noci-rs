@@ -143,7 +143,11 @@ pub(in crate::noci::stochastic) fn tangent_scale(
         && norm.is_finite()
         && norm > 0.0
         && derivative.abs() > f64::EPSILON * norm;
-    usable.then(|| damping * current / derivative)
+    if usable {
+        Some(damping * current / derivative)
+    } else {
+        None
+    }
 }
 
 /// Exchange remote range-propagator tangent contributions and add them to owner-local storage.
